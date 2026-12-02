@@ -498,8 +498,10 @@ def _decode_v5_acquired(
         llr_saturation_rate=soft.saturation_rate,
         decoder_latency_seconds=decoder_latency,
         decode_outcome="decoded" if result.fcs_ok else "payload_decode_failed",
-        header_noise_variance=header_noise,
-        ltf_noise_variance=float(ltf.noise_variance),
+        # Diagnostics only: a value that is not a positive finite number is
+        # left out (None) rather than allowed to refuse a burst that decoded.
+        header_noise_variance=_diagnostic_variance(header_noise),
+        ltf_noise_variance=_diagnostic_variance(ltf.noise_variance),
     )
     return DecodedPsduBurst(
         body=bytes(result.body),
@@ -594,6 +596,13 @@ def _native_header_constants(pilot_version: int) -> tuple:
         np.ascontiguousarray(indices.data_indices, dtype=np.int64).tobytes(),
         np.ascontiguousarray(expected, dtype=np.complex128).tobytes(),
     )
+
+
+def _diagnostic_variance(value: float) -> float | None:
+    """``value`` as a plain float if it is positive and finite, otherwise None."""
+
+    value = float(value)
+    return value if np.isfinite(value) and value > 0.0 else None
 
 
 def _sig_noise_variance(header: V5Header, equalized_sig: EqualizedBatch) -> float:

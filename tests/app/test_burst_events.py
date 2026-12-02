@@ -168,6 +168,35 @@ def test_sig_noise_tells_an_ltf_only_hit_from_a_hit_burst(profile, stream):
         assert ltf_only[off].nv_dec > 2 * clean[off].nv_dec
 
 
+def _with_rx(profile, **values):
+    from dataclasses import replace
+
+    phy = profile.config.phy
+    rx = replace(phy.rx, **values)
+    return replace(profile, config=replace(profile.config, phy=replace(phy, rx=rx)))
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan"), 0.0])
+def test_a_noise_diagnostic_that_is_not_a_number_never_refuses_a_burst(profile, stream, monkeypatch,
+                                                                       bad):
+    # With llr_noise_source "ltf" the SIG noise is a diagnostic only: whatever it reads, the
+    # bursts are delivered as before and nv_sig is left out (null), not raised on.
+    from ofdm_link.phy import burst_v5
+
+    samples, payloads = stream
+    monkeypatch.setattr(burst_v5, "_sig_noise_variance", lambda header, equalized: bad)
+    events, _, delivered, _ = _record(_with_rx(profile, llr_noise_source="ltf"), samples)
+    assert delivered == payloads
+    assert events and all(e.pl == "ok" and e.nv_sig is None and e.nv_dec > 0 for e in events)
+
+
+def test_nv_dec_is_noise_var_when_the_snr_windows_move_as_far_as_the_decoders(profile, stream):
+    samples, _ = stream
+    backoff = profile.config.phy.rx.fft_backoff_samples
+    events = _record(_with_snr_advance(profile, backoff), samples)[0]
+    assert events and all(e.nv_dec == e.noise_var for e in events)
+
+
 def test_off_by_default_and_delivery_is_unchanged(profile, stream):
     samples, payloads = stream
     receiver = MessageReceiver(profile)
@@ -556,7 +585,10 @@ def test_writer_lines_round_trip_and_mark_lost_batches(tmp_path):
                            "data", 16, 7, 12, 0, 0, True, 1.234567e-05, 0.000123456))
     failed = tuple(BurstEvent(900, 12.6, 3.1, 1003.1, 9.0, 1e-3, 0.03, 0.4, False, "fail",
                               None, None, None, None, None, None, None, None))
-    writer.on_event("bursts", {"seq": 0, "events": [row, failed],
+    # numpy scalars are numbers too; a value with no JSON number is null
+    odd = tuple(BurstEvent(950, 12.7, 3.2, 1003.2, 20.0, 1e-4, 0.03, 0.4, False, "ok", "ok",
+                           "data", 16, 9, 1, 0, 0, True, np.float32(2.5e-05), float("inf")))
+    writer.on_event("bursts", {"seq": 0, "events": [row, failed, odd],
                                "locks": [("acquired", 800, 3.0, 1003.0, 12.5)],
                                "anchors": [(0, 12.5)], "overflows": []})
     writer.on_event("bursts", {"seq": 3, "events": [], "locks": [], "anchors": [],
@@ -581,6 +613,8 @@ def test_writer_lines_round_trip_and_mark_lost_batches(tmp_path):
     assert list(burst)[4:] == [k for k in BURST_FIELDS if k not in ("mono", "wall")]
     no_header = [r for r in rows if r["k"] == "burst"][1]
     assert no_header["nv_sig"] is None and no_header["nv_dec"] is None
+    numpy_row = [r for r in rows if r["k"] == "burst"][2]
+    assert numpy_row["nv_sig"] == 2.5e-05 and numpy_row["nv_dec"] is None
     gap = next(r for r in rows if r["k"] == "gap")
     assert gap["lost_batches"] == 2
     lock = next(r for r in rows if r["k"] == "lock")
@@ -599,7 +633,7 @@ def test_writer_lines_round_trip_and_mark_lost_batches(tmp_path):
     with open(path, "a", encoding="utf-8") as handle:
         handle.write('{"k":"burst","off":')
     assert len(read_events(str(path))) == len(rows)
-    assert len(read_events(str(path), kinds=["burst"])) == 2
+    assert len(read_events(str(path), kinds=["burst"])) == 3
 
 
 def _with_snr_advance(profile, samples):

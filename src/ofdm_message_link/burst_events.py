@@ -43,11 +43,13 @@ the event queue dropped is recorded as a ``gap`` line, never silently lost.
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 from bisect import bisect_right
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Sequence
+from numbers import Real
 from typing import Any, NamedTuple
 
 from .line_writer import BackgroundLineWriter
@@ -438,10 +440,16 @@ def _round(value: Any, digits: int) -> Any:
     return round(value, digits) if isinstance(value, float) else value
 
 
-def _significant(value: Any, digits: int) -> Any:
-    """``value`` to ``digits`` significant digits (a short JSON number); others unchanged."""
+def _significant(value: Any, digits: int) -> float | None:
+    """A real ``value`` (numpy's too) to ``digits`` significant digits, a short JSON number.
 
-    return float(f"{value:.{digits}g}") if isinstance(value, float) else value
+    Anything else, and a value that is not finite (no JSON number for it), is None.
+    """
+
+    if isinstance(value, bool) or not isinstance(value, Real):
+        return None
+    value = float(value)
+    return float(f"{value:.{digits}g}") if math.isfinite(value) else None
 
 
 class EventLogWriter:
