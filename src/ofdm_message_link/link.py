@@ -1149,10 +1149,12 @@ class MessageReceiver:
             sf_ok = after.subframes_ok - before.subframes_ok
             sf_bad = after.subframes_bad - before.subframes_bad
             fcs = bool(burst.result.fcs_ok)
+        diagnostics = burst.diagnostics
         self._burst_recorder.link(
             getattr(burst, "burst_start", None), kind, mcs,
             None if report is None else report.first_sequence, sf_ok, sf_bad,
             None if report is None else report.subframes_lost, fcs,
+            nv_sig=diagnostics.header_noise_variance, nv_dec=diagnostics.ltf_noise_variance,
         )
         return delivered
 

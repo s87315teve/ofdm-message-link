@@ -814,7 +814,7 @@ listener callback（見 `node_engine.ProcessNodeWorker`），或在自己的程�
 
 | `k` | 什麼時候 | 欄位 |
 |---|---|---|
-| `start` | 開檔時 | `version`、`sample_rate`、`burst_fields`、`package_version`、`argv`、`peer_id`、`transport`、`serial`、`tx_freq_hz`、`rx_freq_hz`、`tx_gain_db`、`rx_gain_db`、`tx_lo_offset_hz`、`tx_bandwidth_hz`、`mcs_index`、`link_adaptation`、`lock_timeout_s`、`clipping_level`；v2.1.1 起加 `snr_fft_advance_samples`（`snr_db` 用的 FFT window 提早量，0 = v2.1.0 的估計；v2.1.0 的檔案沒有這個欄位，當時一律是 0）與 `tx_settle_guard_s`（B210 每個 burst 前的零值保護段，秒；預設 0.00025，其他 transport 是 `null`。v2.1.0 的檔案沒有這個欄位，當時一律 250 µs） |
+| `start` | 開檔時 | `version`、`sample_rate`、`burst_fields`、`package_version`、`argv`、`peer_id`、`transport`、`serial`、`tx_freq_hz`、`rx_freq_hz`、`tx_gain_db`、`rx_gain_db`、`tx_lo_offset_hz`、`tx_bandwidth_hz`、`mcs_index`、`link_adaptation`、`lock_timeout_s`、`clipping_level`；v2.1.1 起加 `snr_fft_advance_samples`（`snr_db` 用的 FFT window 提早量，0 = v2.1.0 的估計；v2.1.0 的檔案沒有這個欄位，當時一律是 0）與 `tx_settle_guard_s`（B210 每個 burst 前的零值保護段，秒；預設 0.00025，其他 transport 是 `null`。v2.1.0 的檔案沒有這個欄位，當時一律 250 µs）；v2.3.0 之後加 `fft_backoff_samples`（decoder 的 FFT window 提早量，`nv_dec` 用的就是它，預設 3） |
 | `burst` | 每個 preamble 一行（下表） | |
 | `lock` | 失鎖與重新鎖定 | `state`（`acquired`／`lost`）、`off`、`stream_t`（= `off / sample_rate`）、`dev_t`（v2.1.1 起：轉換時的裝置時間，沒有 `rx_time` 的 transport 是 `null`；v2.1.0 的檔案沒有這個欄位） |
 | `rx_time` | UHD 的 `rx_time` tag（開始時一個，每次 overflow 或 retune 一個） | `off`、`dev_t`：這個 sample 的裝置時間 |
@@ -842,6 +842,7 @@ listener callback（見 `node_engine.ProcessNodeWorker`），或在自己的程�
 | `pl` | `ok`、`fcs_fail`（v5 PSDU 的 FCS 失敗，CRC 正確的 subframes 仍會交付）、`fail`（沒有 payload）、`abandoned`（過載保護放棄）、`dropped`（過載保護沒有解）、`null`（header 不是 `ok`，沒有嘗試 payload） |
 | `kind` | payload 解出來時：`data`（至少一個自己 link 的 DATA frame）、`control`（只有 control frame）、`own`（自己 TX 的洩漏，被丟掉）、`foreign`（CRC 正確但不是我們的）、`other` |
 | `mcs`、`seq`、`sf_ok`、`sf_bad`、`lost`、`fcs` | burst 的 MCS、第一個 DATA sequence、CRC 正確與錯誤的 subframes、這個 burst 之前不見的 DATA sequence 數、PSDU 的 FCS 是否通過。header 失敗或 payload 沒解出來時是 `null`（MCS 也是，header 的 MCS 沒有往外送） |
+| `nv_sig`、`nv_dec` | v2.3.0 之後：decoder 本來就量、拿來算 LLR 的兩個雜訊變異數，和 `noise_var` 同單位（每個 sample，線性），4 位有效數字。`nv_sig` 是 SIG 解出來之後，它的 144 個已知 BPSK symbol 的決策導向誤差（等化前），含 LTF 差值看不到的通道估計誤差、TX 失真、IQ 不平衡，所以乾淨的鏈路上通常比 `noise_var` 高一點；`nv_dec` 是和 `noise_var` 同一個 L1 − L2 公式，但兩個 FFT window 跟 decoder 一樣提早 `start` 行的 `fft_backoff_samples` 個 sample。用途：`noise_var` 突然變高時，`nv_dec` 也高表示 L1、L2 本身不一樣（不是 FFT window 晚了吃到下一個 symbol）；`nv_sig` 跟著高表示 SIG 也受到影響，只有 LTF 受影響時 `nv_sig` 只會經過通道估計漏進一部分（合成訊號上，多出來的量約是 `noise_var` 多出來的 0.2 倍，蓋到 SIG 時約 1.4 倍）。只有 v5、payload 有交出 burst（`pl` 是 `ok` 或 `fcs_fail`）時有值，其他是 `null`。不需要額外計算：兩個值本來就在 decoder 裡算好，只是多傳出來；每行多約 38 bytes |
 
 **失鎖的定義**：連續 `--events-lock-timeout`（預設 1 s）沒有一個 `hdr = ok` 且 `kind` 不是 `own` 的 burst，就寫一行
 `lock lost`；下一個這樣的 burst 寫 `lock acquired`。peer 沒有負載時每 0.5 s 左右仍送一個 control burst，所以 1 s

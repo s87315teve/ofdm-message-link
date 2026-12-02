@@ -89,6 +89,10 @@ def test_every_preamble_is_one_event_paired_with_its_outcome(profile, stream):
         assert 10 * np.log10(event.signal_power / event.noise_var) > event.snr_db
         assert 0 < event.peak < CLIPPING_LEVEL and event.clip is False
         assert event.dev_t is None  # no device-time anchors given
+        # The decoder's own noise estimates: same LTF-pair formula a few samples
+        # earlier (so close to noise_var on a clean burst), and the SIG's.
+        assert event.nv_dec > 0 and event.nv_sig > 0
+        assert abs(10 * np.log10(event.nv_dec / event.noise_var)) < 2.0
     assert [e.mcs for e in events] == [(8, 12, 16)[i % 3] for i in range(len(events))]
     assert [lock[0] for lock in locks] == ["acquired"]
 
@@ -97,8 +101,10 @@ def test_pool_and_inline_decoding_give_the_same_events(profile, stream):
     samples, _ = stream
     inline, _, _, _ = _record(profile, samples, workers=1)
     pooled, _, _, _ = _record(profile, samples, workers=2)
-    strip = [(e.off, e.snr_db, e.hdr, e.pl, e.kind, e.mcs, e.fcs) for e in inline]
-    assert strip == [(e.off, e.snr_db, e.hdr, e.pl, e.kind, e.mcs, e.fcs) for e in pooled]
+    strip = [(e.off, e.snr_db, e.hdr, e.pl, e.kind, e.mcs, e.fcs, e.nv_sig, e.nv_dec)
+             for e in inline]
+    assert strip == [(e.off, e.snr_db, e.hdr, e.pl, e.kind, e.mcs, e.fcs, e.nv_sig, e.nv_dec)
+                     for e in pooled]
 
 
 def test_damaged_header_payload_and_a_clipped_burst(profile, stream):
@@ -120,10 +126,46 @@ def test_damaged_header_payload_and_a_clipped_burst(profile, stream):
     events, _, _, _ = _record(profile, damaged)
     by_off = {e.off: e for e in events}
     assert by_off[header].hdr in ("fail", "invalid") and by_off[header].pl is None
+    assert by_off[header].nv_sig is None and by_off[header].nv_dec is None
     assert by_off[payload].hdr == "ok" and by_off[payload].pl in ("fail", "fcs_fail")
     assert by_off[loud].clip is True and by_off[loud].peak >= CLIPPING_LEVEL
     untouched = [e for e in events if e.off not in (header, payload, loud)]
     assert untouched and all(e.pl == "ok" for e in untouched)
+
+
+def test_sig_noise_tells_an_ltf_only_hit_from_a_hit_burst(profile, stream):
+    # Extra noise on the second LTF symbol alone lifts noise_var (L1 - L2) but
+    # reaches the SIG only through the channel estimate; noise that also covers
+    # the SIG lifts nv_sig as much as noise_var.  The SIG's excess over the
+    # LTF's excess is ~0.2 for the first and ~1.4 for the second (calibrated
+    # on 24 bursts at 6/10/16 dB; PRISM results/lotus_pond/2026-12-03_lotus8).
+    samples, _ = stream
+    clean = {e.off: e for e in _record(profile, samples)[0]}
+    rng = np.random.default_rng(5)
+    base = float(np.median([e.noise_var for e in clean.values()]))
+    power = base * (10 ** (10 / 10) - 1)
+
+    def hit(first, last):
+        noisy = samples.copy()
+        for off in clean:
+            n = last - first
+            noisy[off + first : off + last] += (np.sqrt(power / 2) * (
+                rng.normal(size=n) + 1j * rng.normal(size=n))).astype(np.complex64)
+        return {e.off: e for e in _record(profile, noisy)[0]}
+
+    def ratios(events):
+        return [(events[off].nv_sig - clean[off].nv_sig)
+                / (events[off].noise_var - clean[off].noise_var) for off in clean]
+
+    l1 = V5_PREAMBLE_LENGTH - 128
+    ltf_only = hit(l1 + 64, l1 + 128)            # L2
+    whole = hit(l1, V5_FIXED_LENGTH)             # L1, L2 and the SIG
+    assert all(e.pl == "ok" for e in (*ltf_only.values(), *whole.values()))
+    assert max(ratios(ltf_only)) < 0.6
+    assert min(ratios(whole)) > 0.7
+    # nv_dec moves with noise_var: the same symbols, 3 samples earlier.
+    for off in clean:
+        assert ltf_only[off].nv_dec > 2 * clean[off].nv_dec
 
 
 def test_off_by_default_and_delivery_is_unchanged(profile, stream):
@@ -511,8 +553,10 @@ def test_writer_lines_round_trip_and_mark_lost_batches(tmp_path):
     writer = EventLogWriter(str(path), node_id=2, sample_rate=RATE)
     writer.start({"transport": "uhd"})
     row = tuple(BurstEvent(800, 12.5, 3.0, 1003.0, 25.1234, 1e-4, 0.03, 0.5, False, "ok", "ok",
-                           "data", 16, 7, 12, 0, 0, True))
-    writer.on_event("bursts", {"seq": 0, "events": [row],
+                           "data", 16, 7, 12, 0, 0, True, 1.234567e-05, 0.000123456))
+    failed = tuple(BurstEvent(900, 12.6, 3.1, 1003.1, 9.0, 1e-3, 0.03, 0.4, False, "fail",
+                              None, None, None, None, None, None, None, None))
+    writer.on_event("bursts", {"seq": 0, "events": [row, failed],
                                "locks": [("acquired", 800, 3.0, 1003.0, 12.5)],
                                "anchors": [(0, 12.5)], "overflows": []})
     writer.on_event("bursts", {"seq": 3, "events": [], "locks": [], "anchors": [],
@@ -532,6 +576,11 @@ def test_writer_lines_round_trip_and_mark_lost_batches(tmp_path):
     burst = next(r for r in rows if r["k"] == "burst")
     assert (burst["off"], burst["dev_t"], burst["mono"], burst["wall"]) == (800, 12.5, 3.0, 1003.0)
     assert burst["snr_db"] == 25.123 and burst["kind"] == "data" and burst["fcs"] is True
+    # Four significant digits, keys in BURST_FIELDS order after the old ones.
+    assert (burst["nv_sig"], burst["nv_dec"]) == (1.235e-05, 0.0001235)
+    assert list(burst)[4:] == [k for k in BURST_FIELDS if k not in ("mono", "wall")]
+    no_header = [r for r in rows if r["k"] == "burst"][1]
+    assert no_header["nv_sig"] is None and no_header["nv_dec"] is None
     gap = next(r for r in rows if r["k"] == "gap")
     assert gap["lost_batches"] == 2
     lock = next(r for r in rows if r["k"] == "lock")
@@ -550,7 +599,7 @@ def test_writer_lines_round_trip_and_mark_lost_batches(tmp_path):
     with open(path, "a", encoding="utf-8") as handle:
         handle.write('{"k":"burst","off":')
     assert len(read_events(str(path))) == len(rows)
-    assert len(read_events(str(path), kinds=["burst"])) == 1
+    assert len(read_events(str(path), kinds=["burst"])) == 2
 
 
 def _with_snr_advance(profile, samples):
@@ -600,6 +649,8 @@ def test_the_snr_fft_advance_option_reaches_the_profile_and_the_start_line(tmp_p
     node_app.open_events(args, setup, spec, node_app.udp_factory(args, setup)).stop()
     (start,) = read_events(str(path), kinds=["start"])
     assert start["snr_fft_advance_samples"] == expected
+    # nv_dec's window advance, whatever the SNR one is.
+    assert start["fft_backoff_samples"] == setup.resolved.profile.config.phy.rx.fft_backoff_samples
 
 
 @pytest.mark.parametrize("value", ["-1", "9", "2.5"])

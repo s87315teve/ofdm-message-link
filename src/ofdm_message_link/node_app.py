@@ -691,6 +691,7 @@ def open_events(args, setup: node_options.NodeSetup, spec: NodeSpec, factory):
         "clipping_level": CLIPPING_LEVEL,
         "tx_settle_guard_s": tx_settle_guard_s(factory),
         "snr_fft_advance_samples": setup.resolved.profile.config.phy.rx.snr_fft_advance_samples,
+        "fft_backoff_samples": setup.resolved.profile.config.phy.rx.fft_backoff_samples,
     })
     return writer
 

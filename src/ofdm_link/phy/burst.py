@@ -339,6 +339,13 @@ class BurstDiagnostics:
     llr_saturation_rate: float
     decoder_latency_seconds: float
     decode_outcome: str
+    # v5 only (None on legacy bursts): the two noise variances the decoder
+    # weighed for its LLRs, per sample, linear.  ``header_noise_variance`` is
+    # the decision-directed error of the decoded SIG; ``ltf_noise_variance``
+    # is the LTF-pair difference with the decoder's own FFT windows
+    # (``fft_backoff_samples`` early), before channel smoothing pools it.
+    header_noise_variance: float | None = None
+    ltf_noise_variance: float | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.acquisition, (AcquisitionResult, V5Acquisition)):
@@ -384,6 +391,10 @@ class BurstDiagnostics:
             or self.estimated_noise_variance <= 0.0
         ):
             raise BurstDecodeError("estimated_noise_variance must be positive and finite")
+        for name in ("header_noise_variance", "ltf_noise_variance"):
+            value = getattr(self, name)
+            if value is not None and (not np.isfinite(value) or value <= 0.0):
+                raise BurstDecodeError(f"{name} must be positive and finite")
         if (
             type(self.llr_saturation_count) is not int
             or self.llr_saturation_count < 0

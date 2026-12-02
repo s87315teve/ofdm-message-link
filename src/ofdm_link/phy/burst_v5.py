@@ -498,6 +498,8 @@ def _decode_v5_acquired(
         llr_saturation_rate=soft.saturation_rate,
         decoder_latency_seconds=decoder_latency,
         decode_outcome="decoded" if result.fcs_ok else "payload_decode_failed",
+        header_noise_variance=header_noise,
+        ltf_noise_variance=float(ltf.noise_variance),
     )
     return DecodedPsduBurst(
         body=bytes(result.body),

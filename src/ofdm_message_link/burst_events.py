@@ -17,7 +17,11 @@ of the burst:
   ``clip`` = ``peak >= CLIPPING_LEVEL`` (1900/2048, the level rx_app uses);
 * how it decoded: the header (``hdr``), the payload (``pl``) and, for a
   decoded payload, what it carried (``kind``, ``mcs``, ``seq``, ``sf_ok``,
-  ``sf_bad``, ``lost``, ``fcs``).
+  ``sf_bad``, ``lost``, ``fcs``);
+* for a decoded v5 burst, the two noise variances the decoder already
+  measured (``nv_sig``: decision-directed on the decoded SIG; ``nv_dec``:
+  the LTF pair with the decoder's FFT windows), so a jump in ``noise_var``
+  can be told apart from a burst that really was hit.
 
 The transmit side adds one ``sent`` line per burst the transport accepted
 (sequence range, MCS, the MCS the aggregation wait sized it with, attempt),
@@ -102,6 +106,8 @@ class BurstEvent(NamedTuple):
     sf_bad: int | None
     lost: int | None
     fcs: bool | None
+    nv_sig: float | None = None
+    nv_dec: float | None = None
 
 
 BURST_FIELDS = BurstEvent._fields
@@ -111,7 +117,7 @@ class _Open:
     """A record still waiting for an outcome (mutable, child side only)."""
 
     __slots__ = ("off", "mono", "wall", "snr_db", "noise_var", "signal_power", "peak",
-                 "hdr", "pl", "link", "pending_payload")
+                 "hdr", "pl", "link", "noise", "pending_payload")
 
     def __init__(self, off: int, mono: float, wall: float, snr_db, noise_var,
                  signal_power) -> None:
@@ -125,6 +131,7 @@ class _Open:
         self.hdr = "invalid"
         self.pl: str | None = None
         self.link: tuple | None = None
+        self.noise: tuple = (None, None)
         self.pending_payload = False
 
 
@@ -187,14 +194,21 @@ class BurstEventRecorder:
 
     def link(self, burst_start: int | None, kind: str, mcs: int | None, seq: int | None,
              sf_ok: int | None, sf_bad: int | None, lost: int | None,
-             fcs: bool | None) -> None:
-        """What a decoded burst carried (from :meth:`MessageReceiver._accept`)."""
+             fcs: bool | None, *, nv_sig: float | None = None,
+             nv_dec: float | None = None) -> None:
+        """What a decoded burst carried (from :meth:`MessageReceiver._accept`).
+
+        ``nv_sig`` and ``nv_dec`` are the decoder's SIG and LTF noise
+        variances (``BurstDiagnostics.header_noise_variance`` and
+        ``ltf_noise_variance``), None when the burst has none.
+        """
 
         record = self._find(burst_start)
         if record is None:
             self.unmatched_links += 1
             return
         record.link = (kind, mcs, seq, sf_ok, sf_bad, lost, fcs)
+        record.noise = (nv_sig, nv_dec)
         self._finish(record)
 
     def dropped(self, count: int) -> None:
@@ -402,7 +416,7 @@ class BurstEventRecorder:
             events.append(BurstEvent(
                 record.off, dev_t, record.mono, record.wall, record.snr_db, record.noise_var,
                 record.signal_power, peak, None if peak is None else peak >= CLIPPING_LEVEL,
-                record.hdr, record.pl, *link,
+                record.hdr, record.pl, *link, *record.noise,
             ))
         if self._locked is True and self._last_peer_off is not None:
             end_dev = (self._device_time(self._stream_end, anchors, offsets)
@@ -422,6 +436,12 @@ class BurstEventRecorder:
 
 def _round(value: Any, digits: int) -> Any:
     return round(value, digits) if isinstance(value, float) else value
+
+
+def _significant(value: Any, digits: int) -> Any:
+    """``value`` to ``digits`` significant digits (a short JSON number); others unchanged."""
+
+    return float(f"{value:.{digits}g}") if isinstance(value, float) else value
 
 
 class EventLogWriter:
@@ -582,6 +602,9 @@ class EventLogWriter:
             mono, wall = fields.pop("mono"), fields.pop("wall")
             for key in ("snr_db", "peak"):
                 fields[key] = _round(fields[key], 3)
+            # 4 digits (within 0.005 dB) keep the two new fields to ~38 bytes a line.
+            for key in ("nv_sig", "nv_dec"):
+                fields[key] = _significant(fields[key], 4)
             if fields["dev_t"] is not None:
                 fields["dev_t"] = round(fields["dev_t"], 9)
             self._write("burst", fields, mono=mono, wall=wall)
