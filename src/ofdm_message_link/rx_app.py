@@ -184,6 +184,10 @@ class ReceiveWorker:
         if callable(configure):
             configure(ReceiveFeed(self._min_feed_samples, self._max_merge_wait_s))
         source.start()
+        # Device times count from this stream's first sample (UHD only).
+        set_clock = getattr(self._receiver, "set_device_clock", None)
+        if callable(set_clock):
+            set_clock(getattr(source, "device_time_at", None))
         self._finish_timed_out = False
         with self._lock:
             self._source = source

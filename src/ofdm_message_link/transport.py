@@ -540,6 +540,12 @@ class UhdSampleSink:
         self._readback: dict[str, object] | None = None
         # Gain read back after an operator change; None until the first one.
         self._gain_db: float | None = None
+        # Device seconds at which the first sample handed to the last accepted
+        # send goes on the air (its tx_time plus the settle guard); None before.
+        self.last_send_device_time: float | None = None
+        # (host time.monotonic() before, device seconds, host after) around the
+        # device-clock read of the latest send; None before the first send.
+        self.last_clock_pair: tuple[float, float, float] | None = None
 
     @property
     def description(self) -> str:
@@ -594,14 +600,19 @@ class UhdSampleSink:
         guard = int(round(self._limits.tx_settle_guard_seconds * float(self._settings.sample_rate)))
         if guard:
             scaled = np.concatenate((np.zeros(guard, dtype=np.complex64), scaled))
+        host_before = time.monotonic()
+        device_now = _device_time_now(self._sink_block)
+        self.last_clock_pair = (host_before, device_now, time.monotonic())
         start = max(
-            _device_time_now(self._sink_block) + self._limits.tx_lead_seconds,
+            device_now + self._limits.tx_lead_seconds,
             self._next_free_device_time + self._limits.tx_burst_gap_seconds,
         )
         if not self._source_block.enqueue(scaled, start):
             self._rejected_full += 1
             return False
-        self._next_free_device_time = start + scaled.size / float(self._settings.sample_rate)
+        rate = float(self._settings.sample_rate)
+        self._next_free_device_time = start + scaled.size / rate
+        self.last_send_device_time = start + guard / rate
         self._bursts_sent += 1
         return True
 
@@ -893,6 +904,13 @@ class UhdSampleSource:
             return 0, ()
         return self._gaps.anchors()
 
+    def device_time_at(self, offset: int) -> float | None:
+        """Device seconds of the sample at stream ``offset`` (counted as in
+        :meth:`time_anchors`), from its ``rx_time`` anchors; None if unknown."""
+
+        gaps = self._gaps
+        return None if gaps is None else gaps.device_time_at(offset)
+
     def snapshot(self) -> dict[str, object]:
         faults = (
             None
@@ -1005,6 +1023,18 @@ class RxTimeGapCounter:
 
         with self._anchor_lock:
             return self._anchors_total, tuple(self._anchors)
+
+    def device_time_at(self, offset: int) -> float | None:
+        """Device seconds of stream ``offset`` from the last published tag at or before it.
+
+        None before the first tag, or when that tag has left the history.
+        """
+
+        with self._anchor_lock:
+            for anchor_offset, anchor_seconds, _lost in reversed(self._anchors):
+                if anchor_offset <= offset:
+                    return anchor_seconds + (offset - anchor_offset) / self._rate
+        return None
 
 
 def _actual_sample_rate(block: Any, requested: float) -> float:

@@ -92,7 +92,14 @@ A custom reporter implements :class:`FeedbackReporter` the same way, is built
 as ``Class(context: ReporterContext, **kwargs)``, and should set a nonzero
 ``reporter_id`` (0 is the default reporter) so the peer can tell its reports
 apart.  Extra measurements travel in ``FeedbackReport.extras`` as TLVs with
-type 0x80-0xFF.
+type 0x80-0xFF.  Two optional reporter methods (v2.4.0, UHD only; never
+called on udp or Pluto) hand out the radio's device time, in seconds, on the
+transmit thread: ``on_transmitted(report_seq, device_time_s)`` when the burst
+carrying that report goes on the air (its first preamble sample), and
+``on_clock_pair(host_before_s, device_s, host_after_s)``, at most once a
+second, a device-clock read between two ``time.monotonic()`` reads.  The
+receiving side's ``FeedbackReport.received_device_time_s`` is the device time
+the carrying burst's preamble started at.
 """
 
 from __future__ import annotations
@@ -144,6 +151,10 @@ class FeedbackReport:
     2**16 for the others).  ``window_s`` is the measurement window the SNR
     statistics cover, ``age_s`` the time from the window end to encoding.
     ``received_t_s`` is set locally by the node that received the report.
+    ``received_device_time_s`` (v2.4.0) too: the receiver's device time, in
+    seconds, of the first preamble sample of the burst the report came in
+    (UHD ``rx_time``; None on transports without a device clock, or when the
+    receive stream has no anchor for that sample).
     ``session_id`` (a TLV on the wire) is drawn at random each time the
     peer's reporter starts, so a peer restart is recognised at once even
     though ``report_seq`` and the counters start again from 0; None if the
@@ -171,6 +182,7 @@ class FeedbackReport:
     extras: tuple[tuple[int, bytes], ...] = ()
     received_t_s: float | None = None
     session_id: int | None = None
+    received_device_time_s: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

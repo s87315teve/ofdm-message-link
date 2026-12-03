@@ -31,7 +31,7 @@ import itertools
 import threading
 import time
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
@@ -749,12 +749,15 @@ class ControlContext:
     """What the receiver knows about the burst a CONTROL frame came in.
 
     ``link_snr_db`` is that burst's preamble SNR, None if it was not measured.
+    ``device_time_s`` is the device time of the burst's first preamble sample,
+    None without a device clock (:meth:`MessageReceiver.set_device_clock`).
     """
 
     t_s: float
     mcs_index: int | None
     link_snr_db: float | None
     control_sequence: int
+    device_time_s: float | None = None
 
 
 class ControlVerdict(enum.Enum):
@@ -851,6 +854,9 @@ class MessageReceiver:
         self._decode_errors: deque[str] = deque(maxlen=BURST_REPORT_HISTORY)
         # Per-burst events (node_app --events): None unless enable_burst_events.
         self._burst_recorder = None
+        # Device time of a stream offset (set_device_clock), and the offset its stream began at.
+        self._device_clock: Callable[[int], float | None] | None = None
+        self._device_clock_base = 0
         # One worker keeps the original inline decoder untouched.  More move
         # each burst's payload decode, and its quality measurement, to worker
         # processes while acquisition and headers stay on this owner.
@@ -885,6 +891,17 @@ class MessageReceiver:
 
         self._burst_recorder = recorder
         self._decoder.burst_observer = recorder
+
+    def set_device_clock(self, clock: Callable[[int], float | None] | None) -> None:
+        """Device time for :class:`ControlContext`, from the stream that starts now.
+
+        ``clock(offset)`` gives the device seconds of the sample ``offset``
+        samples into the stream fed from here on (a UHD source's
+        ``device_time_at``), or None; ``None`` turns device times off.
+        """
+
+        self._device_clock = clock
+        self._device_clock_base = self._stats.samples_consumed
 
     @property
     def decode_workers(self) -> int:
@@ -1291,6 +1308,7 @@ class MessageReceiver:
                     mcs_index=context.mcs_index,
                     link_snr_db=self._snr_at(context.burst_start),
                     control_sequence=frame.sequence,
+                    device_time_s=self._device_time_at(context.burst_start),
                 ),
             )
         except Exception:
@@ -1330,6 +1348,13 @@ class MessageReceiver:
     def _bounded_lost(self, lost: int) -> int:
         limit = self._tracker.max_gap
         return lost if limit is None else min(lost, limit)
+
+    def _device_time_at(self, burst_start: int | None) -> float | None:
+        clock = self._device_clock
+        if clock is None or burst_start is None:
+            return None
+        offset = burst_start - self._device_clock_base
+        return clock(offset) if offset >= 0 else None
 
     def _snr_at(self, burst_start: int | None) -> float | None:
         return None if burst_start is None else self._decoder.snr_at(burst_start)

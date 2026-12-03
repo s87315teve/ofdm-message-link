@@ -198,6 +198,14 @@ class BurstPolicy(Protocol):
     # next data burst will most likely get, without deciding it (no side
     # effects).  The worker sizes its aggregation wait with it; without it, or
     # when it returns None, the wait is sized at the transmitter's active entry.
+    #
+    # Optional (v2.4.0): ``on_air(burst, device_time_s, clock_pair)``, called
+    # right after ``on_sent`` when the transport has a device clock (UHD; the
+    # sink's ``last_send_device_time``).  ``device_time_s`` is the device time,
+    # in seconds, of the burst's first preamble sample (the sink's settle
+    # guard and the burst's own leading guard skipped); ``clock_pair`` is
+    # (host ``time.monotonic()`` before, device seconds, host after) around
+    # the device-clock read of that send.  Never called on udp or Pluto.
 
 
 @dataclass(frozen=True, slots=True)
@@ -484,6 +492,7 @@ class TransmitWorker:
                 if self._policy is not None:
                     self._policy_call("on_sent", None, self._policy.on_sent,
                                       unsent.burst, self._clock())
+                    self._tell_on_air(sink, unsent.burst)
             except Exception as error:  # surfaced in the window, never silent
                 text = f"{type(error).__name__}: {error}"
                 if self._encode_dropped_now:
@@ -654,6 +663,17 @@ class TransmitWorker:
                 f"policy.{name}", f"policy {name}: {type(error).__name__}: {error}"
             )
             return fallback
+
+    def _tell_on_air(self, sink, burst: OutgoingBurst) -> None:
+        """The policy's optional ``on_air``: when the burst's preamble goes on the air."""
+
+        on_air = getattr(self._policy, "on_air", None)
+        sink_time = getattr(sink, "last_send_device_time", None)
+        if on_air is None or sink_time is None:
+            return
+        profile = self._transmitter.profile
+        device_time_s = sink_time + profile.guard_pre_samples / float(profile.sample_rate)
+        self._policy_call("on_air", None, on_air, burst, device_time_s, sink.last_clock_pair)
 
     def _admit(self, pending: deque[_Pending], item: _Submitted) -> None:
         """Fragment one submitted message onto the end of ``pending``."""

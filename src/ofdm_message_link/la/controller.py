@@ -62,6 +62,7 @@ except ImportError:  # pragma: no cover - replaced by the link-layer merge
         mcs_index: int | None
         link_snr_db: float | None
         control_sequence: int
+        device_time_s: float | None = None
 
     class ControlVerdict(enum.Enum):  # type: ignore[no-redef]
         ACCEPT = 0
@@ -97,6 +98,9 @@ the worker sleeps makes a report due ``period_ms`` after the last one, and
 nothing on the receive side can wake the worker earlier."""
 PEER_LOSS_WINDOW_S = 10.0
 FEEDBACK_EVENT_MIN_S = 0.1
+CLOCK_PAIR_INTERVAL_S = 1.0
+"""At most one host/device clock pair per this much host time goes to the
+reporter's optional ``on_clock_pair``."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,6 +257,10 @@ class LinkController:
         # LA ignores as old does not refresh the feedback age either.
         self._feedback = FeedbackTracker(rebaseline_after_s=self._stale_after_s)
         self._last_feedback_event_t: float | None = None
+        # report_seq of the FEEDBACK the latest control plan carries (None: no
+        # report), and the host time of the last clock pair handed on.
+        self._report_in_plan: int | None = None
+        self._last_clock_pair_t: float | None = None
         self._counts = {
             "decisions": 0,
             "feedback_sent": 0,
@@ -417,6 +425,7 @@ class LinkController:
     def control_plan(self, now: float, *, idle: bool) -> ControlPlan:
         events: list[tuple[str, dict[str, Any]]] = []
         with self._lock:
+            self._report_in_plan = None
             due = self._guard("reporter_errors", "due", False, self._reporter.due, now)
             report = (
                 self._guard("reporter_errors", "build", None, self._reporter.build, now)
@@ -446,6 +455,7 @@ class LinkController:
             except Exception as error:  # e.g. a custom reporter's TLVs do not fit
                 self._failed("reporter_errors", "encode_feedback", error)
                 return ControlPlan()
+            self._report_in_plan = report.report_seq
             carrier = self._control_entry if control_only else data_entry
             if carrier.index <= ROBUST_MAX_MCS:
                 self._last_robust_t = now
@@ -497,6 +507,35 @@ class LinkController:
                 self._counts["control_bursts"] += 1
             self._guard("la_errors", "on_sent", None, self._la.on_sent, record)
 
+    def on_air(self, burst: Any, device_time_s: float,
+               clock_pair: tuple[float, float, float]) -> None:
+        """Device times for the reporter's optional hooks (transports with a device clock).
+
+        ``on_transmitted(report_seq, device_time_s)`` when ``burst`` carried
+        the report of the latest control plan; ``on_clock_pair(host_before_s,
+        device_s, host_after_s)`` at most every :data:`CLOCK_PAIR_INTERVAL_S`.
+        """
+
+        with self._lock:
+            report_seq, self._report_in_plan = self._report_in_plan, None
+            on_transmitted = getattr(self._reporter, "on_transmitted", None)
+            # A plan whose standalone burst failed to encode leaves the data
+            # burst without CONTROL frames: the report never went out.
+            if report_seq is not None and on_transmitted is not None and tuple(
+                getattr(burst, "control_sequences", ()) or ()
+            ):
+                self._guard("reporter_errors", "on_transmitted", None, on_transmitted,
+                            report_seq, device_time_s)
+            on_clock_pair = getattr(self._reporter, "on_clock_pair", None)
+            host_before = clock_pair[0]
+            if on_clock_pair is not None and (
+                self._last_clock_pair_t is None
+                or host_before - self._last_clock_pair_t >= CLOCK_PAIR_INTERVAL_S - 1e-9
+            ):
+                self._last_clock_pair_t = host_before
+                self._guard("reporter_errors", "on_clock_pair", None, on_clock_pair,
+                            *clock_pair)
+
     # -- ControlHandler ---------------------------------------------------------
 
     def on_control(self, payload: bytes, context: ControlContext) -> ControlVerdict:
@@ -526,7 +565,8 @@ class LinkController:
                 return ControlVerdict.ACCEPT
             if decoded.feedback is not None:
                 now = self._clock()
-                report = replace(decoded.feedback, received_t_s=now)
+                report = replace(decoded.feedback, received_t_s=now,
+                                 received_device_time_s=context.device_time_s)
                 self._counts["feedback_received"] += 1
                 delta = self._feedback.update(report, now)
                 if delta is None:
