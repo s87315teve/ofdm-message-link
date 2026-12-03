@@ -396,3 +396,28 @@ def test_an_idle_nodes_report_and_clock_pair_reach_its_reporter_through_the_work
     # Each control-only burst's preamble: the sink's time plus 16 guard samples at 10 MS/s.
     assert reporter.transmitted[0][1] == pytest.approx(sink.times[0] + 1.6e-6, abs=1e-12)
     assert reporter.pairs[0] == (25.0, 19.95, 25.001)  # the first send's pair
+
+
+def test_a_standalone_reports_time_is_its_control_bursts_not_the_data_burst_after_it():
+    class OneReport(_TimedReporter):
+        def due(self, now_s):  # one report, then link headers only
+            return self.built == 0
+
+    reporter = OneReport()
+    ctl, _, la, *_ = _controller(codec=None, reporter=reporter, clock=time.monotonic)
+    la.mcs = 15  # data above MCS 9: the first report goes standalone at the control MCS
+    profile = build_phy_profile(load_link_config("configs/default.yaml"))
+    worker, bridge = _start(profile, policy=ctl)
+    assert worker.submit("t", b"queued data")
+    sink = _TimedSink()
+    worker.start()
+    worker.attach(sink)
+    try:
+        assert _wait_for(lambda: len(bridge.sent.values) >= 2)
+    finally:
+        worker.stop()
+
+    control, data = bridge.sent.values[:2]
+    assert control.control_only and control.standalone and data.mcs_index == 15
+    # The report went in the first send (the standalone control burst), 16 guard samples in.
+    assert reporter.transmitted == [(1, pytest.approx(sink.times[0] + 1.6e-6, abs=1e-12))]

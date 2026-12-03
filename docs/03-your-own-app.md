@@ -392,6 +392,9 @@ transport 的 TX 與 RX 開的是同一台 B210（同一個 `--serial`），`on_
 `on_clock_pair` 不另外讀 radio：它用發送端排每個 timed burst 時本來就讀的那一次。node 完全不發送時（沒有 burst）
 就沒有 pair；閒置的 node 仍會每 `keepalive_ms` 送 control burst。Report 是 build 之後才送出，所以 `on_transmitted`
 一定在 `build` 之後；一份 report 若沒有送出（encode 或 send 失敗而丟掉），就不會有 `on_transmitted`。
+`on_transmitted` 給的是排定的 `tx_time`，不是量到的：radio 因為太晚而丟掉的 burst，peer 收不到，那份 report 就只是
+沒有配對，不會配錯。Radio 重新 attach（停止再啟動）之後，裝置時間可能從新的基準重新開始，跨過重新 attach 的那次交換
+可能是離群值。
 
 內建 reporter 在收到 peer 的 DATA burst、或有 PSDU 的 FCS 失敗時，讓下一份 report 在 `period_ms`
 後到期；其他時候每 `keepalive_ms` 一份。Control-only burst 只更新 SNR 統計，不讓 report 到期，否則

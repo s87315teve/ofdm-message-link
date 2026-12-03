@@ -155,7 +155,8 @@ decode 分到 thread 上幾乎不會變快；分到 process 才能真的用到�
   RF B 收（`UhdDuplexFactory`）。`--transport udp`（預設）時兩個 UDP sample
   socket 取代 radio，一台 PC 上就有完整的雙向 link。
 - **`LinkController`**（`la/controller.py`）把 link adaptation 接到 link layer，實作三個 hook：
-  **BurstPolicy**（TX worker 每個 data burst 之前問它 MCS 與 CONTROL payload）、**ControlHandler**
+  **BurstPolicy**（TX worker 每個 data burst 之前問它 MCS 與 CONTROL payload；v2.4.0 起 UHD 的 burst 送出後還有選用的
+  `on_air`，把 preamble 上天線的裝置時間交給 reporter 的選用 hook）、**ControlHandler**
   （receiver 把每個收到的 CONTROL frame 交給它）、**ReceiveObserver**（RX worker 每個 chunk 之後把
   peer 的 preamble SNR、DATA burst 的結果與 RX health 交給它）。所有呼叫在一把 lock 下；演算法丟例外時
   計數並沿用目前的 MCS，TX 與 RX 不會停。
