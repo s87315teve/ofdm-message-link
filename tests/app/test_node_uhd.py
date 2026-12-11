@@ -420,3 +420,189 @@ def test_the_events_start_line_has_no_tx_guard_without_a_b210(tmp_path):
     node_app.open_events(args, setup, spec, node_app.udp_factory(args, setup)).stop()
     (start,) = read_events(str(path), kinds=["start"])
     assert "tx_settle_guard_s" in start and start["tx_settle_guard_s"] is None
+
+
+# --------------------------------------------------------------------------
+# --tx-lead-ms: how far past the device clock each burst is timed
+# --------------------------------------------------------------------------
+
+
+class _DeviceClock:
+    def get_time_now(self):
+        return 10.0
+
+
+class _StartQueue:
+    def __init__(self):
+        self.bursts = []
+
+    def enqueue(self, samples, start):
+        self.bursts.append((start, samples))
+        return True
+
+
+def _fake_sink(limits):
+    from types import SimpleNamespace
+
+    from ofdm_message_link import transport
+
+    sink = transport.UhdSampleSink(SimpleNamespace(sample_rate=5_000_000.0), rf_enable=None,
+                                   limits=limits)
+    sink._sink_block = _DeviceClock()
+    sink._source_block = _StartQueue()
+    return sink
+
+
+def test_the_tx_lead_defaults_to_the_sinks_own_50_ms():
+    from ofdm_message_link import transport
+
+    args = node_options.parse_args(_uhd_args("--enable-rf", "--acknowledgement", ACK))
+    assert args.tx_lead_ms is None
+    setup = node_options.resolve_node(args)
+    factory = node_app.uhd_factory(args, setup, serial=args.serial,
+                                   tx_gain_db=args.tx_gain, rx_gain_db=args.rx_gain)
+    # None: no limits are handed over, so the sink is built exactly as before.
+    assert factory.tx_lead_s is None
+    assert factory.sink_limits() is None
+    assert transport.UhdSinkLimits().tx_lead_seconds == 0.05
+    sink = _fake_sink(None)
+    assert sink.send(np.ones(1000, dtype=np.complex64))
+    ((start, _),) = sink._source_block.bursts
+    assert start == 10.0 + 0.05
+    assert sink.last_send_device_time == 10.0 + 0.05 + 1250 / 5e6
+
+
+def test_the_tx_lead_option_reaches_the_sink(monkeypatch):
+    from ofdm_message_link import transport
+
+    args = node_options.parse_args(_uhd_args("--tx-lead-ms", "2", "--enable-rf",
+                                             "--acknowledgement", ACK))
+    setup = node_options.resolve_node(args)
+    factory = node_app.uhd_factory(args, setup, serial=args.serial,
+                                   tx_gain_db=args.tx_gain, rx_gain_db=args.rx_gain)
+    assert factory.tx_lead_s == 0.002
+    assert factory.tx_settle_guard_s is None
+    assert pickle.loads(pickle.dumps(factory)) == factory
+    built = []
+
+    class Sink:
+        def __init__(self, settings, token, *, peak_amplitude, limits):
+            built.append(limits)
+
+    class Source:
+        def __init__(self, settings, *, recv_frames):
+            pass
+
+    monkeypatch.setattr(transport, "UhdSampleSink", Sink)
+    monkeypatch.setattr(transport, "UhdSampleSource", Source)
+    factory()
+    # Only the lead changes; the settle guard and the rest stay the sink's own.
+    assert built == [transport.UhdSinkLimits(tx_lead_seconds=0.002)]
+    assert built[0].tx_settle_guard_seconds == 250e-6
+
+
+def test_the_tx_lead_and_guard_options_reach_the_sink_together(monkeypatch):
+    from ofdm_message_link import transport
+
+    args = node_options.parse_args(_uhd_args("--tx-lead-ms", "5", "--tx-guard-us", "1000",
+                                             "--enable-rf", "--acknowledgement", ACK))
+    setup = node_options.resolve_node(args)
+    factory = node_app.uhd_factory(args, setup, serial=args.serial,
+                                   tx_gain_db=args.tx_gain, rx_gain_db=args.rx_gain)
+    assert factory.sink_limits() == transport.UhdSinkLimits(
+        tx_lead_seconds=0.005, tx_settle_guard_seconds=1e-3)
+
+
+@pytest.mark.parametrize(("lead", "guard"), [(None, None), (0.002, None), (0.002, 1e-3),
+                                             (0.0005, 1e-3)])
+def test_the_sink_times_each_burst_with_the_lead_it_was_given(lead, guard):
+    from ofdm_message_link import transport
+
+    given = {}
+    if lead is not None:
+        given["tx_lead_seconds"] = lead
+    if guard is not None:
+        given["tx_settle_guard_seconds"] = guard
+    limits = transport.UhdSinkLimits(**given) if given else None
+    sink = _fake_sink(limits)
+    rate = 5_000_000.0
+    used_lead = 0.05 if lead is None else lead
+    used_guard = 250e-6 if guard is None else guard
+    for _ in range(2):
+        assert sink.send(np.ones(1000, dtype=np.complex64))
+    (first, burst), (second, _) = sink._source_block.bursts
+    # tx_time is the device clock plus the lead, and the guard's zeros are
+    # the first samples sent from it: the preamble is on the air lead + guard
+    # after the clock read, also when the lead is shorter than the guard.
+    assert first == pytest.approx(10.0 + used_lead)
+    zeros = int(round(used_guard * rate))
+    assert not np.any(burst[:zeros]) and burst[zeros] != 0
+    # A burst queued behind another goes the 20 us gap after its end, whatever the lead.
+    assert second == pytest.approx(first + burst.size / rate + 20e-6)
+    assert sink.last_send_device_time == pytest.approx(second + zeros / rate)
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "-0", "nan", "inf", "-inf"])
+def test_a_tx_lead_that_is_not_finite_and_positive_is_refused(value):
+    with pytest.raises(SystemExit):
+        node_options.parse_args(_uhd_args("--tx-lead-ms", value))
+
+
+@pytest.mark.parametrize("value", ["1", "0.5", "0.001"])
+def test_a_small_tx_lead_is_taken(value):
+    # No lower bound: the sweep goes down to 1-2 ms and beyond on purpose.
+    args = node_options.parse_args(_uhd_args("--tx-lead-ms", value))
+    assert args.tx_lead_ms == float(value)
+
+
+@pytest.mark.parametrize("lead", [0.0, -0.01, float("nan"), float("inf"), "0.05", True, None])
+def test_the_sink_limits_refuse_a_lead_that_is_not_finite_and_positive(lead):
+    from ofdm_message_link import transport
+
+    with pytest.raises(ValueError):
+        transport.UhdSinkLimits(tx_lead_seconds=lead)
+
+
+@pytest.mark.parametrize("lead", [0.0, -1e-3, float("nan"), float("inf")])
+def test_a_factory_with_a_bad_lead_fails_before_any_child(lead):
+    factory = UhdDuplexFactory(serial="F1", sample_rate=5_000_000, tx_frequency=2.42e9,
+                               rx_frequency=2.46e9, tx_gain_db=0.0, rx_gain_db=30.0,
+                               acknowledgement=ACK, tx_lead_s=lead)
+    with pytest.raises(ValueError):
+        factory.settings()
+
+
+def test_the_tx_lead_is_refused_on_other_transports():
+    for transport in ("udp", "pluto"):
+        with pytest.raises(SystemExit):
+            node_options.parse_args(["--node-id", "1", "--transport", transport, "--serial",
+                                     "x", "--tx-lead-ms", "5"])
+
+
+@pytest.mark.parametrize(("extra", "expected"), [((), 0.05), (("--tx-lead-ms", "2"), 0.002)])
+def test_the_events_start_line_records_the_tx_lead(tmp_path, extra, expected):
+    from ofdm_message_link.burst_events import read_events
+
+    path = tmp_path / "events.jsonl"
+    args = node_options.parse_args(_uhd_args(*extra, "--events", str(path), "--enable-rf",
+                                             "--acknowledgement", ACK))
+    setup = node_options.resolve_node(args)
+    spec = node_app.build_spec(args, setup)
+    factory = node_app.uhd_factory(args, setup, serial=args.serial,
+                                   tx_gain_db=args.tx_gain, rx_gain_db=args.rx_gain)
+    node_app.open_events(args, setup, spec, factory).stop()
+    (start,) = read_events(str(path), kinds=["start"])
+    assert start["tx_lead_s"] == expected
+    assert start["tx_settle_guard_s"] == pytest.approx(250e-6)
+
+
+def test_the_events_start_line_has_no_tx_lead_without_a_b210(tmp_path):
+    from ofdm_message_link.burst_events import read_events
+
+    path = tmp_path / "events.jsonl"
+    args = node_options.parse_args(["--node-id", "1", "--headless", "--events", str(path)])
+    setup = node_options.resolve_node(args)
+    spec = node_app.build_spec(args, setup)
+    node_app.open_events(args, setup, spec, node_app.udp_factory(args, setup)).stop()
+    (start,) = read_events(str(path), kinds=["start"])
+    assert "tx_lead_s" in start and start["tx_lead_s"] is None

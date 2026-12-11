@@ -588,6 +588,8 @@ def uhd_factory(args, setup: node_options.NodeSetup, *, serial: str, tx_gain_db:
         peak_amplitude=args.peak_amplitude,
         tx_settle_guard_s=(None if getattr(args, "tx_guard_us", None) is None
                            else args.tx_guard_us * 1e-6),
+        tx_lead_s=(None if getattr(args, "tx_lead_ms", None) is None
+                   else args.tx_lead_ms / 1e3),
     )
     factory.settings()  # every B210 setting checked here (ValueError), before a child exists
     return factory
@@ -690,6 +692,7 @@ def open_events(args, setup: node_options.NodeSetup, spec: NodeSpec, factory):
         "lock_timeout_s": spec.lock_timeout_s,
         "clipping_level": CLIPPING_LEVEL,
         "tx_settle_guard_s": tx_settle_guard_s(factory),
+        "tx_lead_s": tx_lead_s(factory),
         "snr_fft_advance_samples": setup.resolved.profile.config.phy.rx.snr_fft_advance_samples,
         "fft_backoff_samples": setup.resolved.profile.config.phy.rx.fft_backoff_samples,
     })
@@ -706,6 +709,18 @@ def tx_settle_guard_s(factory) -> float | None:
     from .transport import UhdSinkLimits
 
     return float(UhdSinkLimits().tx_settle_guard_seconds)
+
+
+def tx_lead_s(factory) -> float | None:
+    """How far past the device clock the B210 sink times each burst; None on other transports."""
+
+    if not isinstance(factory, UhdDuplexFactory):
+        return None
+    if factory.tx_lead_s is not None:
+        return float(factory.tx_lead_s)
+    from .transport import UhdSinkLimits
+
+    return float(UhdSinkLimits().tx_lead_seconds)
 
 
 def run_headless(args, setup: node_options.NodeSetup, spec: NodeSpec) -> int:

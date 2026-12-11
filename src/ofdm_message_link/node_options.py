@@ -199,6 +199,14 @@ def _tx_guard_us(value: str) -> float:
     return parsed
 
 
+def _tx_lead_ms(value: str) -> float:
+    # No lower bound on purpose: a sweep down to 1-2 ms is what it is for.
+    parsed = float(value)
+    if not (math.isfinite(parsed) and parsed > 0.0):
+        raise argparse.ArgumentTypeError("must be a finite positive number of ms")
+    return parsed
+
+
 def _snr_fft_advance(value: str) -> int:
     parsed = int(value)
     if not 0 <= parsed <= MAX_FFT_BACKOFF_SAMPLES:
@@ -292,6 +300,10 @@ def build_parser() -> argparse.ArgumentParser:
                       help=("uhd: zeros sent before every burst so the front end settles after "
                             "key-up, in microseconds (default: the sink's 250; each burst then "
                             "takes this much more air time)"))
+    node.add_argument("--tx-lead-ms", type=_tx_lead_ms, default=None, metavar="MS",
+                      help=("uhd: time each burst this far past the device clock, in "
+                            "milliseconds (default: the sink's 50); any positive value, but too "
+                            "short and UHD gets the burst late (dropped) or underflows"))
     node.add_argument("--rx-kernel-buffers", type=_kernel_buffers, default=4, metavar="N",
                       help="libiio RX kernel buffers (default 4; 8 rides out longer USB stalls)")
     node.add_argument("--tx-duty-cap", type=_duty, default=0.7, metavar="D",
@@ -418,7 +430,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.transport != "uhd":
         for flag, value in (("--tx-lo-offset", args.tx_lo_offset),
                             ("--tx-analog-bw", args.tx_analog_bw),
-                            ("--tx-guard-us", args.tx_guard_us)):
+                            ("--tx-guard-us", args.tx_guard_us),
+                            ("--tx-lead-ms", args.tx_lead_ms)):
             if value is not None:
                 parser.error(f"{flag} applies to --transport uhd only")
     else:

@@ -280,6 +280,26 @@ class UhdDuplexFactory:
     # Zeros before every keyed burst, in seconds; None keeps the sink's own
     # default (UhdSinkLimits.tx_settle_guard_seconds, 250 us).
     tx_settle_guard_s: float | None = None
+    # How far past the device clock each burst is timed, in seconds; None
+    # keeps the sink's own default (UhdSinkLimits.tx_lead_seconds, 50 ms).
+    tx_lead_s: float | None = None
+
+    def sink_limits(self):
+        """The sink's :class:`~.transport.UhdSinkLimits`, or None for its own defaults.
+
+        None when neither ``tx_settle_guard_s`` nor ``tx_lead_s`` is set, so
+        the sink is then built exactly as before either existed.  Raises
+        ValueError for a lead that is not a finite positive number.
+        """
+
+        from .transport import UhdSinkLimits
+
+        given = {}
+        if self.tx_settle_guard_s is not None:
+            given["tx_settle_guard_seconds"] = self.tx_settle_guard_s
+        if self.tx_lead_s is not None:
+            given["tx_lead_seconds"] = self.tx_lead_s
+        return UhdSinkLimits(**given) if given else None
 
     def settings(self):
         """(TX, RX) :class:`~ofdm_link.radio.uhd.B210Settings`; validated, no device touched."""
@@ -288,6 +308,7 @@ class UhdDuplexFactory:
 
         if self.rx_channel not in (0, 1):
             raise ValueError("rx_channel must be 0 (RF A) or 1 (RF B)")
+        self.sink_limits()
         device_args = f"serial={self.serial}"
         rx_bandwidth = float(self.rx_bandwidth or max(float(self.sample_rate), 200_000.0))
         tx = B210Settings(
@@ -324,10 +345,10 @@ class UhdDuplexFactory:
         token = acknowledge_rf_transmission(self.acknowledgement)
         tx, rx = self.settings()
         ensure_images_dir()
-        if self.tx_settle_guard_s is None:
+        limits = self.sink_limits()
+        if limits is None:
             sink = transport.UhdSampleSink(tx, token, peak_amplitude=self.peak_amplitude)
         else:
-            limits = transport.UhdSinkLimits(tx_settle_guard_seconds=self.tx_settle_guard_s)
             sink = transport.UhdSampleSink(tx, token, peak_amplitude=self.peak_amplitude,
                                            limits=limits)
         source = transport.UhdSampleSource(rx, recv_frames=self.recv_frames)

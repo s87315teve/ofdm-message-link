@@ -621,7 +621,7 @@ window.GUIDE_CONTENT = (function () {
           ["<code>node_engine.py</code>：<code>UhdDuplexFactory</code>", "<code>transport.py</code>：<code>UhdSampleSink</code>"]),
         opts: ota(["<code>--udp-peer-port</code>、<code>--peak-amplitude</code>（預設 0.7）"],
           ["<code>--tx-duty-cap D</code>（預設 0.7；1 = 沒有上限）", "<code>--peak-amplitude</code>（預設 0.7）、<code>--tx-gain</code>（預設 −89.75 dB）"],
-          ["<code>--tx-lo-offset HZ</code>（預設 8e6）、<code>--tx-analog-bw HZ</code>、<code>--tx-guard-us US</code>（預設 250）", "<code>--peak-amplitude</code>（預設 0.7）、<code>--tx-gain</code>（0 到 89.75 dB，預設 0 dB）"]),
+          ["<code>--tx-lo-offset HZ</code>（預設 8e6）、<code>--tx-analog-bw HZ</code>、<code>--tx-guard-us US</code>（預設 250）、<code>--tx-lead-ms MS</code>（預設 50）", "<code>--peak-amplitude</code>（預設 0.7）、<code>--tx-gain</code>（0 到 89.75 dB，預設 0 dB）"]),
         gui: "<code>Hardware</code> tab：TX gain 與原始統計。"
       }]
     },

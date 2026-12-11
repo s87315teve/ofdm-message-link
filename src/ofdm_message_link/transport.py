@@ -487,7 +487,11 @@ class UhdSinkLimits:
     queue_capacity: int = 16
     # Each burst is timed this far past the device clock so UHD holds the
     # whole burst before keying the transmitter; an untimed burst starts on
-    # its first packet and underflows whenever the host falls behind.
+    # its first packet and underflows whenever the host falls behind.  It is
+    # most of a burst's wait for the air when the queue is empty (node_app
+    # --tx-lead-ms).  Any finite positive value is taken: too short, and the
+    # first samples reach the radio after tx_time (late, 'L', the burst is
+    # dropped) or the rest of the burst after it started (underflow, 'U').
     tx_lead_seconds: float = 0.05
     # OTA captures show the B210 front end about 5 dB low for the first
     # ~100 us after it keys up, settling by ~200 us: exactly where preamble,
@@ -500,6 +504,13 @@ class UhdSinkLimits:
     # Items in the TX source's output buffer; larger than any burst this demo
     # sends (a 996-byte MCS 0 frame is about 21,000 samples plus guards).
     source_buffer_samples: int = 1 << 16
+
+    def __post_init__(self) -> None:
+        lead = self.tx_lead_seconds
+        if isinstance(lead, bool) or not isinstance(lead, (int, float)) or not (
+            math.isfinite(lead) and lead > 0.0
+        ):
+            raise ValueError(f"tx_lead_seconds must be a finite positive number, not {lead!r}")
 
 
 class UhdSampleSink:
