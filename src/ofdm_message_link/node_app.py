@@ -36,6 +36,10 @@ datagram, one answer)::
 
     {"cmd": "set_gain", "dir": "tx", "db": -20}   -> {"ok": true, "readback": -20.0}
     {"cmd": "set_mcs", "mcs": 12}                 fixed MCS (12); "mcs": null = back to LA
+    {"cmd": "set_tx_lead", "ms": 10, "source": "x"}
+                    B210 only: the TX lead of the bursts sent from now on; ``source`` (optional)
+                    goes into the tx_lead event
+                    -> {"ok": true, "old_ms": 20.0, "tx_lead_ms": 10.0}
     {"cmd": "set_la", "mode": "auto" | "fixed"}
     {"cmd": "mark", "text": "phase 2"}            copied into the stats and LA logs
     {"cmd": "stats"}                              the latest stats line
@@ -54,6 +58,7 @@ plus gain, frequency, lock, overflow and status lines: :mod:`.burst_events`,
 from __future__ import annotations
 
 import json
+import math
 import select
 import signal
 import socket
@@ -143,6 +148,7 @@ class NodeMonitor:
         self._decode_failure: str | None = None
         self.marks: list[dict] = []
         self.gains: list[dict] = []
+        self.tx_leads: list[dict] = []
         self.last_line: dict[str, Any] | None = None
         self.last_views: tuple[Any, Any] = (None, None)
         self.messages = 0
@@ -185,6 +191,8 @@ class NodeMonitor:
                 self.marks.append(dict(value))
             elif kind == "gain":
                 self.gains.append(dict(value))
+            elif kind == "tx_lead":
+                self.tx_leads.append(dict(value))
             elif kind == "message":
                 self.messages += 1
 
@@ -286,6 +294,8 @@ class NodeMonitor:
                 line["marks"], self.marks = self.marks, []
             if self.gains:
                 line["gain_changes"], self.gains = self.gains, []
+            if self.tx_leads:
+                line["tx_lead_changes"], self.tx_leads = self.tx_leads, []
             self.last_line = line
             return line
 
@@ -343,6 +353,14 @@ def control_handler(worker, monitor: NodeMonitor, *, log_mark: Callable[[str], N
             direction = request.get("dir", "tx")
             readback = worker.set_gain(direction, float(request["db"]))
             return {"ok": True, "readback": readback}
+        if command == "set_tx_lead":
+            ms = request.get("ms")
+            if isinstance(ms, bool) or not isinstance(ms, (int, float)) or not (
+                math.isfinite(ms) and ms > 0.0
+            ):
+                return {"ok": False, "error": f"ms must be a finite positive number, not {ms!r}"}
+            before, now = worker.set_tx_lead(ms / 1e3, str(request.get("source", "")))
+            return {"ok": True, "old_ms": round(before * 1e3, 6), "tx_lead_ms": round(now * 1e3, 6)}
         if command == "set_mcs":
             value = request.get("mcs")
             entry = None if value is None else mcs_entry(int(value))

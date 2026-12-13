@@ -558,6 +558,11 @@ class NodeWorker:
             return float(self.rx.set_gain(gain_db))
         raise ValueError("direction must be 'tx' or 'rx'")
 
+    def set_tx_lead(self, seconds: float) -> tuple[float, float]:
+        """The transmitter's TX lead: (before, now), seconds."""
+
+        return self.tx.set_tx_lead(seconds)
+
     def stop(self) -> None:
         self.tx.stop()
         self.rx.stop()
@@ -694,6 +699,18 @@ def _node_main(profile, spec: NodeSpec, ui_fps, decode_workers, aggregation, cpu
                     # The gain event goes before the reply that answers it.
                     sink.flush_events()
                     replies.put(("ok", readback))
+            elif kind == "tx_lead_sync":
+                try:
+                    before, now = worker.set_tx_lead(command[1])
+                except Exception as error:
+                    sink.flush_events()
+                    replies.put(("error", f"{type(error).__name__}: {error}"))
+                else:
+                    # The event goes before the reply that answers it, as for the gain.
+                    sink.put("tx_lead", {"old_s": before, "new_s": now, "source": command[2],
+                                         "t": time.monotonic()})
+                    sink.flush_events()
+                    replies.put(("ok", (before, now)))
             elif kind == "mcs":
                 controller.set_fixed(command[1])
             elif kind == "la":
@@ -800,11 +817,12 @@ class ProcessNodeWorker:
     ``listener(kind, value)`` receives every event on the engine's pump
     thread: ``message``, ``sent``, ``level``, ``failed``, ``link_snr``,
     ``samples``, ``symbols``, ``stats``, ``la``, ``feedback``, ``gain``,
-    ``mark``, and with ``spec.burst_events`` also ``bursts`` (numbered
+    ``mark``, ``tx_lead``, and with ``spec.burst_events`` also ``bursts`` (numbered
     batches of :class:`~.burst_events.BurstEvent` tuples, lock transitions
     and device-time anchors; :class:`~.burst_events.EventLogWriter` writes
     them).  ``gain`` carries ``dir``, the requested ``db``, the device
-    ``readback`` and the child's monotonic time ``t``.
+    ``readback`` and the child's monotonic time ``t``; ``tx_lead`` (one per
+    :meth:`set_tx_lead`) ``old_s``, ``new_s``, ``source`` and ``t``.
     """
 
     def __init__(
@@ -894,6 +912,25 @@ class ProcessNodeWorker:
         if status != "ok":
             raise TransportError(detail)
         return float(detail)
+
+    def set_tx_lead(self, seconds: float, source: str = "") -> tuple[float, float]:
+        """Change the B210 sink's TX lead now: (before, now), seconds.
+
+        Only bursts sent from now on are timed with it (``UhdSampleSink.set_tx_lead``).
+        TransportError when the radio is not running, has no lead (udp, Pluto) or the
+        lead is not a finite positive number; the link goes on as it was.
+        ``source`` (short text) goes into the ``tx_lead`` event.
+        """
+
+        if self._attached is None:
+            raise TransportError("the radio is not running")
+        status, detail = self._engine.request(
+            ("tx_lead_sync", seconds, str(source)[:64]), _GAIN_TIMEOUT_S
+        )
+        if status != "ok":
+            raise TransportError(detail)
+        before, now = detail
+        return float(before), float(now)
 
     def _post(self, command: tuple) -> None:
         if not self._engine.post(command):

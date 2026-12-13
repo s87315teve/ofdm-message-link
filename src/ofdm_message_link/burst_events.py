@@ -548,6 +548,10 @@ class EventLogWriter:
                             mono=value.get("t"))
             elif kind == "mark":
                 self._write("mark", {"text": value.get("text")}, mono=value.get("t"))
+            elif kind == "tx_lead":
+                self._write("tx_lead", {"old_s": value.get("old_s"), "new_s": value.get("new_s"),
+                                        "source": value.get("source")},
+                            mono=value.get("t"))
             elif kind == "failed":
                 self._write("failed", {"text": str(value)})
             elif kind == "stats" and not self._readback_written:

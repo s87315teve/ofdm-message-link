@@ -27,7 +27,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
 import numpy as np
@@ -635,6 +635,29 @@ class UhdSampleSink:
         self._gain_db = _apply_gain(self._sink_block, gain_db, self._readback)
         return self._gain_db
 
+    @property
+    def tx_lead_seconds(self) -> float:
+        """The lead the next burst handed to :meth:`send` is timed with."""
+
+        return float(self._limits.tx_lead_seconds)
+
+    def set_tx_lead(self, seconds: float) -> float:
+        """Change the TX lead while bursts keep flowing; returns the lead now in use.
+
+        Only the bursts handed to :meth:`send` from now on are timed with it.  A
+        burst already queued keeps the ``tx_time`` it was given, and a new burst
+        still starts no earlier than ``tx_burst_gap_seconds`` past the end of the
+        one before it, so a shorter lead never moves a burst before, or onto, one
+        already queued; a longer one leaves a gap.  The change is one assignment of
+        a new frozen :class:`UhdSinkLimits`, which :meth:`send` reads once per
+        burst, so a burst is timed with the old lead or the new one, never a mix.
+        A lead that is not a finite positive number raises ValueError (the rule
+        of ``--tx-lead-ms``) and changes nothing.
+        """
+
+        self._limits = replace(self._limits, tx_lead_seconds=seconds)
+        return float(self._limits.tx_lead_seconds)
+
     def wait_until_drained(self, timeout: float) -> bool:
         """Wait until every queued sample has been consumed by the UHD sink."""
 
@@ -687,6 +710,8 @@ class UhdSampleSink:
                 else getattr(self._settings, "tx_gain", None)
             ),
             "peak_amplitude": self._peak_amplitude,
+            # The lead in use now (set_tx_lead may have changed it since the start).
+            "tx_lead_s": float(self._limits.tx_lead_seconds),
             "bursts_sent": self._bursts_sent,
             "bursts_rejected_queue_full": self._rejected_full,
             "tx_source": source,
@@ -1280,6 +1305,23 @@ def require_tuned(block: Any, requested_hz: float) -> None:
             f"{float(requested_hz) / 1e6:.3f} MHz; the frequency is outside this "
             "front end's range (for an N200/N210 the daughterboard sets the range)"
         )
+
+
+def set_transport_tx_lead(transport: Any, seconds: float) -> tuple[float, float]:
+    """Change a running transport's TX lead: (lead before, lead now), seconds; or say why it cannot.
+
+    Only the B210 sink (``--transport uhd``) times its bursts; the others have no lead.
+    """
+
+    if transport is None:
+        raise TransportError("the radio is not running")
+    setter = getattr(transport, "set_tx_lead", None)
+    if not callable(setter):
+        raise TransportError(
+            f"{transport.description} has no TX lead (only --transport uhd times its bursts)"
+        )
+    before = float(transport.tx_lead_seconds)
+    return before, float(setter(seconds))
 
 
 def set_transport_gain(transport: Any, gain_db: float) -> float:

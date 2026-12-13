@@ -536,7 +536,7 @@ window.GUIDE_CONTENT = (function () {
         {
           name: "Control socket",
           does: ["Main process 在 localhost 開一個 UDP socket。一個 datagram 是一個 JSON request。每個 request 得到一個 JSON answer。",
-            "Commands：<code>set_gain</code>、<code>set_mcs</code>、<code>set_la</code>、<code>mark</code>、<code>stats</code>、<code>stop</code>。",
+            "Commands：<code>set_gain</code>、<code>set_mcs</code>、<code>set_tx_lead</code>（只有 uhd）、<code>set_la</code>、<code>mark</code>、<code>stats</code>、<code>stop</code>。",
             "Node 1 用 port 52213，node 2 用 port 52223。Socket 不設 <code>SO_REUSEADDR</code>。Port 已被佔用時，程式停止。",
             "Window 模式也開這個 socket。"],
           input: "JSON request", output: "JSON answer",

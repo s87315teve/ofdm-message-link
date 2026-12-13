@@ -56,7 +56,7 @@ from .link import (
 from .plots import PlotBuffers, SpectrumPlot, TrendPlot
 from .radio_panel import RadioPanel
 from .rx_app import _stats_log_backups, _stats_log_max_mb, open_stats_log
-from .transport import set_transport_gain
+from .transport import set_transport_gain, set_transport_tx_lead
 from .tx_health import tx_health
 
 _SEND_QUEUE_DEPTH = 256
@@ -391,6 +391,11 @@ class TransmitWorker:
         """Change the running radio's transmit gain; returns the readback."""
 
         return set_transport_gain(self.sink, gain_db)
+
+    def set_tx_lead(self, seconds: float) -> tuple[float, float]:
+        """Change the running radio's TX lead: (before, now), seconds."""
+
+        return set_transport_tx_lead(self.sink, seconds)
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name="tx-worker", daemon=True)

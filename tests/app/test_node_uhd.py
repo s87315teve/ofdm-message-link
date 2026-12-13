@@ -606,3 +606,141 @@ def test_the_events_start_line_has_no_tx_lead_without_a_b210(tmp_path):
     node_app.open_events(args, setup, spec, node_app.udp_factory(args, setup)).stop()
     (start,) = read_events(str(path), kinds=["start"])
     assert "tx_lead_s" in start and start["tx_lead_s"] is None
+
+
+# --------------------------------------------------------------------------
+# set_tx_lead: the lead changed while the sink runs (control socket set_tx_lead)
+# --------------------------------------------------------------------------
+
+
+class _SettableClock:
+    def __init__(self, now):
+        self.now = now
+
+    def get_time_now(self):
+        return self.now
+
+
+class _SnapshotQueue(_StartQueue):
+    def snapshot(self):
+        return {"depth": 0, "samples_enqueued": sum(burst.size for _, burst in self.bursts)}
+
+
+def _running_sink(lead_s, now=10.0):
+    from ofdm_message_link import transport
+
+    sink = _fake_sink(None if lead_s is None else transport.UhdSinkLimits(tx_lead_seconds=lead_s))
+    sink._sink_block = _SettableClock(now)
+    sink._source_block = _SnapshotQueue()
+    return sink
+
+
+def _send(sink, samples=1000):
+    assert sink.send(np.ones(samples, dtype=np.complex64))
+    return sink._source_block.bursts[-1][0]
+
+
+def test_a_new_lead_times_the_next_burst_once_the_queue_is_through():
+    rate, gap = 5_000_000.0, 20e-6
+    sink = _running_sink(0.02)
+    first = _send(sink)
+    assert first == pytest.approx(10.02)
+    assert sink.set_tx_lead(0.005) == 0.005 and sink.tx_lead_seconds == 0.005
+    # The device clock has not moved: the first burst is still queued.  A shorter
+    # lead does not put the next one before it, nor onto it: it follows the gap.
+    second = _send(sink)
+    first_end = first + sink._source_block.bursts[0][1].size / rate      # guard zeros and burst
+    assert second == pytest.approx(first_end + gap)
+    # Once the queue is through, the new lead is what times a burst.
+    sink._sink_block.now = 11.0
+    third = _send(sink)
+    assert third == pytest.approx(11.005)
+    # A longer lead leaves a gap; the burst queued before keeps its time.
+    assert sink.set_tx_lead(0.05) == 0.05
+    fourth = _send(sink)
+    assert fourth == pytest.approx(11.05)
+    starts = [start for start, _ in sink._source_block.bursts]
+    assert starts == [first, second, third, fourth]
+    ends = [start + burst.size / rate for start, burst in sink._source_block.bursts]
+    # Never back in time, never overlapping, whatever the lead did.
+    assert all(later >= end + gap - 1e-12 for later, end in zip(starts[1:], ends[:-1], strict=True))
+    assert sink.last_send_device_time == pytest.approx(fourth + 1250 / rate)
+
+
+@pytest.mark.parametrize("lead", [0.0, -0.01, float("nan"), float("inf"), "0.01", True, None])
+def test_a_bad_lead_changes_nothing_and_the_sink_goes_on(lead):
+    sink = _running_sink(0.02)
+    _send(sink)
+    with pytest.raises(ValueError):
+        sink.set_tx_lead(lead)
+    assert sink.tx_lead_seconds == 0.02
+    sink._sink_block.now = 11.0
+    assert _send(sink) == pytest.approx(11.02)
+    assert sink.snapshot()["tx_lead_s"] == 0.02
+
+
+def test_the_snapshot_says_the_lead_in_use():
+    sink = _running_sink(0.02)
+    assert sink.snapshot()["tx_lead_s"] == 0.02
+    sink.set_tx_lead(0.0075)
+    assert sink.snapshot()["tx_lead_s"] == 0.0075
+    assert _running_sink(None).snapshot()["tx_lead_s"] == 0.05      # nothing given: the sink's own
+
+
+def test_only_a_running_b210_sink_has_a_lead_to_set():
+    from ofdm_message_link import transport
+
+    with pytest.raises(transport.TransportError, match="not running"):
+        transport.set_transport_tx_lead(None, 0.01)
+
+    class Other:
+        description = "udp 127.0.0.1:1"
+
+    with pytest.raises(transport.TransportError, match="no TX lead"):
+        transport.set_transport_tx_lead(Other(), 0.01)
+    sink = _running_sink(0.02)
+    assert transport.set_transport_tx_lead(sink, 0.01) == (0.02, 0.01)
+
+
+class _LeadWorker:
+    def __init__(self):
+        self.calls = []
+
+    def set_tx_lead(self, seconds, source=""):
+        self.calls.append((seconds, source))
+        return 0.02, seconds
+
+
+def test_the_control_socket_sets_the_lead_in_ms():
+    worker = _LeadWorker()
+    monitor = node_app.NodeMonitor(1, "fdd", 5e6)
+    handle = node_app.control_handler(worker, monitor, log_mark=lambda text: None,
+                                      request_stop=lambda: None)
+    assert handle({"cmd": "set_tx_lead", "ms": 10, "source": "cmd 7"}) == {
+        "ok": True, "old_ms": 20.0, "tx_lead_ms": 10.0}
+    assert worker.calls == [(0.01, "cmd 7")]
+    for bad in (0, -1, float("nan"), float("inf"), "10", True, None):
+        answer = handle({"cmd": "set_tx_lead", "ms": bad})
+        assert answer["ok"] is False and "finite positive" in answer["error"]
+    assert handle({"cmd": "set_tx_lead"})["ok"] is False
+    assert len(worker.calls) == 1          # a bad request never reaches the node
+
+
+def test_each_lead_change_is_in_the_stats_line_and_the_events_file(tmp_path):
+    from test_node_headless import _child_stats
+
+    from ofdm_message_link.burst_events import EventLogWriter, read_events
+
+    monitor = node_app.NodeMonitor(1, "fdd", 5e6)
+    change = {"old_s": 0.02, "new_s": 0.01, "source": "cmd 7", "t": 123.5}
+    monitor.on_event("stats", _child_stats())
+    monitor.on_event("tx_lead", change)
+    line = monitor.line()
+    assert line["tx_lead_changes"] == [change]
+    assert "tx_lead_changes" not in monitor.line()        # each change once
+    path = tmp_path / "events.jsonl"
+    writer = EventLogWriter(str(path), node_id=1, sample_rate=5e6)
+    writer.on_event("tx_lead", change)
+    writer.stop()
+    (row,) = read_events(str(path), kinds=["tx_lead"])
+    assert (row["old_s"], row["new_s"], row["source"], row["mono"]) == (0.02, 0.01, "cmd 7", 123.5)
