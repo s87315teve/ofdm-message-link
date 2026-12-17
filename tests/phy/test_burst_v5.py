@@ -327,6 +327,38 @@ def test_burst_pilot_model_cuts_the_payload_error_under_phase_noise_and_drift(
 def test_pilot_tracking_is_validated() -> None:
     with pytest.raises(Exception, match="pilot_tracking"):
         V5RxConfig(pilot_tracking="frame")  # type: ignore[arg-type]
+    with pytest.raises(Exception, match="sig_channel_training"):
+        V5RxConfig(sig_channel_training=1)  # type: ignore[arg-type]
+    with pytest.raises(Exception, match="delay_window"):
+        V5RxConfig(delay_window="short")  # type: ignore[arg-type]
+
+
+def test_sig_training_and_delay_window_cut_the_payload_error() -> None:
+    # The SIG is known once its CRC passes: five training symbols instead of
+    # two (phy audit 3.3, about 0.45 dB), and a short channel needs fewer
+    # than the 20 taps the fixed window keeps.
+    entry = mcs_entry(8)
+    rng = np.random.default_rng(12)
+    errors = {"fixed": [], "sig": [], "sig+window": []}
+    configs = {
+        "fixed": V5RxConfig(sig_channel_training=False, delay_window="fixed"),
+        "sig": V5RxConfig(sig_channel_training=True, delay_window="fixed"),
+        "sig+window": V5RxConfig(sig_channel_training=True, delay_window="auto"),
+    }
+    for trial in range(8):
+        body = _body(900, trial)
+        burst = encode_burst_v5(body, entry, scrambler_seed=5)
+        reference = map_symbols(
+            scramble_bits(RateMatchedTurboCodec().encode(body, burst.geometry), 5),
+            entry.modulation,
+        )
+        received = _awgn(_framed(burst.samples, before=100), 4.0, rng, 0.8)
+        for name, rx in configs.items():
+            decoded = decode_burst(received, BurstConfig(v5=rx))
+            errors[name].append(np.mean(np.abs(decoded.payload_symbols - reference) ** 2))
+    gain = {name: 10 * np.log10(np.mean(errors["fixed"]) / np.mean(e)) for name, e in errors.items()}
+    assert gain["sig"] > 0.2
+    assert gain["sig+window"] > gain["sig"] + 0.2
 
 
 def test_truncated_burst_asks_for_the_signalled_length() -> None:
@@ -403,6 +435,9 @@ def test_scrambler_whitens_a_constant_payload() -> None:
         V5RxConfig(turbo_max_iterations=4),
         V5RxConfig(legacy_acquisition=False),
         V5RxConfig(pilot_tracking="symbol"),
+        V5RxConfig(sig_channel_training=False),
+        V5RxConfig(delay_window="fixed"),
+        V5RxConfig(channel_smoothing=False, sig_channel_training=True),
     ],
 )
 def test_receiver_ablation_switches_still_decode(rx: V5RxConfig) -> None:

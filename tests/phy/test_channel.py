@@ -676,3 +676,46 @@ def test_burst_pilot_model_needs_the_time_tracked_slope() -> None:
             received, estimate, numerology, track_slope_in_time=True, burst_pilot_model=True,
             slope_steps_rad_per_carrier=np.zeros(3),
         )
+
+
+def _ls_with_taps(rng, taps, lags, noise_variance):
+    from ofdm_link.phy.channel import ChannelEstimate
+
+    numerology = OfdmNumerology()
+    carriers = np.asarray(numerology.active_carriers)
+    truth = np.exp(-2j * np.pi * np.outer(carriers, np.asarray(lags)) / 64) @ np.asarray(taps)
+    noise = rng.standard_normal(carriers.size) + 1j * rng.standard_normal(carriers.size)
+    measured = truth + np.sqrt(noise_variance / 2) * noise
+    return truth, ChannelEstimate(measured.astype(np.complex64), numerology.active_carriers)
+
+
+def test_delay_window_selection_shortens_a_short_channel_and_cuts_its_error() -> None:
+    from ofdm_link.phy.channel import refine_channel_estimate
+
+    rng = np.random.default_rng(3)
+    errors = {False: [], True: []}
+    for _ in range(200):
+        truth, ls = _ls_with_taps(rng, [0.9, 0.3 - 0.2j, 0.1j], [0, 1, 2], 0.02)
+        for select in errors:
+            fitted = refine_channel_estimate(
+                ls, preamble_noise_variance=0.02, preamble_degrees_of_freedom=52,
+                select_delay_window=select,
+            ).estimate.coefficients
+            errors[select].append(np.mean(np.abs(fitted - truth) ** 2))
+    # 8 taps instead of 20: about 10 log10(20 / 8) = 4 dB less estimation noise.
+    assert 10 * np.log10(np.mean(errors[False]) / np.mean(errors[True])) > 3.0
+
+
+def test_delay_window_selection_keeps_a_real_late_path() -> None:
+    from ofdm_link.phy.channel import refine_channel_estimate
+
+    rng = np.random.default_rng(4)
+    for _ in range(100):
+        # A path at 1.4 us, 20 dB below the first, with the estimate 30 dB clean:
+        # far above the noise the short windows would remove, so it must stay.
+        truth, ls = _ls_with_taps(rng, [1.0, 0.1], [0, 14], 0.001)
+        fitted = refine_channel_estimate(
+            ls, preamble_noise_variance=0.001, preamble_degrees_of_freedom=52,
+            select_delay_window=True,
+        ).estimate.coefficients
+        assert np.mean(np.abs(fitted - truth) ** 2) < 0.002

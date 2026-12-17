@@ -96,6 +96,7 @@ _DEFAULT_NUMEROLOGY = OfdmNumerology()
 
 LlrNoiseSource = Literal["max", "header", "ltf"]
 PilotTracking = Literal["burst", "symbol"]
+DelayWindow = Literal["auto", "fixed"]
 #: Largest FFT backoff into the 16-sample CP; the rest is left for the
 #: channel's delay spread.
 MAX_FFT_BACKOFF_SAMPLES = 8
@@ -198,6 +199,21 @@ class V5RxConfig:
     that as noise: a bench pair of B210s read up to a few dB more SNR with 4
     (PRISM jms1_bench, 2026-11-12).  0 (the default) is the estimate of
     v2.1.0 and earlier; decoding never uses this value.
+
+    ``pilot_tracking`` picks how the payload pilots are used: ``"burst"``
+    (default) fits the phase slope as one line over the burst, the common
+    phase per symbol as a channel-weighted mean and the 16/64QAM magnitude
+    as one model for the burst; ``"symbol"`` is the v2 receiver's fit of
+    slope, phase and magnitude to each symbol's four pilots on its own,
+    which adds those pilots' noise to every carrier.
+
+    ``sig_channel_training`` (default on) re-estimates the payload's channel
+    once the SIG has decoded with a good CRC: its three symbols are then
+    known on all 52 carriers and join the two LTF symbols, five in all
+    (the SIG itself is still equalized with the LTF estimate).
+    ``delay_window`` ``"auto"`` (default) lets the payload's channel use the
+    shortest delay window (8, 12, 16 or 20 taps) whose dropped taps hold
+    only noise by the LTF noise estimate; ``"fixed"`` always uses 20.
     """
 
     acquisition: V5SyncConfig = field(default_factory=V5SyncConfig)
@@ -211,8 +227,14 @@ class V5RxConfig:
     fft_backoff_samples: int = 3
     snr_fft_advance_samples: int = 0
     pilot_tracking: PilotTracking = "burst"
+    sig_channel_training: bool = True
+    delay_window: DelayWindow = "auto"
 
     def __post_init__(self) -> None:
+        if type(self.sig_channel_training) is not bool:
+            raise SyncError("sig_channel_training must be a bool")
+        if self.delay_window not in ("auto", "fixed"):
+            raise SyncError("delay_window must be 'auto' or 'fixed'")
         if self.pilot_tracking not in ("burst", "symbol"):
             raise SyncError("pilot_tracking must be 'burst' or 'symbol'")
         if not isinstance(self.acquisition, V5SyncConfig):

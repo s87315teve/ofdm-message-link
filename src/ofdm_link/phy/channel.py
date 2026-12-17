@@ -339,6 +339,7 @@ def refine_channel_estimate(
     preamble_noise_variance: float | None = None,
     preamble_degrees_of_freedom: int | None = None,
     averaged_symbols: int = 1,
+    select_delay_window: bool = False,
 ) -> RefinedChannel:
     """Fit a delay-limited channel to one training symbol and estimate noise.
 
@@ -362,6 +363,16 @@ def refine_channel_estimate(
     per-sample variance divided by that count, so the residual is scaled back
     up before it is compared or pooled; the returned ``noise_variance`` is
     always per sample.  With the default 1 nothing changes.
+
+    ``select_delay_window`` (needs ``preamble_noise_variance``) then keeps
+    the shortest window of :data:`DELAY_WINDOW_LAST_LAGS` whose discarded
+    taps hold no more than noise: the energy the full window captures beyond
+    it, over the preamble's noise per estimate, is Gamma(dropped taps)
+    distributed when those taps are empty, and the window is refused above
+    its :data:`DELAY_WINDOW_SIGNIFICANCE` point.  A real path there is
+    therefore kept unless it is weaker than the noise the shorter window
+    removes.  The residual test and the returned noise variance stay those
+    of the full window.
     """
 
     _require_numerology(numerology)
@@ -405,6 +416,12 @@ def refine_channel_estimate(
         )
     if residual_variance > SMOOTHING_RESIDUAL_LIMIT * preamble_noise_variance:
         return RefinedChannel(least_squares, preamble_noise_variance, False)
+    if type(select_delay_window) is not bool:
+        raise ChannelEstimationError("select_delay_window must be a bool")
+    if select_delay_window:
+        smoothed = _shortest_delay_window(
+            measured, smoothed, numerology, preamble_noise_variance / averaged_symbols
+        )
     pooled = (
         preamble_degrees_of_freedom * preamble_noise_variance
         + residual_dof * residual_variance
@@ -416,16 +433,52 @@ def refine_channel_estimate(
     )
 
 
-@lru_cache(maxsize=8)
+# Candidate ends (exclusive) of the payload channel's delay window, shortest
+# first; the full window ends at the cyclic prefix.  8 to 20 taps of 100 ns
+# at 10 MS/s: 0.4 to 1.6 us of delay after the precursor.
+DELAY_WINDOW_LAST_LAGS = (4, 8, 12)
+# Gamma upper-tail point per dropped tap count (1 % false refusals of a
+# window whose dropped taps are empty): scipy.stats.gamma.ppf(0.99, k).
+DELAY_WINDOW_SIGNIFICANCE = 0.01
+_GAMMA_99 = {4: 10.0451, 8: 16.0, 12: 21.4899}
+
+
+def _shortest_delay_window(
+    measured: NDArray[np.complex128],
+    full: NDArray[np.complex128],
+    numerology: OfdmNumerology,
+    noise_per_estimate: float,
+) -> NDArray[np.complex128]:
+    """The fit of the shortest window whose dropped taps look like noise, else ``full``."""
+
+    full_taps = SMOOTHING_PRECURSOR_TAPS + numerology.cp_length
+    for last_lag in DELAY_WINDOW_LAST_LAGS:
+        if last_lag >= numerology.cp_length:
+            break
+        projection, _ = _smoothing_projection(numerology, last_lag)
+        fitted = projection @ measured
+        dropped = full_taps - (SMOOTHING_PRECURSOR_TAPS + last_lag)
+        extra = float(np.vdot(full - fitted, full - fitted).real) / noise_per_estimate
+        if extra <= _GAMMA_99[dropped]:
+            return fitted
+    return full
+
+
+@lru_cache(maxsize=16)
 def _smoothing_projection(
     numerology: OfdmNumerology,
+    last_lag: int | None = None,
 ) -> tuple[NDArray[np.complex128], int]:
-    """Projection onto delay-limited responses, and the residual's dimension."""
+    """Projection onto delay-limited responses, and the residual's dimension.
+
+    The window runs from ``-SMOOTHING_PRECURSOR_TAPS`` to ``last_lag``
+    (exclusive), by default the cyclic prefix length.
+    """
 
     carriers = np.asarray(numerology.active_carriers, dtype=np.float64)
     lags = np.arange(
         -SMOOTHING_PRECURSOR_TAPS,
-        numerology.cp_length,
+        numerology.cp_length if last_lag is None else last_lag,
         dtype=np.float64,
     )
     if lags.size >= carriers.size:

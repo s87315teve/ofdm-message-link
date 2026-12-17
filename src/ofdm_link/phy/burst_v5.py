@@ -55,6 +55,7 @@ from .burst import (
 from .channel import (
     _TRAINING_BPSK_V1,
     SMOOTHING_RESIDUAL_LIMIT,
+    ChannelEstimate,
     EqualizedBatch,
     RefinedChannel,
     _numerology_indices,
@@ -387,6 +388,25 @@ def _decode_v5_acquired(
         )
 
     header_noise = _sig_noise_variance(header, equalized_sig)
+    if rx.channel_smoothing and (rx.sig_channel_training or rx.delay_window == "auto"):
+        least_squares, averaged = ltf.least_squares, 2 if rx.ltf_average else 1
+        if rx.sig_channel_training:
+            least_squares, averaged = _with_sig_training(
+                least_squares, averaged, corrected_sig, header, equalized_sig, settings
+            )
+        channel = refine_channel_estimate(
+            least_squares,
+            numerology,
+            preamble_noise_variance=ltf.noise_variance,
+            preamble_degrees_of_freedom=ltf.degrees_of_freedom,
+            averaged_symbols=averaged,
+            select_delay_window=rx.delay_window == "auto",
+        ).estimate
+    elif rx.sig_channel_training:
+        channel, _ = _with_sig_training(
+            ltf.least_squares, 2 if rx.ltf_average else 1, corrected_sig, header,
+            equalized_sig, settings,
+        )
     noise_variance = {
         "max": max(header_noise, refined.noise_variance),
         "header": header_noise,
@@ -610,6 +630,45 @@ def _native_header_constants(pilot_version: int) -> tuple:
         np.ascontiguousarray(indices.pilot_indices, dtype=np.int64).tobytes(),
         np.ascontiguousarray(indices.data_indices, dtype=np.int64).tobytes(),
         np.ascontiguousarray(expected, dtype=np.complex128).tobytes(),
+    )
+
+
+def _with_sig_training(
+    least_squares: ChannelEstimate,
+    averaged: int,
+    corrected_sig: NDArray[np.complex64],
+    header: V5Header,
+    equalized_sig: EqualizedBatch,
+    settings: BurstConfig,
+) -> tuple[ChannelEstimate, int]:
+    """The LTF estimate averaged with the three decoded SIG symbols as training.
+
+    A SIG whose CRC passed is known on every active carrier: its BPSK data
+    and its pilots.  Each symbol's estimate is turned back by the common
+    phase the SIG equalizer measured against the LTF estimate (CFO residue,
+    phase noise), so all estimates share the LTF's phase reference; the
+    timing they share through the FFT backoff needs nothing.  Returns the
+    per-carrier average and how many symbols it holds.
+    """
+
+    numerology = settings.numerology
+    indices = _numerology_indices(numerology)
+    block = numerology.fft_size + numerology.cp_length
+    blocks = corrected_sig.reshape(-1, block)[:, numerology.cp_length:]
+    received = np.fft.fft(blocks, axis=1, norm="ortho")[:, indices.active_bins]
+    known = np.empty(received.shape, dtype=np.complex128)
+    known[:, indices.data_indices] = v5_header_symbols(header).reshape(received.shape[0], -1)
+    known[:, indices.pilot_indices] = pilot_symbols(
+        received.shape[0], first_symbol_index=0, version=settings.pilot_version
+    )
+    rotation = np.exp(-1j * np.asarray(equalized_sig.common_phase_rad))[:, None]
+    total = averaged * least_squares.coefficients.astype(np.complex128) + np.sum(
+        received / known * rotation, axis=0
+    )
+    count = averaged + received.shape[0]
+    return (
+        ChannelEstimate((total / count).astype(np.complex64), least_squares.active_carriers),
+        count,
     )
 
 
