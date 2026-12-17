@@ -451,6 +451,8 @@ def equalize_with_pilots(
     maximum_magnitude_correction_gain: float = 2.0,
     common_phase_only: bool = False,
     track_slope_in_time: bool = False,
+    burst_pilot_model: bool = False,
+    slope_steps_rad_per_carrier: ArrayLike | None = None,
 ) -> EqualizedBatch:
     """Equalize an aligned batch and remove pilot-derived phase ramps.
 
@@ -477,6 +479,22 @@ def equalize_with_pilots(
     of timing drift -- so a long burst's slope wraps and the sample-clock
     estimate built on it aliases; along time it never comes close, because
     the slope moves by less than 0.003 rad/carrier per symbol at 50 ppm.
+
+    ``burst_pilot_model`` (needs ``track_slope_in_time``) fits the pilots of
+    the whole batch at once instead of symbol by symbol, because four pilots
+    per symbol are too few to fit anything but a common phase without adding
+    their own noise to every carrier:
+
+    * the phase slope is one straight line in time, the shape a timing
+      offset plus a sample-clock offset gives.  ``slope_steps_rad_per_carrier``
+      are known per-symbol steps added on top of it (the ``2 pi d / N``
+      ramp of a window moved by ``d`` whole samples);
+    * the common phase stays per symbol -- phase noise moves it from one
+      symbol to the next -- as the mean pilot rotation weighted by the
+      pilots' channel power, so a faded pilot does not steer it;
+    * the optional magnitude correction is one quadratic log-magnitude
+      across carriers plus a linear drift in time, fitted to every pilot of
+      the batch (weighted the same way).
     """
 
     _require_numerology(numerology)
@@ -512,6 +530,12 @@ def equalize_with_pilots(
         raise ChannelEstimationError("track_slope_in_time must be a bool")
     if common_phase_only and track_slope_in_time:
         raise ChannelEstimationError("common_phase_only fits no slope to track")
+    if type(burst_pilot_model) is not bool:
+        raise ChannelEstimationError("burst_pilot_model must be a bool")
+    if burst_pilot_model and not track_slope_in_time:
+        raise ChannelEstimationError("burst_pilot_model needs track_slope_in_time")
+    if slope_steps_rad_per_carrier is not None and not burst_pilot_model:
+        raise ChannelEstimationError("slope steps apply to the burst pilot model only")
 
     received = _as_complex_array(received_samples, "received_samples")
     block_length = numerology.fft_size + numerology.cp_length
@@ -547,6 +571,18 @@ def equalize_with_pilots(
         pilot_power = np.abs(channel_estimate.coefficients[indices.pilot_indices]) ** 2
         common_phase = np.angle(residual @ pilot_power)
         slope = np.zeros_like(common_phase)
+    elif burst_pilot_model:
+        steps = (
+            np.zeros(blocks.shape[0])
+            if slope_steps_rad_per_carrier is None
+            else _frozen_real_vector(slope_steps_rad_per_carrier, "slope steps")
+        )
+        if steps.size != blocks.shape[0]:
+            raise ChannelEstimationError("slope steps need one value per OFDM symbol")
+        pilot_power = np.abs(channel_estimate.coefficients[indices.pilot_indices]) ** 2
+        slope, common_phase = _burst_phase_model(
+            residual[:, pilot_order], pilot_power[pilot_order], steps, indices
+        )
     elif track_slope_in_time:
         slope, intercept = _slopes_tracked_in_time(residual[:, pilot_order], indices)
         common_phase = np.angle(np.exp(1j * intercept))
@@ -572,7 +608,13 @@ def equalize_with_pilots(
     channel_power = np.abs(channel_estimate.coefficients[data_indices]) ** 2
     clamp_count = 0
     fallback_count = 0
-    if correct_pilot_magnitude:
+    if correct_pilot_magnitude and burst_pilot_model:
+        (data_symbols, noise_enhancement, correction_gain_min, correction_gain_max,
+         fit_rmse_p95, fit_rmse_max, clamp_count, fallback_count) = _burst_magnitude_model(
+            phase_corrected, pilot_magnitude, channel_estimate, indices,
+            fit_minimum, maximum_gain,
+        )
+    elif correct_pilot_magnitude:
         design = indices.magnitude_design
         log_magnitude = np.log(np.maximum(pilot_magnitude[:, pilot_order], _MIN_USABLE_MAGNITUDE))
         coefficients = log_magnitude @ indices.magnitude_design_pseudo_inverse_t
@@ -679,6 +721,118 @@ def _slopes_tracked_in_time(
         done = end
         block *= 2
     return slopes, intercepts
+
+
+# Gauss-Newton passes of the burst phase model after its first line fit.
+_BURST_MODEL_REFINEMENTS = 2
+
+
+def _burst_phase_model(
+    ordered_pilots: NDArray[np.complex64],
+    pilot_power: NDArray[np.float64],
+    steps: NDArray[np.float64],
+    indices: _NumerologyIndices,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Per-symbol slope from one line in time (plus ``steps``) and weighted common phase.
+
+    The first line goes through the per-symbol slopes unwrapped along time
+    (:func:`_slopes_tracked_in_time`).  Each refinement removes the model and
+    each symbol's weighted common phase, and fits the line's correction to
+    the wrapped pilot phase that is left -- which never needs an unwrap, so a
+    pilot buried in noise moves the fit by at most pi.
+    """
+
+    symbols = ordered_pilots.shape[0]
+    raw, _ = _slopes_tracked_in_time(ordered_pilots, indices)
+    time_index = np.arange(symbols, dtype=np.float64)
+    if symbols >= 2:
+        rate, offset = np.polyfit(time_index, raw - steps, 1)
+    else:
+        rate, offset = 0.0, float(raw[0] - steps[0])
+    pilot_x = indices.pilot_x
+    weight = pilot_power / np.sum(pilot_power)
+    centred_x = pilot_x - np.sum(weight * pilot_x)
+    pilots = ordered_pilots.astype(np.complex128)
+    for _ in range(_BURST_MODEL_REFINEMENTS):
+        slope = offset + rate * time_index + steps
+        aligned = pilots * np.exp(-1j * slope[:, None] * pilot_x[None, :])
+        common = aligned @ weight
+        rest = np.angle(aligned * np.conj(common)[:, None])
+        # Weighted least squares of rest[n, p] = (d_offset + d_rate * n) * centred_x[p].
+        per_symbol = rest @ (weight * centred_x)
+        scale = float(np.sum(weight * centred_x**2))
+        if symbols >= 2:
+            d_rate, d_offset = np.polyfit(time_index, per_symbol / scale, 1)
+        else:
+            d_rate, d_offset = 0.0, float(per_symbol[0] / scale)
+        rate += d_rate
+        offset += d_offset
+    slope = offset + rate * time_index + steps
+    aligned = pilots * np.exp(-1j * slope[:, None] * pilot_x[None, :])
+    return slope, np.angle(aligned @ weight)
+
+
+def _burst_magnitude_model(
+    phase_corrected: NDArray[np.complex64],
+    pilot_magnitude: NDArray[np.float64],
+    channel_estimate: ChannelEstimate,
+    indices: _NumerologyIndices,
+    fit_minimum: float,
+    maximum_gain: float,
+):
+    """One quadratic log-magnitude across carriers plus a linear drift in time, for the batch.
+
+    Pilots below ``fit_minimum`` are left out of the fit (a deep fade, not a
+    gain change); with none left every symbol falls back to unit gain.
+    """
+
+    symbols = phase_corrected.shape[0]
+    pilot_x = indices.pilot_x
+    ordered = pilot_magnitude[:, indices.pilot_order]
+    power = np.abs(channel_estimate.coefficients[indices.pilot_indices])[indices.pilot_order] ** 2
+    time_centre = (symbols - 1) / 2.0
+    time_index = np.arange(symbols, dtype=np.float64) - time_centre
+    usable = ordered >= fit_minimum
+    data_indices = indices.data_indices
+    channel_power = np.abs(channel_estimate.coefficients[data_indices]) ** 2
+    if not np.any(usable):
+        gain = np.ones(phase_corrected.shape)
+        fit_rmse = np.zeros(symbols)
+        fallback_count = symbols
+        clamp_count = 0
+    else:
+        n_grid, x_grid = np.meshgrid(time_index, pilot_x, indexing="ij")
+        design = np.column_stack((
+            np.ones(n_grid.size), x_grid.ravel(), x_grid.ravel() ** 2,
+            n_grid.ravel() if symbols >= 2 else np.zeros(n_grid.size),
+        ))
+        target = np.log(np.maximum(ordered, _MIN_USABLE_MAGNITUDE)).ravel()
+        sqrt_weight = np.sqrt(np.broadcast_to(power, ordered.shape).ravel() * usable.ravel())
+        coefficients, *_ = np.linalg.lstsq(
+            design * sqrt_weight[:, None], target * sqrt_weight, rcond=None
+        )
+        residual = (design @ coefficients - target).reshape(ordered.shape)
+        residual[~usable] = 0.0
+        fit_rmse = np.sqrt(np.mean(residual**2, axis=1))
+        carriers = indices.active_carriers.astype(np.float64)
+        across = coefficients[0] + coefficients[1] * carriers + coefficients[2] * carriers**2
+        predicted = across[None, :] + coefficients[3] * time_index[:, None]
+        unbounded = np.exp(-predicted)
+        gain = np.clip(unbounded, 1.0 / maximum_gain, maximum_gain)
+        clamp_count = int(np.count_nonzero(gain != unbounded))
+        fallback_count = 0
+    data_symbols = phase_corrected[:, data_indices] * gain[:, data_indices]
+    noise_enhancement = gain[:, data_indices] ** 2 / channel_power[np.newaxis, :]
+    return (
+        data_symbols,
+        noise_enhancement,
+        float(np.min(gain)),
+        float(np.max(gain)),
+        float(np.percentile(fit_rmse, 95)),
+        float(np.max(fit_rmse)),
+        clamp_count,
+        fallback_count,
+    )
 
 
 def normalized_evm(

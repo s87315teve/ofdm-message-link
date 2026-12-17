@@ -50,6 +50,7 @@ from .burst import (
     _finite_tuple,
     _frozen_samples,
     _require_config,
+    realignment_shifts,
 )
 from .channel import (
     _TRAINING_BPSK_V1,
@@ -406,6 +407,7 @@ def _decode_v5_acquired(
             corrected_payload, (0, payload_sample_count - corrected_payload.size)
         )
     magnitude_correction = entry.modulation is not MCS.QPSK
+    burst_model = rx.pilot_tracking == "burst"
     try:
         # Slopes are unwrapped along time, so a drift past 2.3 samples -- where
         # pilots 14 carriers apart alias -- still reads as what it is.
@@ -417,6 +419,7 @@ def _decode_v5_acquired(
             pilot_version=settings.pilot_version,
             correct_pilot_magnitude=magnitude_correction,
             track_slope_in_time=True,
+            burst_pilot_model=burst_model,
         )
         corrected_payload, tracking = _apply_sample_clock_tracking(
             corrected_sig,
@@ -435,6 +438,16 @@ def _decode_v5_acquired(
                 f"truncated payload: need {logical_burst_end} samples, received {values.size}",
                 required_sample_count=logical_burst_end,
             )
+        # A realigned window read d samples late adds 2 pi d / N per carrier
+        # to that symbol's slope: a known step on the burst model's line.
+        steps = (
+            2.0 * np.pi / numerology.fft_size * realignment_shifts(
+                V5_FIXED_LENGTH, payload_sample_count, tracking.applied_correction_ppm,
+                numerology,
+            )
+            if burst_model and tracking.applied_correction_ppm != 0.0
+            else None
+        )
         equalized_payload = (
             provisional
             if tracking.applied_correction_ppm == 0.0
@@ -446,6 +459,8 @@ def _decode_v5_acquired(
                 pilot_version=settings.pilot_version,
                 correct_pilot_magnitude=magnitude_correction,
                 track_slope_in_time=True,
+                burst_pilot_model=burst_model,
+                slope_steps_rad_per_carrier=steps,
             )
         )
         payload_symbols = equalized_payload.data_symbols.reshape(-1)

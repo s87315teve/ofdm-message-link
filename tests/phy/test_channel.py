@@ -601,3 +601,78 @@ def test_common_phase_only_equalization_removes_one_phase_and_reports_no_slope()
     assert np.allclose(batch.data_symbols.reshape(-1), symbols, atol=1e-4)
     with pytest.raises(ChannelEstimationError):
         equalize_with_pilots(received, estimate, numerology, common_phase_only=1)  # type: ignore[arg-type]
+
+
+def _burst_model_case(rng, symbols, noise_std, steps_samples=None):
+    numerology = OfdmNumerology()
+    payload = np.exp(2j * np.pi * rng.integers(0, 4, symbols * 48) / 4).astype(np.complex64)
+    waveform = modulate_ofdm(payload, numerology, first_symbol_index=3)
+    line = -2.0 * np.pi * np.linspace(0.2, 1.4, symbols) / 64
+    steps = (
+        np.zeros(symbols)
+        if steps_samples is None
+        else 2.0 * np.pi * np.asarray(steps_samples, dtype=float) / 64
+    )
+    cpe = np.cumsum(rng.normal(0.0, 0.05, symbols)) + 0.4  # phase noise: new every symbol
+    channel = (
+        np.linspace(0.5, 1.4, 52) * np.exp(1j * np.linspace(-1.0, 2.0, 52))
+    ).astype(np.complex64)
+    received = _apply_frequency_response_and_phase(
+        waveform.samples, numerology, channel, cpe, line + steps
+    )
+    received = received + noise_std * (
+        rng.standard_normal(received.size) + 1j * rng.standard_normal(received.size)
+    ) / np.sqrt(2)
+    estimate = ChannelEstimate(channel, numerology.active_carriers)
+    return received, estimate, numerology, payload, line + steps, cpe
+
+
+def test_burst_pilot_model_fits_one_slope_line_and_a_common_phase_per_symbol() -> None:
+    rng = np.random.default_rng(5)
+    shifts = np.repeat([0, 1, 2], 40)
+    received, estimate, numerology, payload, slope, cpe = _burst_model_case(
+        rng, 120, 0.0, shifts
+    )
+
+    result = equalize_with_pilots(
+        received, estimate, numerology, first_symbol_index=3, track_slope_in_time=True,
+        burst_pilot_model=True, slope_steps_rad_per_carrier=2 * np.pi * shifts / 64,
+    )
+
+    np.testing.assert_allclose(result.phase_slope_rad_per_carrier, slope, atol=1e-5)
+    np.testing.assert_allclose(result.common_phase_rad, np.angle(np.exp(1j * cpe)), atol=1e-4)
+    np.testing.assert_allclose(result.data_symbols.reshape(-1), payload, atol=1e-3)
+
+
+@pytest.mark.parametrize("magnitude", [False, True])
+def test_burst_pilot_model_leaves_less_pilot_noise_on_the_data(magnitude: bool) -> None:
+    # Four pilots per symbol: a per-symbol slope (and magnitude) fit adds
+    # their noise to every carrier; the burst model averages it away and
+    # still follows a common phase that changes every symbol.
+    rng = np.random.default_rng(11)
+    received, estimate, numerology, payload, _, _ = _burst_model_case(rng, 200, 0.3)
+    errors = {}
+    for burst in (False, True):
+        result = equalize_with_pilots(
+            received, estimate, numerology, first_symbol_index=3, track_slope_in_time=True,
+            burst_pilot_model=burst, correct_pilot_magnitude=magnitude,
+        )
+        errors[burst] = np.mean(np.abs(result.data_symbols.reshape(-1) - payload) ** 2)
+    ratio_db = 10 * np.log10(errors[False] / errors[True])
+    assert ratio_db > (1.0 if magnitude else 0.4)
+
+
+def test_burst_pilot_model_needs_the_time_tracked_slope() -> None:
+    received, estimate, numerology = _equalizable_batch()
+    with pytest.raises(ChannelEstimationError):
+        equalize_with_pilots(received, estimate, numerology, burst_pilot_model=True)
+    with pytest.raises(ChannelEstimationError):
+        equalize_with_pilots(
+            received, estimate, numerology, track_slope_in_time=True,
+            slope_steps_rad_per_carrier=np.zeros(4),
+        )
+    with pytest.raises(ChannelEstimationError):
+        equalize_with_pilots(
+            received, estimate, numerology, track_slope_in_time=True, burst_pilot_model=True,
+            slope_steps_rad_per_carrier=np.zeros(3),
+        )

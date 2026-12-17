@@ -292,6 +292,43 @@ def test_sample_clock_correction_keeps_the_payload_evm_flat(ppm: float) -> None:
     assert np.max(eighths) < -26.0
 
 
+@pytest.mark.parametrize(("mcs_index", "gain_db"), [(8, 0.2), (15, 0.8)])
+def test_burst_pilot_model_cuts_the_payload_error_under_phase_noise_and_drift(
+    mcs_index: int, gain_db: float
+) -> None:
+    # Per-symbol fits of four pilots added their noise to every carrier
+    # (phy audit 3.2; measured here about 0.35 dB for QPSK, 1.2 dB for 64QAM
+    # at 22 dB, more at lower SNR).  The burst
+    # model must keep less error and still follow phase noise that moves
+    # the common phase from one symbol to the next.
+    entry = mcs_entry(mcs_index)
+    body = _body(6000, mcs_index)
+    burst = encode_burst_v5(body, entry, scrambler_seed=3)
+    reference = map_symbols(
+        scramble_bits(RateMatchedTurboCodec().encode(body, burst.geometry), 3), entry.modulation
+    )
+    received, _ = apply_simulation_channel(
+        _framed(burst.samples, before=200, after=400),
+        SimulationChannelConfig(
+            sample_rate_offset_ppm=20.0, cfo_subcarriers=0.05, snr_db=22.0, seed=4,
+            phase_noise_rms_radians=0.05, phase_noise_corner_cycles_per_sample=0.001,
+        ),
+    )
+    error = {}
+    for tracking in ("symbol", "burst"):
+        decoded = decode_burst(
+            received.astype(np.complex64), BurstConfig(v5=V5RxConfig(pilot_tracking=tracking))
+        )
+        assert decoded.fcs_ok
+        error[tracking] = np.mean(np.abs(decoded.payload_symbols - reference) ** 2)
+    assert 10 * np.log10(error["symbol"] / error["burst"]) > gain_db
+
+
+def test_pilot_tracking_is_validated() -> None:
+    with pytest.raises(Exception, match="pilot_tracking"):
+        V5RxConfig(pilot_tracking="frame")  # type: ignore[arg-type]
+
+
 def test_truncated_burst_asks_for_the_signalled_length() -> None:
     entry = mcs_entry(9)
     burst = encode_burst_v5(_body(900, 1), entry, scrambler_seed=5)
@@ -365,6 +402,7 @@ def test_scrambler_whitens_a_constant_payload() -> None:
         V5RxConfig(llr_noise_source="ltf"),
         V5RxConfig(turbo_max_iterations=4),
         V5RxConfig(legacy_acquisition=False),
+        V5RxConfig(pilot_tracking="symbol"),
     ],
 )
 def test_receiver_ablation_switches_still_decode(rx: V5RxConfig) -> None:

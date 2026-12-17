@@ -95,6 +95,7 @@ _MINIMUM_NOISE_FRACTION = 1e-6
 _DEFAULT_NUMEROLOGY = OfdmNumerology()
 
 LlrNoiseSource = Literal["max", "header", "ltf"]
+PilotTracking = Literal["burst", "symbol"]
 #: Largest FFT backoff into the 16-sample CP; the rest is left for the
 #: channel's delay spread.
 MAX_FFT_BACKOFF_SAMPLES = 8
@@ -209,8 +210,11 @@ class V5RxConfig:
     turbo_max_iterations: int = 8
     fft_backoff_samples: int = 3
     snr_fft_advance_samples: int = 0
+    pilot_tracking: PilotTracking = "burst"
 
     def __post_init__(self) -> None:
+        if self.pilot_tracking not in ("burst", "symbol"):
+            raise SyncError("pilot_tracking must be 'burst' or 'symbol'")
         if not isinstance(self.acquisition, V5SyncConfig):
             raise SyncError("acquisition must be a V5SyncConfig")
         for name in ("legacy_acquisition", "v5_acquisition", "ltf_average", "channel_smoothing"):
