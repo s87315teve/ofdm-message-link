@@ -24,6 +24,14 @@ class SimulationChannelConfig:
     the transmitter. ``cfo_subcarriers`` is measured in OFDM subcarrier
     spacings, so its cycles/sample value is ``cfo_subcarriers / fft_size``.
     ``snr_db=None`` disables AWGN and makes the defaults an exact pass-through.
+
+    ``phase_noise_rms_radians`` adds the oscillators' phase noise (both ends
+    lumped) as a stationary Gaussian phase with that rms whose spectrum is
+    flat up to ``phase_noise_corner_cycles_per_sample`` and falls 20 dB per
+    decade above it (a first-order process, the shape of a PLL-locked
+    synthesizer seen through its loop).  A corner well below the subcarrier
+    spacing makes the phase common to each OFDM symbol (pilots can track
+    it); a corner near or above it leaves inter-carrier interference.
     """
 
     amplitude_gain: float = 1.0
@@ -34,6 +42,8 @@ class SimulationChannelConfig:
     fft_size: int = 64
     snr_db: float | None = None
     seed: int = 0
+    phase_noise_rms_radians: float = 0.0
+    phase_noise_corner_cycles_per_sample: float = 0.0
 
     def __post_init__(self) -> None:
         amplitude_gain = _finite_real("amplitude_gain", self.amplitude_gain)
@@ -58,6 +68,13 @@ class SimulationChannelConfig:
             _finite_real("snr_db", self.snr_db)
         if type(self.seed) is not int or self.seed < 0:
             raise ValueError("seed must be a non-negative integer")
+        if _finite_real("phase_noise_rms_radians", self.phase_noise_rms_radians) < 0.0:
+            raise ValueError("phase_noise_rms_radians must be non-negative")
+        corner = _finite_real(
+            "phase_noise_corner_cycles_per_sample", self.phase_noise_corner_cycles_per_sample
+        )
+        if self.phase_noise_rms_radians > 0.0 and not 0.0 < corner < 0.5:
+            raise ValueError("phase_noise_corner_cycles_per_sample must be in (0, 0.5)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,8 +104,8 @@ def apply_simulation_channel(
     """Apply impairments and return a new complex128 vector plus diagnostics.
 
     Operations have a stable order: complex scalar gain, full FIR convolution,
-    band-limited (windowed-sinc) SFO resampling, CFO rotation, then complex
-    AWGN. For an FIR/SFO input of length ``N``, resampling returns
+    band-limited (windowed-sinc) SFO resampling, CFO rotation, phase noise,
+    then complex AWGN. For an FIR/SFO input of length ``N``, resampling returns
     ``floor((N - 1) * (1 + sfo_ppm / 1e6)) + 1`` samples. The local seeded RNG
     never reads or modifies NumPy's process-global RNG state.
 
@@ -124,6 +141,8 @@ def apply_simulation_channel(
     normalized_cfo = config.cfo_subcarriers / config.fft_size
     if config.cfo_subcarriers != 0.0:
         output *= _cfo_rotation(len(output), normalized_cfo)
+    if config.phase_noise_rms_radians > 0.0:
+        output *= np.exp(1j * _phase_noise(len(output), config))
     signal_power = float(np.mean(np.abs(output) ** 2))
     if not math.isfinite(signal_power):
         raise ValueError("channel impairments produced non-finite signal power")
@@ -185,6 +204,26 @@ def _band_limited_resample(samples: np.ndarray, positions: np.ndarray) -> np.nda
         window = 0.42 + 0.5 * np.cos(phase) + 0.08 * np.cos(2.0 * phase)
         output += np.sinc(distance) * window * padded[base + k + half]
     return output
+
+
+def _phase_noise(sample_count: int, config: SimulationChannelConfig) -> np.ndarray:
+    """First-order Gauss-Markov phase, stationary from the first sample.
+
+    Its own random stream (``[seed, 1]``), so switching phase noise on does
+    not change the AWGN realization.
+    """
+
+    generator = np.random.default_rng([config.seed, 1])
+    pole = math.exp(-2.0 * math.pi * config.phase_noise_corner_cycles_per_sample)
+    drive = generator.standard_normal(sample_count) * (
+        config.phase_noise_rms_radians * math.sqrt(1.0 - pole * pole)
+    )
+    phase = np.empty(sample_count)
+    value = generator.standard_normal() * config.phase_noise_rms_radians
+    for index, step in enumerate(drive.tolist()):
+        value = pole * value + step
+        phase[index] = value
+    return phase
 
 
 def _cfo_rotation(sample_count: int, normalized_cfo: float) -> np.ndarray:
