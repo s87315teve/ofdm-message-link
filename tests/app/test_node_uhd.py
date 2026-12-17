@@ -7,9 +7,11 @@ checked against fakes; the over-the-air run is in experiments/duplex_fdd/README.
 from __future__ import annotations
 
 import pickle
+import time
 
 import numpy as np
 import pytest
+import tx_stand_in
 
 from ofdm_link.radio import acknowledge_rf_transmission
 from ofdm_link.radio.uhd import (
@@ -361,33 +363,16 @@ def test_the_tx_guard_is_refused_on_other_transports():
                                      "x", "--tx-guard-us", "1000"])
 
 
-def test_the_sink_leads_each_burst_with_the_guard_it_was_given():
-    from types import SimpleNamespace
-
+def test_the_sink_leads_each_burst_with_the_guard_it_was_given(stand_in):
     from ofdm_message_link import transport
 
-    class Clock:
-        def get_time_now(self):
-            return 10.0
-
-    class Queue:
-        def __init__(self):
-            self.bursts = []
-
-        def enqueue(self, samples, start):
-            self.bursts.append(samples)
-            return True
-
-    rate = 5_000_000.0
     sizes = {}
     for guard in (None, 1e-3):
         limits = None if guard is None else transport.UhdSinkLimits(tx_settle_guard_seconds=guard)
-        sink = transport.UhdSampleSink(SimpleNamespace(sample_rate=rate), rf_enable=None,
-                                       limits=limits)
-        sink._sink_block = Clock()
-        sink._source_block = Queue()
+        sink, radio = stand_in(limits)
         assert sink.send(np.ones(1000, dtype=np.complex64))
-        (burst,) = sink._source_block.bursts
+        assert tx_stand_in.wait_for(lambda radio=radio: radio.starts())
+        burst = radio.handed[0].samples
         zeros = int(np.argmax(np.abs(burst) > 0))
         assert not np.any(burst[:zeros])
         sizes[guard] = zeros
@@ -427,33 +412,49 @@ def test_the_events_start_line_has_no_tx_guard_without_a_b210(tmp_path):
 # --------------------------------------------------------------------------
 
 
-class _DeviceClock:
-    def get_time_now(self):
-        return 10.0
+@pytest.fixture
+def stand_in():
+    """A started B210 sink on the stand-in device and radio thread (tx_stand_in)."""
+
+    made = []
+
+    def make(limits, pause_s=0.0):
+        from types import SimpleNamespace
+
+        from ofdm_message_link import transport
+
+        sink = transport.UhdSampleSink(SimpleNamespace(sample_rate=5_000_000.0),
+                                       rf_enable=None, limits=limits)
+        device = tx_stand_in.start(sink)
+        radio = tx_stand_in.Radio(sink._queue, device)
+        radio.pause_s = pause_s  # before its first work() call
+        radio.start()
+        made.append((sink, radio))
+        sink.device = device
+        return sink, radio
+
+    yield make
+    for sink, radio in made:
+        sink.stop()
+        radio.stop()
 
 
-class _StartQueue:
-    def __init__(self):
-        self.bursts = []
+def _timed(sink, radio, samples=1000):
+    """Send one burst; (its tx_time, the device time work() handed it over at)."""
 
-    def enqueue(self, samples, start):
-        self.bursts.append((start, samples))
-        return True
-
-
-def _fake_sink(limits):
-    from types import SimpleNamespace
-
-    from ofdm_message_link import transport
-
-    sink = transport.UhdSampleSink(SimpleNamespace(sample_rate=5_000_000.0), rf_enable=None,
-                                   limits=limits)
-    sink._sink_block = _DeviceClock()
-    sink._source_block = _StartQueue()
-    return sink
+    count = len(radio.starts())
+    assert sink.send(np.ones(samples, dtype=np.complex64))
+    assert tx_stand_in.wait_for(lambda: len(radio.starts()) > count)
+    handed = [h for h in radio.handed if h.start is not None][-1]
+    return handed.start, handed.device_at
 
 
-def test_the_tx_lead_defaults_to_the_sinks_own_50_ms():
+# The device clock is read at the start and estimated on the host's clock after;
+# a stamp is off by at most half that read plus the stand-in's scheduling.
+_SLACK = 0.003
+
+
+def test_the_tx_lead_defaults_to_the_sinks_own_50_ms(stand_in):
     from ofdm_message_link import transport
 
     args = node_options.parse_args(_uhd_args("--enable-rf", "--acknowledgement", ACK))
@@ -465,11 +466,10 @@ def test_the_tx_lead_defaults_to_the_sinks_own_50_ms():
     assert factory.tx_lead_s is None
     assert factory.sink_limits() is None
     assert transport.UhdSinkLimits().tx_lead_seconds == 0.05
-    sink = _fake_sink(None)
-    assert sink.send(np.ones(1000, dtype=np.complex64))
-    ((start, _),) = sink._source_block.bursts
-    assert start == 10.0 + 0.05
-    assert sink.last_send_device_time == 10.0 + 0.05 + 1250 / 5e6
+    sink, radio = stand_in(None)
+    start, sent_at = _timed(sink, radio)
+    assert start == pytest.approx(sent_at + 0.05, abs=_SLACK)
+    assert sink.take_on_air() == [(None, pytest.approx(start + 1250 / 5e6, abs=1e-12))]
 
 
 def test_the_tx_lead_option_reaches_the_sink(monkeypatch):
@@ -515,7 +515,7 @@ def test_the_tx_lead_and_guard_options_reach_the_sink_together(monkeypatch):
 
 @pytest.mark.parametrize(("lead", "guard"), [(None, None), (0.002, None), (0.002, 1e-3),
                                              (0.0005, 1e-3)])
-def test_the_sink_times_each_burst_with_the_lead_it_was_given(lead, guard):
+def test_the_sink_times_each_burst_with_the_lead_it_was_given(stand_in, lead, guard):
     from ofdm_message_link import transport
 
     given = {}
@@ -524,22 +524,27 @@ def test_the_sink_times_each_burst_with_the_lead_it_was_given(lead, guard):
     if guard is not None:
         given["tx_settle_guard_seconds"] = guard
     limits = transport.UhdSinkLimits(**given) if given else None
-    sink = _fake_sink(limits)
+    sent_at = 10.0
+    sink, radio = stand_in(limits, pause_s=0.02)  # both are queued before work() takes one
     rate = 5_000_000.0
     used_lead = 0.05 if lead is None else lead
     used_guard = 250e-6 if guard is None else guard
     for _ in range(2):
         assert sink.send(np.ones(1000, dtype=np.complex64))
-    (first, burst), (second, _) = sink._source_block.bursts
-    # tx_time is the device clock plus the lead, and the guard's zeros are
-    # the first samples sent from it: the preamble is on the air lead + guard
-    # after the clock read, also when the lead is shorter than the guard.
-    assert first == pytest.approx(10.0 + used_lead)
+    assert tx_stand_in.wait_for(lambda: len(radio.starts()) == 2)
+    (first, size), (second, _) = radio.starts()
+    burst = radio.handed[0].samples
+    # tx_time is the device clock at the stamp plus the lead, and the guard's
+    # zeros are the first samples sent from it: the preamble is on the air
+    # lead + guard after the stamp, also when the lead is shorter than the guard.
+    assert first == pytest.approx(radio.handed[0].device_at + used_lead, abs=_SLACK)
+    assert first >= sent_at + 0.02
     zeros = int(round(used_guard * rate))
     assert not np.any(burst[:zeros]) and burst[zeros] != 0
     # A burst queued behind another goes the 20 us gap after its end, whatever the lead.
-    assert second == pytest.approx(first + burst.size / rate + 20e-6)
-    assert sink.last_send_device_time == pytest.approx(second + zeros / rate)
+    assert second == pytest.approx(first + size / rate + 20e-6, abs=1e-9)
+    assert [t for _, t in sink.take_on_air()] == pytest.approx(
+        [first + zeros / rate, second + zeros / rate], abs=1e-12)
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "-0", "nan", "inf", "-inf"])
@@ -613,69 +618,56 @@ def test_the_events_start_line_has_no_tx_lead_without_a_b210(tmp_path):
 # --------------------------------------------------------------------------
 
 
-class _SettableClock:
-    def __init__(self, now):
-        self.now = now
+def _running_sink(lead_s):
+    from types import SimpleNamespace
 
-    def get_time_now(self):
-        return self.now
-
-
-class _SnapshotQueue(_StartQueue):
-    def snapshot(self):
-        return {"depth": 0, "samples_enqueued": sum(burst.size for _, burst in self.bursts)}
-
-
-def _running_sink(lead_s, now=10.0):
     from ofdm_message_link import transport
 
-    sink = _fake_sink(None if lead_s is None else transport.UhdSinkLimits(tx_lead_seconds=lead_s))
-    sink._sink_block = _SettableClock(now)
-    sink._source_block = _SnapshotQueue()
-    return sink
+    return transport.UhdSampleSink(
+        SimpleNamespace(sample_rate=5_000_000.0), rf_enable=None,
+        limits=None if lead_s is None else transport.UhdSinkLimits(tx_lead_seconds=lead_s))
 
 
-def _send(sink, samples=1000):
-    assert sink.send(np.ones(samples, dtype=np.complex64))
-    return sink._source_block.bursts[-1][0]
+def test_a_new_lead_times_the_bursts_stamped_after_it(stand_in):
+    from ofdm_message_link import transport
 
-
-def test_a_new_lead_times_the_next_burst_once_the_queue_is_through():
     rate, gap = 5_000_000.0, 20e-6
-    sink = _running_sink(0.02)
-    first = _send(sink)
-    assert first == pytest.approx(10.02)
+    sink, radio = stand_in(transport.UhdSinkLimits(tx_lead_seconds=0.02))
+    first, sent_at = _timed(sink, radio, 50_000)  # 10 ms of air
+    assert first == pytest.approx(sent_at + 0.02, abs=_SLACK)
     assert sink.set_tx_lead(0.005) == 0.005 and sink.tx_lead_seconds == 0.005
-    # The device clock has not moved: the first burst is still queued.  A shorter
-    # lead does not put the next one before it, nor onto it: it follows the gap.
-    second = _send(sink)
-    first_end = first + sink._source_block.bursts[0][1].size / rate      # guard zeros and burst
-    assert second == pytest.approx(first_end + gap)
-    # Once the queue is through, the new lead is what times a burst.
-    sink._sink_block.now = 11.0
-    third = _send(sink)
-    assert third == pytest.approx(11.005)
-    # A longer lead leaves a gap; the burst queued before keeps its time.
+    # The first burst is not yet on the air.  A shorter lead does not put the
+    # next one before it, nor onto it: it follows the gap.
+    second, _ = _timed(sink, radio)
+    first_end = first + (50_000 + 1250) / rate      # guard zeros and burst
+    assert second == pytest.approx(first_end + gap, abs=1e-9)
+    # Once those are through, the new lead is what times a burst.
+    time.sleep(0.04)
+    third, sent_at = _timed(sink, radio)
+    assert third == pytest.approx(sent_at + 0.005, abs=_SLACK)
+    # A longer lead leaves a gap.
     assert sink.set_tx_lead(0.05) == 0.05
-    fourth = _send(sink)
-    assert fourth == pytest.approx(11.05)
-    starts = [start for start, _ in sink._source_block.bursts]
-    assert starts == [first, second, third, fourth]
-    ends = [start + burst.size / rate for start, burst in sink._source_block.bursts]
+    fourth, sent_at = _timed(sink, radio)
+    assert fourth == pytest.approx(sent_at + 0.05, abs=_SLACK)
+    starts = radio.starts()
+    ends = [start + size / rate for start, size in starts]
     # Never back in time, never overlapping, whatever the lead did.
-    assert all(later >= end + gap - 1e-12 for later, end in zip(starts[1:], ends[:-1], strict=True))
-    assert sink.last_send_device_time == pytest.approx(fourth + 1250 / rate)
+    assert all(later >= end + gap - 1e-9 for (later, _), end in zip(starts[1:], ends[:-1],
+                                                                     strict=True))
 
 
 @pytest.mark.parametrize("lead", [0.0, -0.01, float("nan"), float("inf"), "0.01", True, None])
-def test_a_bad_lead_changes_nothing_and_the_sink_goes_on(lead):
-    sink = _running_sink(0.02)
-    _send(sink)
+def test_a_bad_lead_changes_nothing_and_the_sink_goes_on(stand_in, lead):
+    from ofdm_message_link import transport
+
+    sink, radio = stand_in(transport.UhdSinkLimits(tx_lead_seconds=0.02))
+    _timed(sink, radio)
     with pytest.raises(ValueError):
         sink.set_tx_lead(lead)
     assert sink.tx_lead_seconds == 0.02
-    sink._sink_block.now = 11.0
-    assert _send(sink) == pytest.approx(11.02)
+    time.sleep(0.03)
+    start, sent_at = _timed(sink, radio)
+    assert start == pytest.approx(sent_at + 0.02, abs=_SLACK)
     assert sink.snapshot()["tx_lead_s"] == 0.02
 
 
@@ -744,3 +736,40 @@ def test_each_lead_change_is_in_the_stats_line_and_the_events_file(tmp_path):
     writer.stop()
     (row,) = read_events(str(path), kinds=["tx_lead"])
     assert (row["old_s"], row["new_s"], row["source"], row["mono"]) == (0.02, 0.01, "cmd 7", 123.5)
+
+
+# --------------------------------------------------------------------------
+# --tx-auto-lead-ms, --tx-max-scheduled-ms, --tx-queue-max-wait-ms
+# --------------------------------------------------------------------------
+
+
+def test_the_auto_lead_and_scheduled_air_options_reach_the_sink():
+    from ofdm_message_link import transport
+
+    args = node_options.parse_args(_uhd_args(
+        "--tx-lead-ms", "4", "--tx-auto-lead-ms", "30", "--tx-max-scheduled-ms", "20",
+        "--enable-rf", "--acknowledgement", ACK))
+    setup = node_options.resolve_node(args)
+    factory = node_app.uhd_factory(args, setup, serial=args.serial,
+                                   tx_gain_db=args.tx_gain, rx_gain_db=args.rx_gain)
+    assert pickle.loads(pickle.dumps(factory)) == factory
+    assert factory.sink_limits() == transport.UhdSinkLimits(
+        tx_lead_seconds=0.004, tx_auto_lead=True, tx_auto_lead_max_seconds=0.03,
+        max_scheduled_seconds=0.02)
+    # Without them the sink keeps its own defaults: no auto lead, no cap.
+    plain = transport.UhdSinkLimits()
+    assert (plain.tx_auto_lead, plain.max_scheduled_seconds) == (False, None)
+
+
+def test_the_new_b210_options_are_refused_on_other_transports():
+    for flag in ("--tx-auto-lead-ms", "--tx-max-scheduled-ms"):
+        with pytest.raises(SystemExit):
+            node_options.parse_args(["--node-id", "1", "--transport", "udp", flag, "5"])
+
+
+def test_the_queue_wait_cap_reaches_the_child_spec():
+    args = node_options.parse_args(["--node-id", "1", "--tx-queue-max-wait-ms", "50"])
+    setup = node_options.resolve_node(args)
+    assert node_app.build_spec(args, setup).tx_queue_max_wait_s == 0.05
+    plain = node_options.parse_args(["--node-id", "1"])
+    assert node_app.build_spec(plain, node_options.resolve_node(plain)).tx_queue_max_wait_s is None

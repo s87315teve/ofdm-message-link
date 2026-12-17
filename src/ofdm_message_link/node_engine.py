@@ -283,13 +283,17 @@ class UhdDuplexFactory:
     # How far past the device clock each burst is timed, in seconds; None
     # keeps the sink's own default (UhdSinkLimits.tx_lead_seconds, 50 ms).
     tx_lead_s: float | None = None
+    # --tx-auto-lead-ms: the auto lead's ceiling in seconds (None: auto lead off).
+    tx_auto_lead_max_s: float | None = None
+    # --tx-max-scheduled-ms: the sink's timed-air cap in seconds (None: none).
+    tx_max_scheduled_s: float | None = None
 
     def sink_limits(self):
         """The sink's :class:`~.transport.UhdSinkLimits`, or None for its own defaults.
 
-        None when neither ``tx_settle_guard_s`` nor ``tx_lead_s`` is set, so
-        the sink is then built exactly as before either existed.  Raises
-        ValueError for a lead that is not a finite positive number.
+        None when none of the optional fields is set, so the sink is then built
+        exactly as before any existed.  Raises ValueError for a lead (or cap)
+        that is not a finite positive number.
         """
 
         from .transport import UhdSinkLimits
@@ -299,6 +303,11 @@ class UhdDuplexFactory:
             given["tx_settle_guard_seconds"] = self.tx_settle_guard_s
         if self.tx_lead_s is not None:
             given["tx_lead_seconds"] = self.tx_lead_s
+        if self.tx_auto_lead_max_s is not None:
+            given["tx_auto_lead"] = True
+            given["tx_auto_lead_max_seconds"] = self.tx_auto_lead_max_s
+        if self.tx_max_scheduled_s is not None:
+            given["max_scheduled_seconds"] = self.tx_max_scheduled_s
         return UhdSinkLimits(**given) if given else None
 
     def settings(self):
@@ -414,6 +423,8 @@ class NodeSpec:
     lock_timeout_s: float = 1.0
     # Receive feed batching (--rx-min-feed-samples, --rx-max-merge-wait-ms).
     receive_feed: ReceiveFeed = ReceiveFeed()
+    # --tx-queue-max-wait-ms, in seconds: TransmitWorker.max_queue_wait_s.
+    tx_queue_max_wait_s: float | None = None
 
 
 def la_context(spec: NodeSpec, sample_rate: float):
@@ -616,6 +627,7 @@ def _node_main(profile, spec: NodeSpec, ui_fps, decode_workers, aggregation, cpu
         # --events: "sent" records stamped where the transport accepted the
         # burst (here, in the child), and "tx_dropped" for lost datagrams.
         events=sink.put if spec.burst_events else None,
+        max_queue_wait_s=spec.tx_queue_max_wait_s,
     )
     receiver = MessageReceiver(
         profile,
