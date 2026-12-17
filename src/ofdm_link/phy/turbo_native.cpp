@@ -17,6 +17,12 @@ namespace {
 constexpr int kCrcBits = 24;
 constexpr uint32_t kCrc24bPolynomial = 0x800063U;
 constexpr float kKnownZeroLlr = 64.0F;
+// Scaled Max-Log-MAP (Vogt & Finger, Electron. Lett. 2000): Max-Log-MAP
+// overestimates the reliability of its extrinsic output, so each half passes
+// only this fraction of it to the other as a priori information.  Both
+// kernels (float32 and the double-precision reference) use the same value.
+// 1.0 is the unscaled decoder of v2.x (set_extrinsic_scale, experiments).
+float g_extrinsic_scale = 0.75F;
 constexpr double kNegativeInfinity = -std::numeric_limits<double>::infinity();
 
 struct Plan {
@@ -502,7 +508,7 @@ BlockDecode decode_block(
         auto first = constituent_max_log_map(sys_one, par_one, prior_one);
         std::vector<double> prior_two(static_cast<size_t>(block_size));
         for (int index = 0; index < block_size; ++index) {
-            prior_two[static_cast<size_t>(index)] = first.second[
+            prior_two[static_cast<size_t>(index)] = g_extrinsic_scale * first.second[
                 static_cast<size_t>(permutation[static_cast<size_t>(index)])
             ];
             if (permutation[static_cast<size_t>(index)] < filler_bits) {
@@ -525,7 +531,7 @@ BlockDecode decode_block(
         prior_one.assign(static_cast<size_t>(block_size), 0.0);
         for (int index = 0; index < block_size; ++index) {
             prior_one[static_cast<size_t>(permutation[static_cast<size_t>(index)])] =
-                second.second[static_cast<size_t>(index)];
+                g_extrinsic_scale * second.second[static_cast<size_t>(index)];
         }
         for (int index = 0; index < filler_bits; ++index) {
             prior_one[static_cast<size_t>(index)] += kKnownZeroLlr;
@@ -745,6 +751,7 @@ BlockDecode decode_block_fast(
         w.prior_one[static_cast<size_t>(index)] = kKnownZeroLlr;
     }
     std::fill(w.candidate.begin(), w.candidate.end(), 0);
+    const float scale = g_extrinsic_scale;
     bool crc_ok = false;
     std::string reason = "max_iterations";
     int used_iterations = max_iterations;
@@ -753,7 +760,7 @@ BlockDecode decode_block_fast(
                          w.posterior.data(), w.extrinsic.data());
         for (size_t index = 0; index < k; ++index) {
             const int source = permutation[index];
-            w.prior_two[index] = w.extrinsic[static_cast<size_t>(source)]
+            w.prior_two[index] = scale * w.extrinsic[static_cast<size_t>(source)]
                 + (source < filler_bits ? kKnownZeroLlr : 0.0F);
         }
         constituent_fast(w.sys_two.data(), w.par_two.data(), w.prior_two.data(), k, w,
@@ -785,7 +792,7 @@ BlockDecode decode_block_fast(
         }
         std::fill(w.prior_one.begin(), w.prior_one.end(), 0.0F);
         for (size_t index = 0; index < k; ++index) {
-            w.prior_one[static_cast<size_t>(permutation[index])] = w.extrinsic[index];
+            w.prior_one[static_cast<size_t>(permutation[index])] = scale * w.extrinsic[index];
         }
         for (int index = 0; index < filler_bits; ++index) {
             w.prior_one[static_cast<size_t>(index)] += kKnownZeroLlr;
@@ -1059,6 +1066,23 @@ PyObject* decode_frame(PyObject* args, bool fast) {
 
 PyObject* native_decode(PyObject*, PyObject* args) { return decode_frame(args, true); }
 
+PyObject* native_set_extrinsic_scale(PyObject*, PyObject* args) {
+    double value = 0.0;
+    if (!PyArg_ParseTuple(args, "d", &value)) {
+        return nullptr;
+    }
+    if (!(value > 0.0 && value <= 1.0)) {
+        PyErr_SetString(PyExc_ValueError, "extrinsic scale must be in (0, 1]");
+        return nullptr;
+    }
+    g_extrinsic_scale = static_cast<float>(value);
+    Py_RETURN_NONE;
+}
+
+PyObject* native_extrinsic_scale(PyObject*, PyObject*) {
+    return PyFloat_FromDouble(static_cast<double>(g_extrinsic_scale));
+}
+
 PyObject* native_decode_reference(PyObject*, PyObject* args) {
     return decode_frame(args, false);
 }
@@ -1191,6 +1215,10 @@ PyMethodDef methods[] = {
     {"decode_reference", native_decode_reference, METH_VARARGS,
      "Decode one frame with the original double-precision reference kernel."},
     {"viterbi", native_viterbi, METH_VARARGS, "Decode one terminated rate-1/N convolutional frame."},
+    {"set_extrinsic_scale", native_set_extrinsic_scale, METH_VARARGS,
+     "Set the extrinsic scale of both Turbo kernels (process-wide; experiments)."},
+    {"extrinsic_scale", native_extrinsic_scale, METH_NOARGS,
+     "The extrinsic scale both Turbo kernels use."},
     {nullptr, nullptr, 0, nullptr},
 };
 

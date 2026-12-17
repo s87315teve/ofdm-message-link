@@ -328,6 +328,22 @@ def hopeless_block_give_up() -> int:
     return _GIVE_UP["after"]
 
 
+def set_extrinsic_scale(scale: float) -> None:
+    """Scale both native kernels apply to the extrinsic LLRs they exchange (0, 1].
+
+    Process-wide, for experiments: 0.75 (scaled Max-Log-MAP) is the
+    default, 1.0 the unscaled decoder of v2.x.  Decode workers started
+    as separate processes keep the default.  The portable Log-MAP oracle
+    in this module is exact Log-MAP and has no scale.
+    """
+
+    _native_module().set_extrinsic_scale(float(scale))
+
+
+def extrinsic_scale() -> float:
+    return float(_native_module().extrinsic_scale())
+
+
 def _native_module():
     """Import the private extension only when the Turbo adapter is used."""
 

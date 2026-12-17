@@ -182,3 +182,40 @@ def test_set_hopeless_block_give_up_validates():
         assert turbo_module.hopeless_block_give_up() == 4
     finally:
         turbo_module.set_hopeless_block_give_up(0)
+
+
+@pytest.fixture
+def _restore_scale():
+    yield
+    native.set_extrinsic_scale(0.75)
+
+
+def test_extrinsic_scale_defaults_to_scaled_max_log_map_and_is_validated(_restore_scale):
+    assert native.extrinsic_scale() == pytest.approx(0.75)
+    assert turbo_module.extrinsic_scale() == pytest.approx(0.75)
+    for bad in (0.0, -0.5, 1.5):
+        with pytest.raises(ValueError):
+            native.set_extrinsic_scale(bad)
+    turbo_module.set_extrinsic_scale(1.0)
+    assert native.extrinsic_scale() == 1.0
+
+
+@pytest.mark.parametrize("kernel_name", ["decode", "decode_reference"])
+def test_scaled_extrinsic_lowers_the_block_error_rate(kernel_name, _restore_scale):
+    # Vogt & Finger 2000: Max-Log-MAP's extrinsic output is overconfident;
+    # 0.75 of it recovers about 0.3 dB here.  Both kernels scale alike.
+    rng = np.random.default_rng(3)
+    kernel = getattr(native, kernel_name)
+    frames = []
+    for _ in range(80):
+        bits = _frame(rng, 300)
+        plan, coded = _encode(bits)
+        frames.append((bits, plan, _llrs(coded, rng.standard_normal(coded.size), 0.5)))
+    errors = {}
+    for scale in (1.0, 0.75):
+        native.set_extrinsic_scale(scale)
+        errors[scale] = 0
+        for bits, plan, llrs in frames:
+            decoded, report = _decode(kernel, llrs, bits, plan)
+            errors[scale] += not _block_ok(report, decoded, bits)
+    assert errors[0.75] < errors[1.0] / 2
