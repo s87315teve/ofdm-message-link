@@ -6,7 +6,8 @@
     PYTHONPATH=<v3>/src    python sim_ab.py run --variants old --label v3
     PYTHONPATH=<v3-rx>/src python sim_ab.py run --variants base,P,S,W,T,PS,PSW,PSWT
 
-Curves: scenario (awgn, b210, pn_stress) x MCS (8, 12, 15, 17) x burst
+Curves: scenario (awgn, b210, pn_stress; tv20, tv40, ripple change within the
+burst) x MCS (8, 12, 15, 17) x burst
 (short: one 900 B datagram; long: as many 944 B subframes as fit 16384 B and
 8 ms).  Every trial's received IQ depends only on (scenario, MCS, length,
 SNR, trial index), so all variants -- and both trees -- decode the same
@@ -83,11 +84,14 @@ def plan(args, pool, turn):
             snr -= 1.0
         lo = snr
         snr += 1.0
-        while not (coarse(snr) == 0 and coarse(snr + 1.0) == 0):
+        while not (coarse(snr) == 0 and coarse(snr + 1.0) == 0) and snr < args.max_snr:
             snr += 1.0
         hi = snr + 0.5
         start = lo - args.extend
         snrs = [round(start + 0.5 * i, 1) for i in range(int(round((hi - start) / 0.5)) + 1)]
+        # A curve with an error floor (channels that change within the burst)
+        # runs to --max-snr: past 10 dB above its first decoded point, 1 dB steps.
+        snrs = [x for x in snrs if x <= lo + 10.0 or (x - lo) % 1.0 == 0.0]
         grid[name] = {"snrs": snrs, "n": args.trials_short if length == "short" else args.trials_long}
         GRID.write_text(json.dumps(grid, indent=1))
         turn.check()
@@ -131,6 +135,7 @@ def main():
     ap.add_argument("--procs", type=int, default=10)
     ap.add_argument("--coarse", type=int, default=40)
     ap.add_argument("--extend", type=float, default=2.5)
+    ap.add_argument("--max-snr", type=float, default=36.0)
     ap.add_argument("--trials-short", type=int, default=400)
     ap.add_argument("--trials-long", type=int, default=300)
     args = ap.parse_args()

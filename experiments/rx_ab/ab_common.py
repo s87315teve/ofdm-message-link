@@ -82,6 +82,17 @@ SCENARIOS = {
     "b210": dict(ppm=1.5, pn_rms=math.radians(0.59) * math.sqrt(2), pn_corner_hz=100e3,
                  multipath=True),
     "pn_stress": dict(ppm=1.5, pn_rms=math.radians(3.0), pn_corner_hz=10e3, multipath=False),
+    # Channels that change within the burst (review 2026-12-18): the b210
+    # scenario with every tap fading at the Doppler of 20 or 40 km/h at
+    # 5.8 GHz (107 / 215 Hz, Clarke spectrum, K = 6 dB on the first tap's
+    # line of sight), and a flat channel whose gain rises and falls +-2 dB
+    # once in 8 ms (the longest burst).
+    "tv20": dict(ppm=1.5, pn_rms=math.radians(0.59) * math.sqrt(2), pn_corner_hz=100e3,
+                 multipath=True, doppler_hz=20 / 3.6 / 3e8 * 5.8e9),
+    "tv40": dict(ppm=1.5, pn_rms=math.radians(0.59) * math.sqrt(2), pn_corner_hz=100e3,
+                 multipath=True, doppler_hz=40 / 3.6 / 3e8 * 5.8e9),
+    "ripple": dict(ppm=1.5, pn_rms=math.radians(0.59) * math.sqrt(2), pn_corner_hz=100e3,
+                   multipath=False, ripple_db=2.0, ripple_hz=125.0),
 }
 K_FACTOR_DB = 6.0
 DELAY_RMS_S = 150e-9
@@ -146,6 +157,18 @@ def _taps(rng) -> tuple[complex, ...]:
     return tuple(complex(t) for t in diffuse)
 
 
+def _fading_taps() -> tuple[tuple[complex, ...], float]:
+    """rms amplitude per tap and the first tap's K (dB) for the same power profile as ``_taps``."""
+
+    delays = np.arange(MP_TAPS) / FS
+    profile = np.exp(-delays / DELAY_RMS_S)
+    profile = profile / profile.sum()
+    k = 10 ** (K_FACTOR_DB / 10)
+    power = profile / (1 + k)
+    power[0] += k / (1 + k)
+    return tuple(complex(math.sqrt(p)) for p in power), 10 * math.log10(k / profile[0])
+
+
 def trial_rng(scenario: str, mcs: int, length: str, snr: float, trial: int):
     key = [20261218, list(SCENARIOS).index(scenario), mcs, 0 if length == "short" else 1,
            int(round(snr * 100)) + 10_000, trial]
@@ -163,10 +186,20 @@ def make_trial(scenario: str, mcs: int, length: str, snr: float, trial: int):
                     dtype=np.complex128)
     power = float(np.mean(np.abs(tx) ** 2))
     x = np.concatenate((np.zeros(PAD), tx, np.zeros(PAD)))
-    taps = _taps(rng) if sc["multipath"] else (1.0 + 0.0j,)
+    doppler = sc.get("doppler_hz", 0.0)
+    fading = {}
+    if doppler:
+        taps, k_db = _fading_taps()
+        fading = dict(fading_doppler_cycles_per_sample=doppler / FS, fading_rician_k_db=k_db)
+    else:
+        taps = _taps(rng) if sc["multipath"] else (1.0 + 0.0j,)
+    if sc.get("ripple_db"):
+        fading = dict(amplitude_ripple_db=sc["ripple_db"],
+                      amplitude_ripple_cycles_per_sample=sc["ripple_hz"] / FS)
     channel_seed = int(rng.integers(0, 2**31))
     if sc["multipath"] or sc["ppm"] or sc["pn_rms"]:
         cfg = SimulationChannelConfig(
+            **fading,
             taps=taps,
             sample_rate_offset_ppm=sc["ppm"],
             cfo_subcarriers=-sc["ppm"] * 1e-6 * FC / (FS / FFT),
@@ -175,6 +208,10 @@ def make_trial(scenario: str, mcs: int, length: str, snr: float, trial: int):
             seed=channel_seed,
         )
         x, _ = apply_simulation_channel(x, cfg)
+        if fading:
+            # The SNR stays the burst's own: its mean power over the burst is the
+            # transmitted power; the gain still moves within it.
+            x *= math.sqrt(power / float(np.mean(np.abs(x[PAD:PAD + tx.size]) ** 2)))
     variance = power / 10 ** (snr / 10)
     noise = rng.standard_normal(x.size) + 1j * rng.standard_normal(x.size)
     return (x + math.sqrt(variance / 2) * noise).astype(np.complex64), body

@@ -32,6 +32,17 @@ class SimulationChannelConfig:
     synthesizer seen through its loop).  A corner well below the subcarrier
     spacing makes the phase common to each OFDM symbol (pilots can track
     it); a corner near or above it leaves inter-carrier interference.
+
+    ``fading_doppler_cycles_per_sample`` > 0 makes the channel change within
+    the burst: every tap fades with a Clarke/Jakes spectrum of that maximum
+    Doppler (sum of 16 sinusoids, own random stream ``[seed, 2]``), ``taps``
+    giving each tap's rms amplitude.  ``fading_rician_k_db`` (None =
+    Rayleigh everywhere) keeps that share of the first tap's power as a
+    steady line-of-sight part.  ``amplitude_ripple_db`` > 0 multiplies the
+    signal by ``10 ** (ripple * sin(2 pi f n + phase) / 20)`` with
+    ``f = amplitude_ripple_cycles_per_sample`` and a phase drawn from
+    ``[seed, 3]``: a flat fade that rises and falls within the burst.
+    Both act where the static taps do, before SFO, CFO and noise.
     """
 
     amplitude_gain: float = 1.0
@@ -44,6 +55,10 @@ class SimulationChannelConfig:
     seed: int = 0
     phase_noise_rms_radians: float = 0.0
     phase_noise_corner_cycles_per_sample: float = 0.0
+    fading_doppler_cycles_per_sample: float = 0.0
+    fading_rician_k_db: float | None = None
+    amplitude_ripple_db: float = 0.0
+    amplitude_ripple_cycles_per_sample: float = 0.0
 
     def __post_init__(self) -> None:
         amplitude_gain = _finite_real("amplitude_gain", self.amplitude_gain)
@@ -75,6 +90,22 @@ class SimulationChannelConfig:
         )
         if self.phase_noise_rms_radians > 0.0 and not 0.0 < corner < 0.5:
             raise ValueError("phase_noise_corner_cycles_per_sample must be in (0, 0.5)")
+        doppler = _finite_real(
+            "fading_doppler_cycles_per_sample", self.fading_doppler_cycles_per_sample
+        )
+        if not 0.0 <= doppler < 0.5:
+            raise ValueError("fading_doppler_cycles_per_sample must be in [0, 0.5)")
+        if self.fading_rician_k_db is not None:
+            _finite_real("fading_rician_k_db", self.fading_rician_k_db)
+            if doppler == 0.0:
+                raise ValueError("fading_rician_k_db needs a fading Doppler")
+        if _finite_real("amplitude_ripple_db", self.amplitude_ripple_db) < 0.0:
+            raise ValueError("amplitude_ripple_db must be non-negative")
+        ripple_rate = _finite_real(
+            "amplitude_ripple_cycles_per_sample", self.amplitude_ripple_cycles_per_sample
+        )
+        if self.amplitude_ripple_db > 0.0 and not 0.0 < ripple_rate < 0.5:
+            raise ValueError("amplitude_ripple_cycles_per_sample must be in (0, 0.5)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,7 +161,11 @@ def apply_simulation_channel(
     output = input_samples.copy()
     if config.amplitude_gain != 1.0 or config.phase_offset_radians != 0.0:
         output *= cmath.rect(config.amplitude_gain, config.phase_offset_radians)
-    if config.taps != (1.0 + 0.0j,):
+    if config.amplitude_ripple_db > 0.0:
+        output *= _amplitude_ripple(len(output), config)
+    if config.fading_doppler_cycles_per_sample > 0.0:
+        output = _fading_convolution(output, config)
+    elif config.taps != (1.0 + 0.0j,):
         output = np.convolve(output, np.asarray(config.taps, dtype=np.complex128), mode="full")
     sample_rate_ratio = 1.0 + config.sample_rate_offset_ppm * 1e-6
     if config.sample_rate_offset_ppm != 0.0:
@@ -224,6 +259,47 @@ def _phase_noise(sample_count: int, config: SimulationChannelConfig) -> np.ndarr
         value = pole * value + step
         phase[index] = value
     return phase
+
+
+# Sinusoids per fading tap, and the spacing of the samples the fading is
+# computed at (linear interpolation in between: at 0.5e-4 cycles/sample, 215 Hz
+# at 10 MS/s, the tap moves by 0.02 rad over 64 samples).
+_FADING_SINUSOIDS = 16
+_FADING_GRID = 64
+
+
+def _fading_convolution(samples: np.ndarray, config: SimulationChannelConfig) -> np.ndarray:
+    """Full convolution with taps that fade in time (Clarke spectrum, sum of sinusoids)."""
+
+    generator = np.random.default_rng([config.seed, 2])
+    taps = np.asarray(config.taps, dtype=np.complex128)
+    output_length = samples.size + taps.size - 1
+    grid = np.arange(0, output_length + _FADING_GRID, _FADING_GRID, dtype=np.float64)
+    arrival = generator.uniform(0.0, 2.0 * np.pi, (taps.size, _FADING_SINUSOIDS))
+    start = generator.uniform(0.0, 2.0 * np.pi, (taps.size, _FADING_SINUSOIDS))
+    frequency = 2.0 * np.pi * config.fading_doppler_cycles_per_sample * np.cos(arrival)
+    diffuse = np.exp(1j * (frequency[:, :, None] * grid[None, None, :] + start[:, :, None]))
+    fading = diffuse.sum(axis=1) / math.sqrt(_FADING_SINUSOIDS)
+    if config.fading_rician_k_db is not None:
+        k = 10.0 ** (config.fading_rician_k_db / 10.0)
+        line_of_sight = cmath.exp(1j * generator.uniform(0.0, 2.0 * np.pi))
+        fading[0] = math.sqrt(k / (k + 1.0)) * line_of_sight + math.sqrt(1.0 / (k + 1.0)) * fading[0]
+    position = np.arange(output_length, dtype=np.float64)
+    output = np.zeros(output_length, dtype=np.complex128)
+    for index, tap in enumerate(taps):
+        if tap == 0:
+            continue
+        gain = np.interp(position, grid, fading[index].real) + 1j * np.interp(
+            position, grid, fading[index].imag
+        )
+        output[index : index + samples.size] += tap * gain[index : index + samples.size] * samples
+    return output
+
+
+def _amplitude_ripple(sample_count: int, config: SimulationChannelConfig) -> np.ndarray:
+    phase = np.random.default_rng([config.seed, 3]).uniform(0.0, 2.0 * np.pi)
+    angle = 2.0 * np.pi * config.amplitude_ripple_cycles_per_sample * np.arange(sample_count) + phase
+    return 10.0 ** (config.amplitude_ripple_db * np.sin(angle) / 20.0)
 
 
 def _cfo_rotation(sample_count: int, normalized_cfo: float) -> np.ndarray:
