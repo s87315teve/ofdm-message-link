@@ -4,7 +4,9 @@ A fixed-seed stream of v5 bursts (several MCS, short and aggregated) goes
 through a channel with a sample-clock offset, multipath and phase noise, then
 through exactly what ``MessageReceiver`` does with more than one decode
 worker: ``StreamingBurstDecoder(build_burst_config(config)).feed_segments``
-on this process, ``SegmentDecodePool`` worker processes for the payloads.
+on this process, then the payloads in ``SegmentDecodePool`` worker processes
+or, for small bursts (``inline_decode_max_samples``), on the owner itself;
+both paths are checked against the same numbers.
 
 * ``phy.rx`` switched back (``pilot_tracking: symbol``,
   ``sig_channel_training: false``, ``delay_window: fixed``,
@@ -31,6 +33,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 _ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -77,7 +80,9 @@ def _stream(profile) -> np.ndarray:
     return received.astype(np.complex64)
 
 
-def fingerprint(overlay: str | None, tmp: Path) -> tuple[str, list[list[complex]]]:
+def fingerprint(
+    overlay: str | None, tmp: Path, *, inline: bool = False
+) -> tuple[str, list[list[complex]]]:
     from ofdm_link.phy.streaming import StreamingBurstDecoder
     from ofdm_link.runtime.factory import build_burst_config, select_frame_decoder
     from ofdm_link.runtime.segment_decode_pool import SegmentDecodePool
@@ -100,11 +105,24 @@ def fingerprint(overlay: str | None, tmp: Path) -> tuple[str, list[list[complex]
     segments = []
     for start in range(0, stream.size, 8192):
         segments.extend(decoder.feed_segments(stream[start : start + 8192]))
-    pool = SegmentDecodePool(profile.config, workers=2)
-    try:
-        results = list(pool.submit_many(segments)) + list(pool.drain(120.0))
-    finally:
-        pool.close()
+    if inline:
+        # Every segment decoded on the owner (MessageReceiver's
+        # inline_decode_max_samples): one per call, with nothing in flight.
+        pool = SegmentDecodePool(profile.config, workers=2, inline_max_samples=1 << 30)
+        try:
+            results = []
+            for segment in segments:
+                results.extend(pool.submit(segment))
+                results.extend(pool.drain(120.0))
+            assert pool.snapshot().inline_decoded == len(segments)
+        finally:
+            pool.close()
+    else:
+        pool = SegmentDecodePool(profile.config, workers=2)
+        try:
+            results = list(pool.submit_many(segments)) + list(pool.drain(120.0))
+        finally:
+            pool.close()
     digest = hashlib.sha256()
     projections = []
     weights = np.exp(2j * np.pi * np.random.default_rng(0).random((4, 1 << 17)))
@@ -172,12 +190,14 @@ def _check(found, golden) -> None:
     np.testing.assert_allclose(np.asarray(projections), np.asarray(golden[1]), rtol=0, atol=1e-5)
 
 
-def test_switches_off_in_the_config_decode_as_the_v2_receiver_through_the_workers(tmp_path):
-    _check(fingerprint(OFF_OVERLAY, tmp_path), OLD)
+@pytest.mark.parametrize("inline", [False, True], ids=["workers", "inline"])
+def test_switches_off_in_the_config_decode_as_the_v2_receiver(tmp_path, inline):
+    _check(fingerprint(OFF_OVERLAY, tmp_path, inline=inline), OLD)
 
 
-def test_the_default_receiver_has_not_drifted(tmp_path):
-    _check(fingerprint(None, tmp_path), DEFAULT)
+@pytest.mark.parametrize("inline", [False, True], ids=["workers", "inline"])
+def test_the_default_receiver_has_not_drifted(tmp_path, inline):
+    _check(fingerprint(None, tmp_path, inline=inline), DEFAULT)
 
 
 if __name__ == "__main__":
