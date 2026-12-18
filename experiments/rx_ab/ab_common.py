@@ -46,6 +46,13 @@ from ofdm_link.phy import (  # noqa: E402
 from ofdm_link.phy.burst_v5 import v5_burst_sample_count  # noqa: E402
 from ofdm_link.phy.sync_v5 import V5RxConfig  # noqa: E402
 
+try:  # the v3-rx tree: refuse a stale Turbo build instead of losing every burst to it
+    from ofdm_link.phy.turbo import require_current_native_turbo  # noqa: E402
+except ImportError:  # the v3 tree has no such check (and no scale)
+    pass
+else:
+    require_current_native_turbo()
+
 def _simulation_module():
     """This tree's channel simulator, loaded by path: the old tree's has no phase noise,
     and both receivers must see the same samples."""
@@ -102,34 +109,25 @@ MP_TAPS = 10
 # the v3 tree, or against v3-rx to check its switches really restore it).
 # The others name the v3-rx switches; each lists every switch so a later
 # default cannot leak in.
-_OFF = dict(pilot_tracking="symbol", sig_channel_training=False, delay_window="fixed")
+_OFF = dict(pilot_tracking="symbol", sig_channel_training=False, delay_window="fixed",
+            turbo_extrinsic_scale=1.0)
+_ON = dict(pilot_tracking="burst", sig_channel_training=True, delay_window="auto",
+           turbo_extrinsic_scale=0.75)
 VARIANTS = {
-    "old": dict(v5={}, turbo_scale=None),
-    "base": dict(v5=_OFF, turbo_scale=1.0),
-    "P": dict(v5={**_OFF, "pilot_tracking": "burst"}, turbo_scale=1.0),
-    "S": dict(v5={**_OFF, "sig_channel_training": True}, turbo_scale=1.0),
-    "W": dict(v5={**_OFF, "delay_window": "auto"}, turbo_scale=1.0),
-    "T": dict(v5=_OFF, turbo_scale=0.75),
-    "PS": dict(v5={**_OFF, "pilot_tracking": "burst", "sig_channel_training": True},
-               turbo_scale=1.0),
-    "PSW": dict(v5=dict(pilot_tracking="burst", sig_channel_training=True, delay_window="auto"),
-                turbo_scale=1.0),
-    "PSWT": dict(v5=dict(pilot_tracking="burst", sig_channel_training=True,
-                         delay_window="auto"), turbo_scale=0.75),
+    "old": {},
+    "base": _OFF,
+    "P": {**_OFF, "pilot_tracking": "burst"},
+    "S": {**_OFF, "sig_channel_training": True},
+    "W": {**_OFF, "delay_window": "auto"},
+    "T": {**_OFF, "turbo_extrinsic_scale": 0.75},
+    "PS": {**_OFF, "pilot_tracking": "burst", "sig_channel_training": True},
+    "PSW": {**_ON, "turbo_extrinsic_scale": 1.0},
+    "PSWT": _ON,
 }
 
 
 def burst_config(variant: str) -> BurstConfig:
-    spec = VARIANTS[variant]
-    return BurstConfig(v5=V5RxConfig(legacy_acquisition=False, **spec["v5"]))
-
-
-def set_turbo(variant: str) -> None:
-    scale = VARIANTS[variant]["turbo_scale"]
-    if scale is None:
-        return
-    from ofdm_link.phy import turbo
-    turbo.set_extrinsic_scale(scale)
+    return BurstConfig(v5=V5RxConfig(legacy_acquisition=False, **VARIANTS[variant]))
 
 
 def long_body(mcs: int) -> int:

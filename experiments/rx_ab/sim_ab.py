@@ -26,7 +26,7 @@ import os
 import time
 
 from ab_common import (
-    MCS_LIST, RESULTS, SCENARIOS, VARIANTS, burst_config, make_trial, outcome, set_turbo,
+    MCS_LIST, RESULTS, SCENARIOS, VARIANTS, burst_config, make_trial, outcome,
     shared_turn,
 )
 
@@ -54,7 +54,6 @@ def _work(job):
         for v in variants:
             if v not in _CFGS:
                 _CFGS[v] = burst_config(v)
-            set_turbo(v)
             out[v].append(outcome(rx, _CFGS[v], body))
     return first, {v: "".join(o) for v, o in out.items()}
 

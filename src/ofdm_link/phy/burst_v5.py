@@ -83,6 +83,7 @@ from .mcs_table import (
 )
 from .ofdm import OfdmNumerology, modulate_ofdm, pilot_symbols
 from .psdu_codec import PsduDecodeResult, RateMatchedTurboCodec
+from .turbo import DEFAULT_EXTRINSIC_SCALE
 from .scrambler import descramble_llrs, scramble_bits
 from .soft import SoftDemapResult, soft_demap_symbols
 from .sync_v5 import (
@@ -209,8 +210,8 @@ def v5_burst_sample_count(entry: McsTableEntry, body_bytes: int) -> int:
 
 
 @lru_cache(maxsize=4)
-def _codec(max_iterations: int) -> RateMatchedTurboCodec:
-    return RateMatchedTurboCodec(max_iterations=max_iterations)
+def _codec(max_iterations: int, extrinsic_scale: float = DEFAULT_EXTRINSIC_SCALE) -> RateMatchedTurboCodec:
+    return RateMatchedTurboCodec(max_iterations=max_iterations, extrinsic_scale=extrinsic_scale)
 
 
 @lru_cache(maxsize=1)
@@ -497,7 +498,7 @@ def _decode_v5_acquired(
 
     decoder_started = time.perf_counter()
     try:
-        result = _codec(rx.turbo_max_iterations).decode(llrs, geometry)
+        result = _codec(rx.turbo_max_iterations, rx.turbo_extrinsic_scale).decode(llrs, geometry)
     except (TypeError, ValueError, RuntimeError) as error:
         raise BurstDecodeError(f"payload frame decode failed: {error}") from error
     decoder_latency = time.perf_counter() - decoder_started

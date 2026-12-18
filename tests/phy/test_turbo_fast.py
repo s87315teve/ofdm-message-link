@@ -50,9 +50,10 @@ def _llrs(coded, noise, ebn0_db, rate=1 / 3):
     return np.clip(2.0 * received / sigma2, -64, 64).astype(np.float32)
 
 
-def _decode(kernel, llrs, bits, plan, iterations=8, *extra):
+def _decode(kernel, llrs, bits, plan, iterations=8, *extra, scale=0.75):
     decoded, report = kernel(llrs.tobytes(), bits.size, plan.block_sizes,
-                             plan.filler_bit_count, _qpp_for_plan(plan), iterations, *extra)
+                             plan.filler_bit_count, _qpp_for_plan(plan), iterations, scale,
+                             *extra)
     return np.frombuffer(decoded, np.uint8), report
 
 
@@ -184,24 +185,39 @@ def test_set_hopeless_block_give_up_validates():
         turbo_module.set_hopeless_block_give_up(0)
 
 
-@pytest.fixture
-def _restore_scale():
-    yield
-    native.set_extrinsic_scale(0.75)
-
-
-def test_extrinsic_scale_defaults_to_scaled_max_log_map_and_is_validated(_restore_scale):
-    assert native.extrinsic_scale() == pytest.approx(0.75)
-    assert turbo_module.extrinsic_scale() == pytest.approx(0.75)
-    for bad in (0.0, -0.5, 1.5):
+def test_extrinsic_scale_is_passed_per_decoder_and_validated():
+    rng = np.random.default_rng(2)
+    bits = _frame(rng, 40)
+    plan, coded = _encode(bits)
+    llrs = _llrs(coded, rng.standard_normal(coded.size), 4.0)
+    for kernel in (native.decode, native.decode_reference):
+        for bad in (0.0, -0.5, 1.5):
+            with pytest.raises(ValueError):
+                _decode(kernel, llrs, bits, plan, scale=bad)
+    assert turbo_module.NativeTurboFecAdapter(max_information_bits=8192).extrinsic_scale == 0.75
+    for bad in (0, 1.01, True, "0.7"):
         with pytest.raises(ValueError):
-            native.set_extrinsic_scale(bad)
-    turbo_module.set_extrinsic_scale(1.0)
-    assert native.extrinsic_scale() == 1.0
+            turbo_module.NativeTurboFecAdapter(max_information_bits=8192, extrinsic_scale=bad)
+
+
+def test_an_outdated_native_build_is_refused_with_the_fix(monkeypatch):
+    # A build from before the per-call scale (api_version 1, no constant)
+    # would misread the arguments; rsync -a keeps its newer time stamp, so
+    # build_ext may skip it (GB10, 2026-12-18).
+    monkeypatch.delattr(native, "api_version")
+    with pytest.raises(turbo_module.TurboNativeOutdatedError, match="build_ext"):
+        turbo_module.require_current_native_turbo()
+    adapter = turbo_module.NativeTurboFecAdapter(max_information_bits=8192)
+    rng = np.random.default_rng(1)
+    bits = _frame(rng, 50)
+    plan, coded = _encode(bits)
+    with pytest.raises(turbo_module.TurboNativeOutdatedError):
+        adapter.decode(_llrs(coded, rng.standard_normal(coded.size), 4.0),
+                       information_bit_count=bits.size)
 
 
 @pytest.mark.parametrize("kernel_name", ["decode", "decode_reference"])
-def test_scaled_extrinsic_lowers_the_block_error_rate(kernel_name, _restore_scale):
+def test_scaled_extrinsic_lowers_the_block_error_rate(kernel_name):
     # Vogt & Finger 2000: Max-Log-MAP's extrinsic output is overconfident;
     # 0.75 of it recovers about 0.3 dB here.  Both kernels scale alike.
     rng = np.random.default_rng(3)
@@ -213,9 +229,8 @@ def test_scaled_extrinsic_lowers_the_block_error_rate(kernel_name, _restore_scal
         frames.append((bits, plan, _llrs(coded, rng.standard_normal(coded.size), 0.5)))
     errors = {}
     for scale in (1.0, 0.75):
-        native.set_extrinsic_scale(scale)
         errors[scale] = 0
         for bits, plan, llrs in frames:
-            decoded, report = _decode(kernel, llrs, bits, plan)
+            decoded, report = _decode(kernel, llrs, bits, plan, scale=scale)
             errors[scale] += not _block_ok(report, decoded, bits)
     assert errors[0.75] < errors[1.0] / 2

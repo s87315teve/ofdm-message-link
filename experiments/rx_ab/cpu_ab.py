@@ -19,7 +19,7 @@ import time
 
 import numpy as np
 
-from ab_common import (MCS_LIST, RESULTS, VARIANTS, burst_config, make_trial, outcome, set_turbo,
+from ab_common import (MCS_LIST, RESULTS, VARIANTS, burst_config, make_trial, outcome,
                        shared_turn)
 
 
@@ -63,7 +63,6 @@ def measure(a, variants, labels, cfgs, out, turn):
                     total = {v: 0.0 for v in variants}
                     for rx, body in bursts:
                         for v in variants:
-                            set_turbo(v)
                             t0 = time.perf_counter()
                             o = outcome(rx, cfgs[v], body)
                             total[v] += time.perf_counter() - t0

@@ -34,7 +34,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ab_common import RESULTS, VARIANTS, burst_config, outcome, set_turbo, shared_turn
+from ab_common import RESULTS, VARIANTS, burst_config, outcome, shared_turn
 
 CAPTURES = Path("/home/steve/Desktop/steve/my_github/PRISM/results/lotus_pond/"
                 "2026-12-18_v2_rx/ceiling/gb10_capture_0953")
@@ -114,7 +114,6 @@ def evm(args):
         rx = segment(ref, None, i)
         known = reference_symbols(ref)
         for v, lab in zip(variants, labels):
-            set_turbo(v)
             try:
                 d = decode_burst(rx, cfgs[v])
             except BurstDecodeError:
@@ -144,7 +143,6 @@ def _work(job):
         for v in variants:
             if v not in _CFGS:
                 _CFGS[v] = burst_config(v)
-            set_turbo(v)
             out[v].append(outcome(rx, _CFGS[v], bytes.fromhex(refs_[i]["body"])))
     return first, {v: "".join(o) for v, o in out.items()}
 

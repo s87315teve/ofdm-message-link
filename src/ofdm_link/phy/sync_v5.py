@@ -52,6 +52,7 @@ from numpy.typing import ArrayLike, NDArray
 
 from .channel import _TRAINING_BPSK_V1, ChannelEstimate, ChannelEstimationError
 from .ofdm import OfdmNumerology
+from .turbo import DEFAULT_EXTRINSIC_SCALE, validate_extrinsic_scale
 from .sync import (
     _STEADY_SIGNIFICANCE,
     AcquisitionResult,
@@ -202,8 +203,9 @@ class V5RxConfig:
 
     ``pilot_tracking`` picks how the payload pilots are used: ``"burst"``
     (default) fits the phase slope as one line over the burst, the common
-    phase per symbol as a channel-weighted mean and the 16/64QAM magnitude
-    as one model for the burst; ``"symbol"`` is the v2 receiver's fit of
+    phase per symbol as a channel-weighted mean, and lets the slope wander
+    and the 16/64QAM magnitude follow the channel over a sliding window of
+    33 symbols; ``"symbol"`` is the v2 receiver's fit of
     slope, phase and magnitude to each symbol's four pilots on its own,
     which adds those pilots' noise to every carrier.
 
@@ -214,6 +216,9 @@ class V5RxConfig:
     ``delay_window`` ``"auto"`` (default) lets the payload's channel use the
     shortest delay window (8, 12, 16 or 20 taps) whose dropped taps hold
     only noise by the LTF noise estimate; ``"fixed"`` always uses 20.
+    ``turbo_extrinsic_scale`` is the share of its extrinsic LLRs each Turbo
+    constituent decoder passes the other (scaled Max-Log-MAP, default 0.75;
+    1.0 is the decoder of v2.x).
     """
 
     acquisition: V5SyncConfig = field(default_factory=V5SyncConfig)
@@ -229,6 +234,7 @@ class V5RxConfig:
     pilot_tracking: PilotTracking = "burst"
     sig_channel_training: bool = True
     delay_window: DelayWindow = "auto"
+    turbo_extrinsic_scale: float = DEFAULT_EXTRINSIC_SCALE
 
     def __post_init__(self) -> None:
         if type(self.sig_channel_training) is not bool:
@@ -250,6 +256,10 @@ class V5RxConfig:
             self.turbo_max_iterations
         ) is not int:
             raise SyncError("turbo_max_iterations must be one of 2, 4, 6, 8")
+        try:
+            validate_extrinsic_scale(self.turbo_extrinsic_scale)
+        except ValueError as error:
+            raise SyncError(f"turbo_{error}") from None
         if (
             type(self.fft_backoff_samples) is not int
             or not 0 <= self.fft_backoff_samples <= MAX_FFT_BACKOFF_SAMPLES

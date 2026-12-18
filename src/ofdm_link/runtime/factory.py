@@ -36,7 +36,7 @@ from ofdm_link.phy.burst_header import (
 )
 from ofdm_link.phy.mcs_table import V5_WIRE_VERSION, McsTableEntry
 from ofdm_link.phy.sync_v5 import V5RxConfig, V5SyncConfig
-from ofdm_link.phy.turbo import native_convolutional_soft_decoder
+from ofdm_link.phy.turbo import native_convolutional_soft_decoder, require_current_native_turbo
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,5 +340,10 @@ def build_burst_config(config: LinkConfig) -> BurstConfig:
         turbo_max_iterations=rx.turbo_max_iterations,
         fft_backoff_samples=rx.fft_backoff_samples,
         snr_fft_advance_samples=rx.snr_fft_advance_samples,
+        pilot_tracking=rx.pilot_tracking,  # type: ignore[arg-type]
+        sig_channel_training=rx.sig_channel_training,
+        delay_window=rx.delay_window,  # type: ignore[arg-type]
+        turbo_extrinsic_scale=rx.turbo_extrinsic_scale,
     )
+    require_current_native_turbo()
     return BurstConfig(numerology=numerology, sync=sync, v5=v5)

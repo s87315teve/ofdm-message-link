@@ -30,7 +30,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ab_common import RESULTS, VARIANTS, burst_config, outcome, set_turbo, shared_turn
+from ab_common import RESULTS, VARIANTS, burst_config, outcome, shared_turn
 
 CAPTURES = Path("/home/steve/Desktop/steve/my_github/ofdm-message-link/runs/"
                 "usrp_b210_v2_accept_20261111/51_iq_capture")
@@ -102,7 +102,6 @@ def _work(job):
         for v in variants:
             if v not in _CFGS:
                 _CFGS[v] = burst_config(v)
-            set_turbo(v)
             out[v].append(outcome(rx, _CFGS[v], None))
     return first, {v: "".join(o) for v, o in out.items()}
 
