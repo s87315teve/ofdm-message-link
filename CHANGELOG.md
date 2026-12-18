@@ -1,0 +1,70 @@
+# 版本紀錄
+
+新到舊。哪些硬體在哪一版實測過，見 [docs/08 8.11](docs/08-measurements.md#811-v230-實測pc-與-jetson-xavier-nx)。
+
+## v2.4.0
+
+在哪裡：tag `v2.4.0`（`5c2b4ee`）。`main` 停在 `15d164d`，少了 `--tx-lead-ms` 與 `set_tx_lead` 兩個 commit。
+
+Plug-in 拿得到 B210 的裝置時間（給雙向對時用；上游只交出時間，不做對時）：reporter 可選的 `on_transmitted(report_seq, device_time_s)`（帶這份 report 的 burst 的 preamble 第一個 sample 上天線的裝置時間）與 `on_clock_pair(host_before_s, device_s, host_after_s)`（每秒最多一次，夾住發送端每個 burst 本來就讀的 `get_time_now`），`FeedbackReport.received_device_time_s`（帶這份 report 的 burst 的 preamble 起點，接收端的裝置時間；不需要 `--events`）。只有 UHD 有；udp、Pluto 不呼叫這兩個 hook，`received_device_time_s` 是 `None`。`UhdSampleSink` 多 `last_send_device_time`、`last_clock_pair`，BurstPolicy 多一個可選的 `on_air`，`ControlContext` 多 `device_time_s`，`MessageReceiver` 多 `set_device_clock`，`UhdSampleSource` 多 `device_time_at`（[3 章〈自訂 reporter〉](docs/03-your-own-app.md#自訂-reporter)）。也包含 v2.3.0 之後的 `--events` `nv_sig`／`nv_dec`。**相容：** 空中格式、設定檔、命令列都不變，可以和 v2.3.0 的 node 互通；沒有這些 hook 的 plug-in 行為不變。打 tag 前另加：`node_app --tx-lead-ms`（B210 sink 每個 burst 的 `tx_time` 排在裝置時間之後多少，預設仍是 50 ms）與 control socket 的 `set_tx_lead`（執行中改 TX lead），只有 `uhd`（[7.9 節](docs/07-reference.md#79-node_app雙向-node-的命令列)）。
+
+## v2.3.0
+
+在哪裡：`main`，tag `v2.3.0`。
+
+慢的接收端（Jetson）的效能：UHD 接收端預設先在 GNU Radio 裡把 samples 湊成 N 的整數倍才交給 Python，sink 到 decoder 的 queue 最多放 100 ms（PC 預設每個 sample 最多等 2 ms，和 v2.2.0 併 chunk 的上限一樣），所以 `chunks_received`、`queue_full_backpressure_events` 的尺度變了，不能和之前的 run 直接比；新增 `--rx-min-feed-samples`／`--rx-max-merge-wait-ms`（`acceleration.rx_min_feed_samples`／`rx_max_merge_wait_ms`，預設仍是 8192 samples、2 ms），以及附加用的 `jetson_rx_feed.yaml`（Jetson 接收端）與 `tx_to_jetson.yaml`（送往 Jetson 的 PC）；每次 feed 的 Python 工作變少、rate matching 重用算過的結果、`node_app` 的 `--stats-log`／`--la-log`／`--events` 改由背景 thread 寫（[7.10 節](docs/07-reference.md#710-效能開關與-native-模組)）。行為改變：udp 與 UHD 的 send 失敗時保留那個 burst，每 50 ms 重送，失敗超過 2 s 才丟（Pluto 照舊直接丟），新計數 `send_failures`、`dropped_send_failed`、`dropped_encode_failed`；`node_app` 用 link adaptation 當下的 MCS 判斷 burst 滿了沒有，所以 LA 的 MCS 高於啟動的 `--mcs` 時，有負載時延遲最多多一個 `min_burst_interval_ms`（預設 4 ms）；decode worker 死掉只回報一次，無視窗的 `node_app` 以 exit 4 結束；一個 burst 出錯不再卡住整個 decode pool；`--events` 多了 `sent`、`tx_dropped` 行，`--la-log` 的 `la` 行多了 `first_sequence`，格式版本仍是 1（[7.11 節](docs/07-reference.md#711-逐-burst-的接收事件--events)）；Ctrl-C 不再偶爾讓視窗卡住，也不會弄壞 decode pool。**相容：** 空中格式不變，v2.2.0 與 v2.3.0 的 node 可以互通；v2.2.0 的設定檔 v2.3.0 照樣讀，反過來 v2.2.0 會拒絕 v2.3.0 的 `default.yaml` 與 `jetson_rx_feed.yaml`（`acceleration` 的新 key），每台主機用自己版本的設定檔。v2.3.0 在現在的硬體上的實測，以及其他硬體最後在哪一版量過，見 [8.11 節](docs/08-measurements.md#811-v230-實測pc-與-jetson-xavier-nx)。
+
+## v2.2.0
+
+在哪裡：tag `v2.2.0`。
+
+文件全面更新到 v2.x 的行為；實驗腳本改成跑 v2.x（不再相容 v1.0）；記錄 15.36 MS/s 單向實測（[8.10 節](docs/08-measurements.md#810-1536-mss-單向ni-usrp-2901--b21024402460-mhz)）。`acceleration.cpu_cores` 與 `acceleration.decode_workers` 開始生效（以前程式不讀），新增 `--cpu-cores`；優先順序：命令列 > 設定檔 > app 預設（thread 1、`rx_app` 4、`node_app` 3），每個 app 啟動時印一行實際的值與來源。**從 v2.0–v2.1.2 複製的設定檔若還寫著 `decode_workers: 1`、`cpu_cores: 4`，現在會真的用這兩個值**；`decode_workers: 0`（舊的「auto」）等於 app 預設。見 [7.2 節](docs/07-reference.md#72-設定檔)。
+
+## v2.1.2
+
+在哪裡：tag `v2.1.2`。
+
+修正 `--events`：接收端停住一次只寫一組 `lock lost`／`acquired`（v2.1.1 會寫 2–5 組；缺口前 payload 結果晚回來的 burst 被當成重新收到對方），其他輸出不變，見 [7.11 節](docs/07-reference.md#711-逐-burst-的接收事件--events)。
+
+## v2.1.1
+
+在哪裡：tag `v2.1.1`。
+
+修正 `--events`：接收端自己 overflow 超過逾時也會寫 `lock lost`（UHD 改用裝置時間計時，`lock` 行加 `dev_t`）；兩個量測選項，預設不變：`--tx-guard-us`（B210 每個 burst 前的零值保護段，預設仍是 250 µs）與 `--snr-fft-advance`（preamble SNR 的 FFT window 提早量，預設仍是 0）；`start` 行記下兩者的值，見 [7.9 節](docs/07-reference.md#79-node_app雙向-node-的命令列)、[7.11 節](docs/07-reference.md#711-逐-burst-的接收事件--events)。
+
+## v2.1.0
+
+在哪裡：tag `v2.1.0`。
+
+`node_app --events`：逐 burst 的接收事件（preamble SNR、雜訊變異數、clipping、header／payload／FCS 結果、裝置與主機時間，加上 gain、頻率、失鎖與 overflow），預設關閉，見 [7.11 節](docs/07-reference.md#711-逐-burst-的接收事件--events)。
+
+## v2.0.1
+
+在哪裡：tag [`v2.0.1`](https://github.com/s87315teve/ofdm-message-link/releases/tag/v2.0.1)。
+
+修正 `node_app` 的 TX 規劃瓶頸（10 MS/s 雙向從每個方向 900/s 提高到至少 1600/s）；stats 加 wall-clock、平均 goodput／airtime 與 TX filter 讀回值；`experiments/duplex_fdd/judge_run.py`。
+
+## v2.0
+
+在哪裡：tag [`v2.0.0`](https://github.com/s87315teve/ofdm-message-link/releases/tag/v2.0.0)。
+
+單向 `tx_app`／`rx_app`，加上雙向 FDD 的 `node_app`；C++ 加速（acquisition、header、Turbo、TX encode）；USRP 支援 15.36 MS/s。
+
+## v1.0
+
+在哪裡：branch [`v1.0`](https://github.com/s87315teve/ofdm-message-link/tree/v1.0)，tag [`v1.0.0`](https://github.com/s87315teve/ofdm-message-link/releases/tag/v1.0.0)。
+
+只支援單向 link（TX → RX）。已凍結，不再更新。
+
+## 切換版本與舊格式
+
+v2.0 的 RX 預設不收 v1.0 TX 送的舊格式；兩端版本要一致，或在 v2.0 的 RX 加
+`--overlay configs/profiles/ota_2p45ghz.yaml --overlay configs/profiles/legacy_rx.yaml`
+（給了 `--overlay` 就不再自動套用預設 profile，所以兩個都要寫）。切換版本：
+
+```bash
+git fetch --tags origin
+git checkout v1.0      # 用 v1.0（只有單向）
+git checkout v2.4.0    # 目前的穩定版
+pip install -e .       # 切換後重新安裝，C++ 模組才會跟著版本
+```
