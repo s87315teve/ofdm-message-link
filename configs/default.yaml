@@ -74,16 +74,6 @@ phy:
     # Samples every v5 FFT window (LTF, SIG, payload) starts inside its
     # cyclic prefix: tolerance for late timing and clock drift (0-8).
     fft_backoff_samples: 3
-    # v3 receiver improvements; each value in brackets is the v2.x receiver.
-    # Payload pilots: one slope line, weighted common phase and a sliding
-    # 33-symbol fit per burst (symbol: each symbol's four pilots alone).
-    pilot_tracking: burst
-    # The decoded SIG as three more channel training symbols (false).
-    sig_channel_training: true
-    # Payload channel delay window chosen per burst (fixed: 20 taps).
-    delay_window: auto
-    # Turbo extrinsic scale, scaled Max-Log-MAP (1.0).
-    turbo_extrinsic_scale: 0.75
 
 mac:
   duplex: tdd
