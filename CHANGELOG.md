@@ -2,6 +2,26 @@
 
 新到舊。哪些硬體在哪一版實測過，見 [docs/08 8.11](docs/08-measurements.md#811-v230-實測pc-與-jetson-xavier-nx)。
 
+## 下一版（分支 `v3`，W2 延遲，還沒打 tag）
+
+**預設行為相對 v2.4.0 的改變：**
+
+- B210 TX：burst 的 `tx_time` 在 GNU Radio TX source 的 `work()` 把它交給 `usrp_sink` 時才決定（推算的裝置時間加上 lead，不早於前一個 burst 結束後 20 µs），不再在 `send()` 時讀 `get_time_now`；裝置時間約每秒讀一次，中間用主機時間推算（`tx_timing.py`）。`--tx-lead-ms` 的預設仍是 50 ms。
+- B210 TX：`work()` 最多提前 lead 加 10 ms 交出 burst，其餘留在 sink 的 queue；停止時 queue 裡還沒交出的 burst 直接丟掉（`tx_source.bursts_dropped_at_stop`）。
+- B210 TX：接收端啟動時暫停排時間，等到啟動後的一次裝置時間讀數才繼續。
+- B210 TX：BurstPolicy 的 `on_air`（reporter 的 `on_transmitted`）在 `work()` 排好時間之後才回報，比以前晚；每個回報配到它自己的 burst。給的仍是排定的時間。
+- `set_tx_lead` 也影響已在 sink queue 裡、還沒交出的 burst；已交出的不變。
+- B210 TX：最後一個 USB 封包剛好是 512 bytes 整數倍的 burst，尾端多補 1 個零 sample（`--tx-usb-tail-pad`，預設 `on`）。沒有短封包收尾時 B210 扣住那包、造成 burst 尾端 underflow，這個機制是推論的。
+- `node_app`：workers 都閒著時，最多 4096 samples 的 burst 在 receive thread 解（`--rx-inline-decode-samples`，0 = v2.4.0 的行為）。
+- `node_app`：engine 子 process 啟動完成後 `gc.freeze()`，GC 門檻改成 `(50000, 20, 100)`。
+- stats log 的 `tx.transport` 多了 `tx_lead_setting_s`、`tx_auto_lead`、`max_scheduled_s`、`tx_source`、`tx_clock`、`tx_handoff_wait`、`usb_tail_pad`、`bursts_usb_tail_padded`；`rx.decode_pool` 多了 `inline_decoded`（[7.1 節](docs/07-reference.md#71-命令列參數)、[7.9 節](docs/07-reference.md#79-node_app雙向-node-的命令列)）。
+
+**新增、預設關閉的選項（`node_app`）：** `--tx-auto-lead-ms`（late 或 underflow 後自動拉長 lead）、`--tx-max-scheduled-ms`（已排定的空中時間上限）、`--tx-queue-max-wait-ms`（最舊的 message 等太久就拒收新的）。
+
+**介面：** `UhdSampleSink` 的 `last_send_device_time`、`last_clock_pair` 換成 `take_on_air()` 與 `clock_pair`，`send(samples, ticket=None)`。**相容：** 空中格式、設定檔不變，命令列只多了選項，可以和 v2.4.0 的 node 互通。
+
+量測（GB10 上 B210 自發自收）：lead 5 ms 乾淨；補 sample 之後 1500/s 的 underflow 消失；lead 3 ms 仍偶有 late，留給 C++ 發射端或自動 lead。細節在 PRISM repo 的 `results/lotus_pond/2026-12-18_v2_upgrade/w2_latency/SLOT_B1_summary.md` 與 `SLOT_B2_summary.md`。
+
 ## v2.4.0
 
 在哪裡：tag `v2.4.0`（`5c2b4ee`）。`main` 停在 `15d164d`，少了 `--tx-lead-ms` 與 `set_tx_lead` 兩個 commit。
