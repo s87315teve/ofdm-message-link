@@ -798,6 +798,11 @@ class MessageReceiver:
     * ``max_sequence_gap``: see :data:`DUPLEX_MAX_SEQUENCE_GAP`, the default
       when a control handler or an own seed range is set; otherwise no limit.
       It also bounds ``BurstReport.subframes_lost``.
+
+    ``inline_decode_max_samples`` (decode workers only; 0 = off): a burst of at
+    most this many samples is decoded on the calling thread when no burst is
+    with the workers (:class:`SegmentDecodePool` ``inline_max_samples``); the
+    results, their order and the counters are those of the workers.
     """
 
     def __init__(
@@ -812,6 +817,7 @@ class MessageReceiver:
         max_sequence_gap: int | None = None,
         clock=time.monotonic,
         overload: OverloadProtection | None = None,
+        inline_decode_max_samples: int = 0,
     ) -> None:
         if not isinstance(profile, PhyProfile):
             raise TypeError("profile must be a PhyProfile")
@@ -871,6 +877,7 @@ class MessageReceiver:
                 workers=decode_workers,
                 annotate=burst_quality,
                 overload=self._overload,
+                inline_max_samples=inline_decode_max_samples,
             )
         elif self._overload.give_up_after:
             from ofdm_link.phy.turbo import set_hopeless_block_give_up

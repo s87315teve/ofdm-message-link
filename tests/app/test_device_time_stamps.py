@@ -3,11 +3,13 @@ the air, when the burst carrying a peer's report started, and host/device clock 
 
 from __future__ import annotations
 
+import threading
 import time
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import tx_stand_in
 from test_la_controller import FakeReporter, _controller
 from test_rx_chunk_merge import _Bridge as _RxBridge
 from test_rx_chunk_merge import _QueueSource
@@ -16,6 +18,7 @@ from test_tx_policy import _Sink, _start, _wait_for
 
 from ofdm_link.phy.mcs_table import mcs_entry
 from ofdm_message_link import transport
+from ofdm_message_link.aggregation import AggregationLimits
 from ofdm_message_link.control import link_header
 from ofdm_message_link.la.api import ReporterContext, RxHealth
 from ofdm_message_link.la.reporter import DefaultReporter
@@ -32,77 +35,52 @@ from ofdm_message_link.tx_app import ControlPlan
 RATE = 5_000_000.0
 
 
-class _Clock:
-    """A UHD sink block whose device clock reads ``now``."""
-
-    def __init__(self, now: float) -> None:
-        self.now = now
-
-    def get_time_now(self):
-        return self.now
-
-
-class _Queue:
-    def __init__(self, accept: bool = True) -> None:
-        self.accept = accept
-        self.starts: list[float] = []
-
-    def enqueue(self, samples, start):
-        self.starts.append(start)
-        return self.accept
-
-
-def _uhd_sink(now: float = 10.0, accept: bool = True) -> transport.UhdSampleSink:
-    sink = transport.UhdSampleSink(SimpleNamespace(sample_rate=RATE), rf_enable=None)
-    sink._sink_block = _Clock(now)
-    sink._source_block = _Queue(accept)
-    return sink
-
-
 def test_uhd_sink_gives_the_device_time_its_first_given_sample_goes_on_air():
-    sink = _uhd_sink(now=10.0)
-    assert sink.last_send_device_time is None
-
-    assert sink.send(np.ones(1000, dtype=np.complex64))
-
-    # Timed 50 ms past the device clock, then the 250 us settle guard of zeros.
-    assert sink.last_send_device_time == pytest.approx(10.0 + 0.05 + 250e-6, abs=1e-12)
-    assert sink._source_block.starts == [pytest.approx(10.05)]
-
-
-def test_uhd_sink_brackets_its_device_clock_read_with_host_monotonic(monkeypatch):
-    ticks = iter([100.0, 100.001])
-    monkeypatch.setattr(transport.time, "monotonic", lambda: next(ticks))
-    sink = _uhd_sink(now=10.0)
-    assert sink.last_clock_pair is None
-
-    assert sink.send(np.ones(1000, dtype=np.complex64))
-
-    assert sink.last_clock_pair == (100.0, 10.0, 100.001)
+    sink = tx_stand_in.sink(RATE)
+    device = tx_stand_in.start(sink)
+    radio = tx_stand_in.Radio(sink._queue, device)
+    radio.start()
+    try:
+        assert sink.take_on_air() == []
+        assert sink.send(np.ones(1000, dtype=np.complex64), "x")
+        assert tx_stand_in.wait_for(lambda: radio.starts())
+        ((start, _),) = radio.starts()
+        # Timed 50 ms past the device clock, then the 250 us settle guard of zeros.
+        assert sink.take_on_air() == [("x", pytest.approx(start + 250e-6, abs=1e-12))]
+        assert sink.take_on_air() == []
+    finally:
+        sink.stop()
+        radio.stop()
 
 
-def test_a_refused_send_leaves_the_last_accepted_device_time():
-    sink = _uhd_sink(now=10.0)
-    assert sink.send(np.ones(1000, dtype=np.complex64))
-    first = sink.last_send_device_time
-    sink._source_block.accept = False
-    sink._sink_block.now = 11.0
-
-    assert not sink.send(np.ones(1000, dtype=np.complex64))
-
-    assert sink.last_send_device_time == first
+def test_uhd_sink_brackets_its_device_clock_read_with_host_monotonic():
+    sink = tx_stand_in.sink(RATE)
+    assert sink.clock_pair is None
+    before = time.monotonic()
+    device = tx_stand_in.start(sink)
+    host_before, device_s, host_after = sink.clock_pair
+    assert before <= host_before < host_after <= time.monotonic()
+    assert device_s == pytest.approx(device.offset + (host_before + host_after) / 2, abs=1e-3)
+    sink.stop()
 
 
 # -- transmit worker: the policy hears when each burst goes on the air ----------------
 
 
 class _TimedSink:
-    """A sink with a device clock, like UhdSampleSink: each accepted send gets a time."""
+    """A sink with on-air reports, like UhdSampleSink: each accepted send gets a time.
 
-    def __init__(self):
-        self.last_send_device_time = None
-        self.last_clock_pair = None
+    The reports come only once ``release`` lets them (the radio took the bursts
+    later), so several bursts can be on their way at once.
+    """
+
+    def __init__(self, held: bool = False):
         self.times: list[float] = []
+        self.tickets: list[object] = []
+        self.clock_pair = (25.0, 19.95, 25.001)
+        self._ready: list[tuple[object, float]] = []
+        self._held = held
+        self._lock = threading.Lock()
 
     def start(self):
         pass
@@ -110,12 +88,23 @@ class _TimedSink:
     def stop(self):
         pass
 
-    def send(self, samples):
-        t = 20.0 + len(self.times)
-        self.times.append(t)
-        self.last_send_device_time = t
-        self.last_clock_pair = (5.0 + t, t - 0.05, 5.001 + t)
+    def send(self, samples, ticket=None):
+        with self._lock:
+            t = 20.0 + len(self.times)
+            self.times.append(t)
+            self.tickets.append(ticket)
+            self._ready.append((ticket, t))
         return True
+
+    def release(self):
+        self._held = False
+
+    def take_on_air(self):
+        with self._lock:
+            if self._held:
+                return []
+            taken, self._ready = self._ready, []
+        return taken
 
 
 class _AirPolicy:
@@ -154,6 +143,8 @@ def _run_worker(sink, policy, messages=1):
     worker.attach(sink)
     try:
         assert _wait_for(lambda: len(bridge.sent.values) >= messages)
+        if hasattr(sink, "take_on_air"):
+            assert _wait_for(lambda: len(policy.air) >= messages)
     finally:
         worker.stop()
     return profile
@@ -210,11 +201,18 @@ def test_the_reporter_hears_when_the_burst_carrying_its_report_went_on_the_air()
     reporter.is_due = True
     plan = ctl.control_plan(0.0, idle=True)
     assert plan.payloads
-    ctl.on_air(_air_burst(1), 30.000123, (1.0, 29.95, 1.0002))
+    first = _air_burst(1)
+    ctl.on_sent(first, 0.0)
 
     reporter.is_due = False
     ctl.control_plan(0.01, idle=False)  # a link header only
-    ctl.on_air(_air_burst(1, ("d",)), 30.01, (1.01, 29.96, 1.0102))
+    second = _air_burst(1, ("d",))
+    ctl.on_sent(second, 0.01)
+    reporter.is_due = True
+    ctl.control_plan(0.02, idle=True)  # the next report is planned before either is on the air
+    # The transport times bursts later: the report goes with the burst that carried it.
+    ctl.on_air(first, 30.000123, (1.0, 29.95, 1.0002))
+    ctl.on_air(second, 30.01, (1.01, 29.96, 1.0102))
 
     assert reporter.transmitted == [(1, 30.000123)]  # FakeReporter's first report_seq is 1
 
@@ -225,7 +223,9 @@ def test_a_burst_that_lost_its_planned_report_is_not_attributed_to_it():
     reporter.is_due = True
     ctl.control_plan(0.0, idle=False)
     # e.g. the standalone control burst failed to encode: the data went without CONTROL.
-    ctl.on_air(_air_burst(0, ("d",)), 30.0, (1.0, 29.95, 1.0002))
+    burst = _air_burst(0, ("d",))
+    ctl.on_sent(burst, 0.0)
+    ctl.on_air(burst, 30.0, (1.0, 29.95, 1.0002))
 
     assert reporter.transmitted == []
 
@@ -421,3 +421,144 @@ def test_a_standalone_reports_time_is_its_control_bursts_not_the_data_burst_afte
     assert control.control_only and control.standalone and data.mcs_index == 15
     # The report went in the first send (the standalone control burst), 16 guard samples in.
     assert reporter.transmitted == [(1, pytest.approx(sink.times[0] + 1.6e-6, abs=1e-12))]
+
+
+def test_each_report_pairs_with_its_own_burst_while_several_are_on_the_way():
+    reporter = _TimedReporter()
+    reporter.is_due = True  # every burst carries a report
+    ctl, *_ = _controller(codec=None, reporter=reporter, clock=time.monotonic)
+    profile = build_phy_profile(load_link_config("configs/default.yaml"))
+    # One message per burst, so several bursts (and reports) are on their way.
+    worker, bridge = _start(profile, policy=ctl, limits=AggregationLimits(enabled=False))
+    sink = _TimedSink(held=True)  # the radio takes nothing yet
+    for n in range(6):
+        assert worker.submit("t", b"message %d" % n)
+    worker.start()
+    worker.attach(sink)
+    try:
+        assert _wait_for(lambda: len(bridge.sent.values) >= 4)
+        assert reporter.transmitted == []
+        sink.release()
+        assert _wait_for(lambda: len(reporter.transmitted) >= 4)
+    finally:
+        worker.stop()
+
+    sent = len(reporter.transmitted)
+    assert [seq for seq, _ in reporter.transmitted] == list(range(1, sent + 1))
+    assert [t for _, t in reporter.transmitted] == pytest.approx(
+        [t + 1.6e-6 for t in sink.times[:sent]], abs=1e-12)
+
+
+def test_a_burst_dropped_by_a_detach_before_it_was_handed_over_gets_no_on_air():
+    sink, policy = _TimedSink(held=True), _AirPolicy()
+    profile = build_phy_profile(load_link_config("configs/default.yaml"))
+    worker, bridge = _start(profile, policy=policy)
+    assert worker.submit("t", b"never on the air")
+    worker.start()
+    worker.attach(sink)
+    try:
+        assert _wait_for(lambda: len(bridge.sent.values) >= 1)
+        sink._ready.clear()  # the stop dropped it: the radio never took it
+        worker.detach()
+        sink.release()
+        time.sleep(0.05)
+    finally:
+        worker.stop()
+    assert policy.air == [] and "sent" in policy.order
+
+
+def test_an_idle_worker_hands_on_a_late_report_within_a_few_ms():
+    sink, policy = _TimedSink(held=True), _AirPolicy()
+    profile = build_phy_profile(load_link_config("configs/default.yaml"))
+    worker, bridge = _start(profile, policy=policy)
+    assert worker.submit("t", b"one")
+    worker.start()
+    worker.attach(sink)
+    try:
+        assert _wait_for(lambda: len(bridge.sent.values) >= 1)
+        time.sleep(0.2)  # idle: nothing more to send; the radio has not taken it yet
+        assert policy.air == []
+        released = time.monotonic()
+        sink.release()
+        assert _wait_for(lambda: policy.air, 1.0)
+        assert time.monotonic() - released < 0.02
+    finally:
+        worker.stop()
+
+
+def test_the_queue_wait_cap_refuses_new_messages_while_the_oldest_waits_too_long():
+    profile = build_phy_profile(load_link_config("configs/default.yaml"))
+    transmitter = MessageTransmitter(profile)
+    now = [100.0]
+    from ofdm_message_link.tx_app import TransmitWorker, _Bridge
+
+    worker = TransmitWorker(transmitter, _Bridge(), clock=lambda: now[0],
+                            max_queue_wait_s=0.05)
+    assert worker.submit("t", b"a")
+    now[0] += 0.04
+    assert worker.submit("t", b"b")
+    now[0] += 0.02  # the oldest has waited 60 ms
+    assert not worker.submit("t", b"c")
+    assert worker.rejected_queue_wait == 1
+    with pytest.raises(ValueError):
+        TransmitWorker(transmitter, _Bridge(), max_queue_wait_s=0.0)
+
+
+class _NoAirPolicy(_AirPolicy):
+    """A BurstPolicy without the optional on_air hook."""
+
+    on_air = None
+
+
+def test_without_an_on_air_hook_nothing_is_kept_and_the_idle_worker_does_not_poll_fast():
+    sink, policy = _TimedSink(), _NoAirPolicy()
+    profile = build_phy_profile(load_link_config("configs/default.yaml"))
+    worker, bridge = _start(profile, policy=policy, limits=AggregationLimits(enabled=False))
+    for n in range(10):
+        assert worker.submit("t", b"m%d" % n)
+    calls = [0]
+    take = sink.take_on_air
+
+    def counting():
+        calls[0] += 1
+        return take()
+
+    sink.take_on_air = counting
+    worker.start()
+    worker.attach(sink)
+    try:
+        assert _wait_for(lambda: len(bridge.sent.values) >= 10)
+        time.sleep(0.05)
+        idle_from = calls[0]
+        time.sleep(0.5)
+        idle_calls = calls[0] - idle_from
+    finally:
+        worker.stop()
+    assert len(worker._in_flight) == 0
+    assert sink._ready == []  # the sink's reports were still taken
+    assert idle_calls < 20  # not every 3 ms
+
+
+class _LateReportSink(_TimedSink):
+    """Its reports show only after the stop: the last bursts it handed over."""
+
+    def stop(self):
+        self.release()
+
+
+def test_a_new_radio_does_not_lose_the_on_air_of_the_old_ones_last_bursts():
+    old, new, policy = _LateReportSink(held=True), _TimedSink(), _AirPolicy()
+    profile = build_phy_profile(load_link_config("configs/default.yaml"))
+    worker, bridge = _start(profile, policy=policy)
+    assert worker.submit("t", b"on the old radio")
+    worker.start()
+    worker.attach(old)
+    try:
+        assert _wait_for(lambda: len(bridge.sent.values) >= 1)
+        worker.detach()
+        worker.attach(new)
+        assert _wait_for(lambda: policy.air, 1.0)
+    finally:
+        worker.stop()
+    ((burst, device_time_s, _pair),) = policy.air
+    assert device_time_s == pytest.approx(old.times[0] + 1.6e-6, abs=1e-12)

@@ -23,6 +23,17 @@ one takes the GIL from the receive owner, whose acquisition is the
 bottleneck; at 500 bursts/s those handoffs cost the owner about a quarter of
 its time.  A batch pays them once.
 
+A small segment can be decoded here instead (``inline_max_samples``): only
+while nothing is in flight, so every earlier result has been taken and the
+order is the stream's without waiting, and at most one per call, so an owner
+that fell behind (many segments in one feed) hands the rest to the workers;
+under load (anything in flight) every segment goes to the workers as before,
+and the owner does no decoding.  It
+runs :func:`decode_segment` exactly as a worker does, raising included, and
+is counted as submitted and completed like any other segment.  It saves the
+round trip through the executor, which costs far more than decoding a short
+burst when the owner's process is busy (each handoff waits for the GIL).
+
 A worker that raises fails only what it was decoding.  A segment whose decode
 or annotation raises anything but :class:`BurstDecodeError` comes back as an
 undiagnosed :class:`PayloadFailure` carrying the error text, as does every
@@ -153,6 +164,8 @@ class SegmentDecodePoolSnapshot:
     # Segments whose worker raised (SegmentDecodeResult.error); each is
     # also an undiagnosed payload failure.
     worker_errors: int = 0
+    # Of submitted, the segments decoded on the owner (inline_max_samples).
+    inline_decoded: int = 0
 
 
 _WORKER: dict[str, Any] = {}
@@ -316,6 +329,9 @@ class SegmentDecodePool:
     _closing = False
     _unfinished_at_close = 0
     _manager: threading.Thread | None = None
+    # Off unless __init__ is given inline_max_samples.
+    _inline_max_samples = 0
+    _inline_decoded = 0
 
     def __init__(
         self,
@@ -326,6 +342,7 @@ class SegmentDecodePool:
         max_batch: int = DEFAULT_MAX_BATCH,
         annotate: Annotate | None = None,
         overload: OverloadProtection = OVERLOAD_OFF,
+        inline_max_samples: int = 0,
     ) -> None:
         if not isinstance(config, LinkConfig):
             raise TypeError("config must be a LinkConfig")
@@ -340,6 +357,25 @@ class SegmentDecodePool:
             raise TypeError("annotate must be a module-level callable or None")
         if not isinstance(overload, OverloadProtection):
             raise TypeError("overload must be an OverloadProtection")
+        if type(inline_max_samples) is not int or inline_max_samples < 0:
+            raise ValueError("inline_max_samples must be a non-negative integer")
+        self._inline_max_samples = inline_max_samples
+        self._inline_decoded = 0
+        self._inline: dict[str, Any] = {}
+        if inline_max_samples:
+            # What _initialize_worker sets up in a worker, here for the owner.
+            from ofdm_link.phy.turbo import set_hopeless_block_give_up
+
+            from .factory import build_burst_config, select_frame_decoder
+
+            set_hopeless_block_give_up(overload.give_up_after)
+            selection = select_frame_decoder(config)
+            self._inline = {
+                "burst_config": build_burst_config(config),
+                "frame_decoder": selection.frame_decoder,
+                "symbol_demapper": selection.symbol_demapper,
+                "annotate": annotate,
+            }
         self._overload = overload
         self._dropped_full = 0
         self._workers = workers
@@ -420,7 +456,16 @@ class SegmentDecodePool:
         if not all(isinstance(segment, BurstSegment) for segment in batch):
             raise TypeError("segments must be BurstSegments")
         cursor = 0
+        inline = self._inline_max_samples
         while cursor < len(batch):
+            if inline and self._in_flight:
+                self._take_done()
+            if inline and not self._in_flight and batch[cursor].samples.size <= inline:
+                inline = 0  # one per call
+                # Nothing in flight: every earlier result is in _taken already.
+                self._taken.append(self._decode_here(batch[cursor]))
+                cursor += 1
+                continue
             if self._overload.drop_when_full:
                 # Opt-in: take what is already done, then drop what still
                 # does not fit instead of making the owner wait.
@@ -450,6 +495,25 @@ class SegmentDecodePool:
             cursor += take
         self._take_done()
         return self._hand_over()
+
+    def _decode_here(self, segment: BurstSegment) -> SegmentDecodeResult:
+        """One segment on the owner: what :func:`_run_in_worker` does with it."""
+
+        try:
+            result = decode_segment(
+                segment,
+                self._inline["burst_config"],
+                frame_decoder=self._inline["frame_decoder"],
+                symbol_demapper=self._inline["symbol_demapper"],
+                annotate=self._inline["annotate"],
+            )
+        except Exception as error:
+            result = failed_result(error)
+        self._submitted += 1
+        self._completed += 1
+        self._inline_decoded += 1
+        self._worker_errors += result.error is not None
+        return result
 
     def collect(self) -> tuple[SegmentDecodeResult, ...]:
         """Return every result whose predecessors are all done, in order."""
@@ -580,6 +644,7 @@ class SegmentDecodePool:
             backpressure_waits=self._backpressure_waits,
             dropped_full=self._dropped_full,
             worker_errors=self._worker_errors,
+            inline_decoded=self._inline_decoded,
         )
 
     def close(self) -> None:

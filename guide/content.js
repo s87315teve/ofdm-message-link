@@ -562,10 +562,10 @@ window.GUIDE_CONTENT = (function () {
         name: "Ingress",
         does: ["其他程式把 bytes 送到 ingress port。Node 1 用 52211，node 2 用 52221。", "你也可以在 <code>Send</code> tab 打字。",
           "Ingress socket 不設 <code>SO_REUSEADDR</code>。另一個 process 已經使用這個 port 時，radio 不啟動。",
-          "Send queue 滿時，node 丟棄 datagram，並計數（<code>ingress_dropped_queue_full</code>）。"],
+          "Send queue 滿時，node 丟棄 datagram，並計數（<code>ingress_dropped_queue_full</code>）。給了 <code>--tx-queue-max-wait-ms</code> 時，queue 裡最舊的 message 等太久也一樣丟棄新的。"],
         input: "UDP datagrams 或打字的文字", output: "一則 message",
         code: ["<code>tx_app.py</code>：<code>IngressListener</code>、<code>TransmitWorker</code>", "<code>node_engine.py</code>：<code>_node_main</code>"],
-        opts: ["<code>--ingress-port</code>（預設依 node）"],
+        opts: ["<code>--ingress-port</code>（預設依 node）", "<code>--tx-queue-max-wait-ms MS</code>（預設關）"],
         gui: "<code>Send</code> tab。<code>Queue</code> card 顯示 queue 裡的 message 數量。"
       }]
     },
@@ -614,6 +614,8 @@ window.GUIDE_CONTENT = (function () {
           ["這個 block 縮放每個 burst，讓 peak 是 0.7。然後 <code>UhdSampleSink</code> 在 RX 沒有使用的 front end（預設 RF A）的 TX/RX port 發射。",
             "TX LO 偏離 carrier 8 MHz。所以 LO leakage 不落在 peer 的 RX 頻帶。",
             "它在每個 burst 前面加 250 µs 的 zero samples，讓 front end 穩定。",
+            "Burst 先進 sink 的 queue。GNU Radio 的 TX source 在 <code>work()</code> 把 burst 交給 <code>usrp_sink</code> 時才決定它的 <code>tx_time</code>：推算的裝置時間加上 lead，而且不早於前一個 burst 結束後 20 µs。",
+            "Burst 最後一個 USB 封包剛好是 512 bytes 的整數倍時，sink 在尾端多補 1 個 zero sample。推論的原因：沒有短封包收尾時，B210 等到下一筆傳輸才送出這包，burst 尾端會 underflow。",
             "USRP 沒有 duty cap。"]),
         input: "Burst samples", output: ota("UDP sample datagrams", "Pluto 的 TX buffer", "RF signal"),
         code: ota(["<code>node_engine.py</code>：<code>UdpDuplexFactory</code>", "<code>transport.py</code>：<code>UdpSampleSink</code>"],
@@ -621,7 +623,7 @@ window.GUIDE_CONTENT = (function () {
           ["<code>node_engine.py</code>：<code>UhdDuplexFactory</code>", "<code>transport.py</code>：<code>UhdSampleSink</code>"]),
         opts: ota(["<code>--udp-peer-port</code>、<code>--peak-amplitude</code>（預設 0.7）"],
           ["<code>--tx-duty-cap D</code>（預設 0.7；1 = 沒有上限）", "<code>--peak-amplitude</code>（預設 0.7）、<code>--tx-gain</code>（預設 −89.75 dB）"],
-          ["<code>--tx-lo-offset HZ</code>（預設 8e6）、<code>--tx-analog-bw HZ</code>、<code>--tx-guard-us US</code>（預設 250）、<code>--tx-lead-ms MS</code>（預設 50）", "<code>--peak-amplitude</code>（預設 0.7）、<code>--tx-gain</code>（0 到 89.75 dB，預設 0 dB）"]),
+          ["<code>--tx-lo-offset HZ</code>（預設 8e6）、<code>--tx-analog-bw HZ</code>、<code>--tx-guard-us US</code>（預設 250）、<code>--tx-lead-ms MS</code>（預設 50）", "<code>--tx-auto-lead-ms MS</code>、<code>--tx-max-scheduled-ms MS</code>（預設關）、<code>--tx-usb-tail-pad on|off</code>（預設 on）", "<code>--peak-amplitude</code>（預設 0.7）、<code>--tx-gain</code>（0 到 89.75 dB，預設 0 dB）"]),
         gui: "<code>Hardware</code> tab：TX gain 與原始統計。"
       }]
     },
@@ -745,10 +747,11 @@ window.GUIDE_CONTENT = (function () {
           name: "Acquisition 與 decode",
           does: ["這個 block 與 <code>rx_app</code> 的 PHY 相同：acquisition、SIG decode、equalizer、demapper、descrambler、Turbo decoder。",
             "3 個 worker processes decode payload。<code>rx_app</code> 預設用 4 個。兩個 node 在同一台 PC 時，3 個符合 CPU 預算。",
+            "Workers 都閒著時，最多 4096 samples 的 burst 直接在 receive thread 解，省掉送去 worker 的往返。結果與順序和 worker 解的相同。",
             "Receiver 量測每個 peer burst 的 preamble SNR。Reporter 收到這些 SNR。"],
           input: "Sample stream", output: "PSDU bytes",
           code: ["<code>link.py</code>：<code>MessageReceiver</code>", "<code>rx_app.py</code>：<code>ReceiveWorker</code>"],
-          opts: ["<code>--decode-workers N</code>（預設 3）"],
+          opts: ["<code>--decode-workers N</code>（預設 3）", "<code>--rx-inline-decode-samples N</code>（預設 4096；0 = 一律交給 workers）"],
           gui: "<code>Live</code> tab：constellation。<code>SNR (2 s)</code> card。"
         },
         {
