@@ -98,6 +98,9 @@ the worker sleeps makes a report due ``period_ms`` after the last one, and
 nothing on the receive side can wake the worker earlier."""
 PEER_LOSS_WINDOW_S = 10.0
 FEEDBACK_EVENT_MIN_S = 0.1
+REPORTS_ON_THE_WAY_MAX = 64
+"""Reports remembered between a burst's on_sent and its on_air; one the transport
+dropped (never on the air) is forgotten once this many newer ones are waiting."""
 CLOCK_PAIR_INTERVAL_S = 1.0
 """At most one host/device clock pair per this much host time goes to the
 reporter's optional ``on_clock_pair``."""
@@ -258,8 +261,11 @@ class LinkController:
         self._feedback = FeedbackTracker(rebaseline_after_s=self._stale_after_s)
         self._last_feedback_event_t: float | None = None
         # report_seq of the FEEDBACK the latest control plan carries (None: no
-        # report), and the host time of the last clock pair handed on.
+        # report); from on_sent on, the report travels with its burst (keyed by
+        # the burst object's id, which the worker keeps alive until on_air)
+        # until on_air; and the host time of the last clock pair handed on.
         self._report_in_plan: int | None = None
+        self._reports_on_the_way: dict[int, int] = {}
         self._last_clock_pair_t: float | None = None
         self._counts = {
             "decisions": 0,
@@ -494,6 +500,15 @@ class LinkController:
             else 0.0
         )
         with self._lock:
+            # The plan's report now belongs to this burst; on_air may come after
+            # the next plans (the transport times the burst later).
+            report_seq, self._report_in_plan = self._report_in_plan, None
+            if report_seq is None:
+                self._reports_on_the_way.pop(id(burst), None)
+            else:
+                self._reports_on_the_way[id(burst)] = report_seq
+                while len(self._reports_on_the_way) > REPORTS_ON_THE_WAY_MAX:
+                    del self._reports_on_the_way[next(iter(self._reports_on_the_way))]
             record = SentBurst(
                 t_s=now,
                 first_sequence=sequences[0] if sequences else None,
@@ -511,13 +526,14 @@ class LinkController:
                clock_pair: tuple[float, float, float]) -> None:
         """Device times for the reporter's optional hooks (transports with a device clock).
 
-        ``on_transmitted(report_seq, device_time_s)`` when ``burst`` carried
-        the report of the latest control plan; ``on_clock_pair(host_before_s,
-        device_s, host_after_s)`` at most every :data:`CLOCK_PAIR_INTERVAL_S`.
+        ``on_transmitted(report_seq, device_time_s)`` when ``burst`` carried a
+        report (the one of the plan before its ``on_sent``); ``on_clock_pair(
+        host_before_s, device_s, host_after_s)`` at most every
+        :data:`CLOCK_PAIR_INTERVAL_S`.
         """
 
         with self._lock:
-            report_seq, self._report_in_plan = self._report_in_plan, None
+            report_seq = self._reports_on_the_way.pop(id(burst), None)
             on_transmitted = getattr(self._reporter, "on_transmitted", None)
             # A plan whose standalone burst failed to encode leaves the data
             # burst without CONTROL frames: the report never went out.

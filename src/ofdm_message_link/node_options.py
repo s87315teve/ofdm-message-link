@@ -56,6 +56,13 @@ UHD_MIN_TX_GAIN_DB = 0.0
 UHD_MAX_TX_GAIN_DB = 89.75
 UHD_MAX_RX_GAIN_DB = 76.0
 DEFAULT_DECODE_WORKERS = 3
+# --rx-inline-decode-samples: the longest burst segment (samples) the receive thread decodes
+# itself while the decode workers are idle; 0 = never.  4096 at 10 MS/s takes a control burst
+# and a datagram of up to ~150 B at MCS 8 or ~900 B at MCS 17: about 1-2 ms on the receive
+# thread on a PC, against about 4.6 ms (median) for the round trip through a worker
+# (W2, 2026-12-18, UDP node at 300 bursts/s).
+DEFAULT_RX_INLINE_DECODE_SAMPLES = 4096
+MAX_RX_INLINE_DECODE_SAMPLES = 1_000_000
 DEFAULT_LINK_ADAPTATION = "olla"
 DEFAULT_REPORTER = "default"
 ISM_BAND_HZ = (2_400_000_000.0, 2_483_500_000.0)
@@ -214,6 +221,13 @@ def _snr_fft_advance(value: str) -> int:
     return parsed
 
 
+def _inline_samples(value: str) -> int:
+    parsed = int(value)
+    if not 0 <= parsed <= MAX_RX_INLINE_DECODE_SAMPLES:
+        raise argparse.ArgumentTypeError(f"must be 0 to {MAX_RX_INLINE_DECODE_SAMPLES}")
+    return parsed
+
+
 def _duty(value: str) -> float:
     parsed = float(value)
     if not 0.05 <= parsed <= 1.0:
@@ -304,6 +318,24 @@ def build_parser() -> argparse.ArgumentParser:
                       help=("uhd: time each burst this far past the device clock, in "
                             "milliseconds (default: the sink's 50); any positive value, but too "
                             "short and UHD gets the burst late (dropped) or underflows"))
+    node.add_argument("--tx-auto-lead-ms", type=_tx_lead_ms, default=None, metavar="MS",
+                      help=("uhd: lengthen the TX lead after UHD reports a late burst or an "
+                            "underflow, up to MS, and step it back to --tx-lead-ms (the floor) "
+                            "after 5 s without one (default: off, the lead stays as set)"))
+    node.add_argument("--tx-max-scheduled-ms", type=_tx_lead_ms, default=None, metavar="MS",
+                      help=("uhd: refuse a burst while the timed air not yet over (from now to "
+                            "the end of the last burst handed to the radio, the lead included) "
+                            "plus the bursts waiting in the sink would pass MS; the transmit "
+                            "worker waits (default: off, only the 16-burst queue bounds it)"))
+    node.add_argument("--tx-usb-tail-pad", choices=("on", "off"), default=None,
+                      help=("uhd: append one zero sample to a burst whose last USB packet "
+                            "would end on a USB packet boundary; without it the B210 holds "
+                            "that packet until the next burst's data and underflows when a "
+                            "gap comes first (default: on)"))
+    node.add_argument("--tx-queue-max-wait-ms", type=_tx_lead_ms, default=None, metavar="MS",
+                      help=("refuse a new message (counted as ingress_dropped_queue_full) while "
+                            "the oldest one in the transmit queue has waited longer than MS "
+                            "(default: off, only the 256-message queue bounds it)"))
     node.add_argument("--rx-kernel-buffers", type=_kernel_buffers, default=4, metavar="N",
                       help="libiio RX kernel buffers (default 4; 8 rides out longer USB stalls)")
     node.add_argument("--tx-duty-cap", type=_duty, default=0.7, metavar="D",
@@ -326,6 +358,12 @@ def build_parser() -> argparse.ArgumentParser:
                             "acceleration.decode_workers in the configuration, else "
                             f"{DEFAULT_DECODE_WORKERS})"))
     options.add_receive_feed_arguments(node)
+    node.add_argument("--rx-inline-decode-samples", type=_inline_samples,
+                      default=DEFAULT_RX_INLINE_DECODE_SAMPLES, metavar="N",
+                      help=("with decode workers: a burst of at most N samples is decoded on the "
+                            "receive thread when no burst is with the workers, which saves the "
+                            "round trip to them; 0 = always the workers "
+                            f"(default {DEFAULT_RX_INLINE_DECODE_SAMPLES})"))
     node.add_argument("--snr-db", type=float, default=None,
                       help="udp transport only: add AWGN at this SNR")
     node.add_argument("--snr-fft-advance", type=_snr_fft_advance, default=None, metavar="N",
@@ -431,7 +469,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         for flag, value in (("--tx-lo-offset", args.tx_lo_offset),
                             ("--tx-analog-bw", args.tx_analog_bw),
                             ("--tx-guard-us", args.tx_guard_us),
-                            ("--tx-lead-ms", args.tx_lead_ms)):
+                            ("--tx-lead-ms", args.tx_lead_ms),
+                            ("--tx-auto-lead-ms", args.tx_auto_lead_ms),
+                            ("--tx-max-scheduled-ms", args.tx_max_scheduled_ms),
+                            ("--tx-usb-tail-pad", args.tx_usb_tail_pad)):
             if value is not None:
                 parser.error(f"{flag} applies to --transport uhd only")
     else:

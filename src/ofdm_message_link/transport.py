@@ -25,9 +25,10 @@ import socket
 import struct
 import threading
 import time
+import weakref
 from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 import numpy as np
@@ -36,6 +37,15 @@ from numpy.typing import NDArray
 from ofdm_link.phy._arrays import all_finite
 
 from .devices import uhd_access_lock
+from .tx_timing import (
+    REFRESH_S,
+    AutoLead,
+    ClockRead,
+    HandoffQueue,
+    TxTiming,
+    WaitHistogram,
+    check_lead,
+)
 
 _UDP_HEADER = struct.Struct(">IHH")
 _SAMPLES_PER_DATAGRAM = 1024
@@ -485,13 +495,14 @@ class UdpSampleSource:
 @dataclass(frozen=True, slots=True)
 class UhdSinkLimits:
     queue_capacity: int = 16
-    # Each burst is timed this far past the device clock so UHD holds the
-    # whole burst before keying the transmitter; an untimed burst starts on
-    # its first packet and underflows whenever the host falls behind.  It is
-    # most of a burst's wait for the air when the queue is empty (node_app
-    # --tx-lead-ms).  Any finite positive value is taken: too short, and the
-    # first samples reach the radio after tx_time (late, 'L', the burst is
-    # dropped) or the rest of the burst after it started (underflow, 'U').
+    # Each burst is timed this far past the device clock, taken when its samples
+    # are handed to UHD (the source block's work()), so UHD holds the whole burst
+    # before keying the transmitter; an untimed burst starts on its first packet
+    # and underflows whenever the host falls behind.  It is most of a burst's
+    # wait for the air when the queue is empty (node_app --tx-lead-ms).  Any
+    # finite positive value is taken: too short, and the first samples reach the
+    # radio after tx_time (late, 'L', the burst is dropped) or the rest of the
+    # burst after it started (underflow, 'U').
     tx_lead_seconds: float = 0.05
     # OTA captures show the B210 front end about 5 dB low for the first
     # ~100 us after it keys up, settling by ~200 us: exactly where preamble,
@@ -501,16 +512,82 @@ class UhdSinkLimits:
     # radio late ('L'): OTA, 1122 of 1470 queued-up video bursts with no gap,
     # none with 20 us.
     tx_burst_gap_seconds: float = 20e-6
-    # Items in the TX source's output buffer; larger than any burst this demo
-    # sends (a 996-byte MCS 0 frame is about 21,000 samples plus guards).
-    source_buffer_samples: int = 1 << 16
+    # Items in the TX source's output buffer.  GNU Radio hands a source's work()
+    # at most half its buffer, and while the sink drains it only what is free
+    # (about 1k items measured); the block therefore also asks for at least the
+    # longest burst per call (set_min_noutput_items).  2**18 makes half of it
+    # 131072 items, more than the longest burst (80 000 samples,
+    # V5_MAX_TRACKED_BURST_SAMPLES, plus the settle guard: 3840 at 15.36 MS/s).
+    source_buffer_samples: int = 1 << 18
+    # node_app --tx-auto-lead: lengthen the lead after UHD reports a late burst
+    # (or an underflow), up to tx_auto_lead_max_seconds, and back toward
+    # tx_lead_seconds after a clean spell (tx_timing.AutoLead).
+    tx_auto_lead: bool = False
+    tx_auto_lead_max_seconds: float = 0.04
+    # node_app --tx-max-scheduled-ms: refuse a burst (send returns False, the
+    # worker waits) while the timed air not yet over -- from now to the end of
+    # the last stamped burst, which includes the lead -- plus the bursts waiting
+    # in the queue would pass this.  None: only queue_capacity bounds it.
+    max_scheduled_seconds: float | None = None
+    # node_app --tx-usb-tail-pad: append one zero sample to a burst whose last
+    # USB packet would be a whole number of USB packets long (usb_tail_pad).
+    usb_tail_pad: bool = True
 
     def __post_init__(self) -> None:
-        lead = self.tx_lead_seconds
-        if isinstance(lead, bool) or not isinstance(lead, (int, float)) or not (
-            math.isfinite(lead) and lead > 0.0
+        check_lead(self.tx_lead_seconds)
+        check_lead(self.tx_auto_lead_max_seconds)
+        cap = self.max_scheduled_seconds
+        if cap is not None and (
+            isinstance(cap, bool) or not isinstance(cap, (int, float))
+            or not (math.isfinite(cap) and cap > 0.0)
         ):
-            raise ValueError(f"tx_lead_seconds must be a finite positive number, not {lead!r}")
+            raise ValueError(f"max_scheduled_seconds must be a finite positive number, not {cap!r}")
+
+
+# B210 sinks that are running; a receiver starting on the same process's radio
+# holds their stamping until each has read the device clock again.
+_RUNNING_SINKS: weakref.WeakSet[UhdSampleSink] = weakref.WeakSet()
+
+
+# The B2xx sends a burst as packets of at most SPP samples, each with a 16-byte
+# header (CHDR 8 bytes plus the 8-byte timestamp UHD puts on every fragment of a
+# timed burst: super_send_packet_handler.hpp), sc16 on the wire (4 bytes a
+# sample).  UHD 4.11 b200_impl.hpp: send_frame_size defaults to 8176 bytes, so
+# SPP = (8176 - 16) / 4 = 2040; device args may set another.  UHD submits each
+# packet as one libusb bulk transfer without LIBUSB_TRANSFER_ADD_ZERO_PACKET
+# (libusb1_zero_copy.cpp), so a last packet that is a whole number of USB packets
+# (1024 bytes on USB 3, 512 on USB 2: 1020 samples is 4096 bytes) ends with no
+# short packet: the B210 holds it until the next transfer arrives, and with a
+# gap before the next burst the radio runs dry there ('U'; GB10 B1 at 1500/s,
+# lead 2 ms: 100 underflows, 97 of the 117 bursts with that tail lost their
+# last subframe, about 0.1% of the others).  One more zero sample moves the
+# end off the boundary.
+_B200_SEND_FRAME_BYTES = 8176
+_B200_PACKET_HEADER_BYTES = 16
+_SC16_BYTES = 4
+_USB_PACKET_BYTES = 512  # USB 2; USB 3's 1024 is a multiple of it
+
+
+def b200_samples_per_packet(device_args: str | None) -> int:
+    """Samples per B2xx TX packet for these device args (their send_frame_size, if any)."""
+
+    frame = _B200_SEND_FRAME_BYTES
+    for part in (device_args or "").split(","):
+        key, _, value = part.partition("=")
+        if key.strip() == "send_frame_size":
+            try:
+                frame = int(float(value))
+            except ValueError:
+                pass
+    return max(1, (frame - _B200_PACKET_HEADER_BYTES) // _SC16_BYTES)
+
+
+def usb_tail_pad(total_samples: int, samples_per_packet: int) -> int:
+    """Zero samples to append so the burst's last USB transfer ends on a short packet."""
+
+    tail = total_samples % samples_per_packet or samples_per_packet
+    last_bytes = _B200_PACKET_HEADER_BYTES + _SC16_BYTES * tail
+    return 1 if total_samples and last_bytes % _USB_PACKET_BYTES == 0 else 0
 
 
 class UhdSampleSink:
@@ -522,10 +599,17 @@ class UhdSampleSink:
 
     Each burst is emitted as one length-tagged run, which is what makes UHD
     key the transmitter for exactly that burst and stop between them.  Each
-    run also carries a ``tx_time`` a short lead past the device clock and a
-    short gap past the end of the previous burst, so a burst is on the air only once UHD
-    already holds its samples, and starts with a zero guard that covers the
-    front end's key-up settling.
+    run also carries a ``tx_time`` a lead past the device clock and a short gap
+    past the end of the previous burst, decided in the source block's
+    ``work()`` right after the samples are copied out (:mod:`.tx_timing`): a
+    host stall before that delays the burst instead of making it late.  The
+    device clock is read in :meth:`send`, before the enqueue, at most about once
+    a second (:data:`~.tx_timing.REFRESH_S`), and once at the start.
+
+    ``send(samples, ticket)`` queues a burst; :meth:`take_on_air` later gives
+    ``(ticket, device seconds)`` for each burst handed to UHD, the time its
+    first given sample goes on the air (``tx_time`` plus the settle guard).
+    A burst dropped by :meth:`stop` before it was handed over never appears.
     """
 
     def __init__(
@@ -547,16 +631,24 @@ class UhdSampleSink:
         self._fault_collector: Any | None = None
         self._bursts_sent = 0
         self._rejected_full = 0
-        self._next_free_device_time = 0.0
         self._readback: dict[str, object] | None = None
         # Gain read back after an operator change; None until the first one.
         self._gain_db: float | None = None
-        # Device seconds at which the first sample handed to the last accepted
-        # send goes on the air (its tx_time plus the settle guard); None before.
-        self.last_send_device_time: float | None = None
-        # (host time.monotonic() before, device seconds, host after) around the
-        # device-clock read of the latest send; None before the first send.
-        self.last_clock_pair: tuple[float, float, float] | None = None
+        self._auto = AutoLead(
+            self._limits.tx_lead_seconds,
+            enabled=self._limits.tx_auto_lead,
+            ceiling_s=self._limits.tx_auto_lead_max_seconds,
+        )
+        rate = float(settings.sample_rate)
+        self._guard = int(round(self._limits.tx_settle_guard_seconds * rate))
+        self._spp = b200_samples_per_packet(getattr(settings, "device_args", ""))
+        self._tail_padded = 0
+        self._timing = TxTiming(rate, self._auto, gap_s=self._limits.tx_burst_gap_seconds)
+        # Kept after stop: take_on_air still gives what was handed over before it.
+        self._queue: HandoffQueue | None = None
+        self._waits = WaitHistogram()
+        self._read_failures = 0
+        self._faults_checked_at = -math.inf
 
     @property
     def description(self) -> str:
@@ -578,16 +670,21 @@ class UhdSampleSink:
         with uhd_access_lock():
             self._sink_block = create_b210_sink(self._settings, self._rf_enable)
         require_tuned(self._sink_block, self._settings.center_frequency)
-        self._source_block = _build_tx_source_block(self._limits.queue_capacity)()
         self._fault_collector = UhdFaultCollector(max_events=64)
+        self._start_queue()
+        self._read_clock()  # the first stamp needs a read; a failure fails the start
+        self._source_block = _build_tx_source_block(self._queue)()
         self._async_block = _build_uhd_async_sink_block(
             "ofdm_message_link_tx_async",
             self._fault_collector,
         )()
-        # One work() call can then hand UHD a whole burst.  With GNU Radio's
-        # default few-thousand-sample buffer a burst took several calls, each
-        # waiting for the GIL, and a late one underflowed mid-burst on air.
+        # One work() call can then hand UHD a whole burst: GNU Radio gives a
+        # source at most half its buffer, and without a minimum it calls work()
+        # with whatever is free (about 1k items while the sink drains), so a
+        # long burst took several calls, each waiting for the GIL, and a late
+        # one underflowed mid-burst on air.
         self._source_block.set_min_output_buffer(self._limits.source_buffer_samples)
+        self._source_block.set_min_noutput_items(self._min_noutput_items())
         self._top = gr.top_block("ofdm_message_link_tx")
         self._top.connect(self._source_block, self._sink_block)
         self._top.msg_connect(
@@ -595,37 +692,125 @@ class UhdSampleSink:
             (self._async_block, pmt.intern("in")),
         )
         self._top.start()
+        _RUNNING_SINKS.add(self)
         # Read once: a UHD control call holds the GIL for its USB round trip,
         # and these values do not change while the flowgraph runs.
         self._readback = _block_readback(self._sink_block)
 
+    def _min_noutput_items(self) -> int:
+        from ofdm_link.phy.burst_v5 import V5_MAX_TRACKED_BURST_SAMPLES
+
+        return min(self._limits.source_buffer_samples // 2,
+                   V5_MAX_TRACKED_BURST_SAMPLES + self._guard + 1)  # + usb_tail_pad
+
+    def _start_queue(self) -> None:
+        """A fresh queue and schedule for this start (the stand-ins in tests call it too)."""
+
+        self._timing = TxTiming(float(self._settings.sample_rate), self._auto,
+                                gap_s=self._limits.tx_burst_gap_seconds)
+        self._queue = HandoffQueue(
+            self._limits.queue_capacity,
+            self._timing,
+            max_scheduled_s=self._limits.max_scheduled_seconds,
+            idle_wait_s=_TX_IDLE_WAIT_S,
+        )
+
+    def _read_clock(self) -> str:
+        """Read the device clock (a USB round trip); raises what the read raises."""
+
+        before = time.monotonic()
+        try:
+            device = _device_time_now(self._sink_block)
+        except Exception:
+            self._read_failures += 1
+            raise
+        verdict = self._timing.observe_read(ClockRead(before, device, time.monotonic()))
+        if self._queue is not None and not self._timing.held:
+            self._queue.wake()
+        return verdict
+
+    def _clock_hold(self) -> None:
+        self._timing.hold()
+
+    def _clock_release(self) -> None:
+        """The receiver has started: read again now; on failure the next send or poll does."""
+
+        self._timing.release_after(time.monotonic())
+        try:
+            self._read_clock()
+        except Exception:
+            pass
+
     # A raising send never queued anything: every step that can raise (the
-    # started check, scaling, the device time) runs before the enqueue, which
-    # either takes the whole burst or returns False.
+    # started check, scaling, the device-clock read) runs before the enqueue,
+    # which either takes the whole burst or returns False.
     retry_failed_send = True
 
-    def send(self, samples: NDArray[np.complex64]) -> bool:
-        if self._source_block is None:
+    def send(self, samples: NDArray[np.complex64], ticket: object = None) -> bool:
+        queue = self._queue
+        if self._source_block is None or queue is None or queue.stopping:
             raise TransportError("sink is not started")
         scaled = scale_to_peak(samples, self._peak_amplitude)
-        guard = int(round(self._limits.tx_settle_guard_seconds * float(self._settings.sample_rate)))
-        if guard:
-            scaled = np.concatenate((np.zeros(guard, dtype=np.complex64), scaled))
-        host_before = time.monotonic()
-        device_now = _device_time_now(self._sink_block)
-        self.last_clock_pair = (host_before, device_now, time.monotonic())
-        start = max(
-            device_now + self._limits.tx_lead_seconds,
-            self._next_free_device_time + self._limits.tx_burst_gap_seconds,
-        )
-        if not self._source_block.enqueue(scaled, start):
+        pad = (usb_tail_pad(self._guard + len(scaled), self._spp)
+               if self._limits.usb_tail_pad else 0)
+        if self._guard or pad:
+            parts = [scaled]
+            if self._guard:
+                parts.insert(0, np.zeros(self._guard, dtype=np.complex64))
+            if pad:
+                parts.append(np.zeros(pad, dtype=np.complex64))
+            scaled = np.concatenate(parts)
+        host = time.monotonic()
+        if self._timing.needs_read_after_hold or self._timing.clock.age(host) >= REFRESH_S:
+            self._read_clock()
+        self._check_faults(host)
+        if not queue.enqueue(scaled, ticket):
             self._rejected_full += 1
             return False
-        rate = float(self._settings.sample_rate)
-        self._next_free_device_time = start + scaled.size / rate
-        self.last_send_device_time = start + guard / rate
         self._bursts_sent += 1
+        self._tail_padded += bool(pad)
         return True
+
+    def take_on_air(self) -> list[tuple[object, float]]:
+        """(ticket, device seconds of the first given sample) of each burst handed over since.
+
+        Called on the sending thread, every few ms while bursts are on their way;
+        it also does the sink's slow bookkeeping there (auto lead, a read the
+        receiver's start asked for), never in ``work()``.
+        """
+
+        queue = self._queue
+        if queue is None:
+            return []
+        stamped = queue.take_stamped()
+        guard_s = self._guard / self._timing.rate
+        for _ticket, _start, enqueued, at in stamped:
+            self._waits.add(at - enqueued)
+        if self._top is not None:
+            host = time.monotonic()
+            if self._timing.needs_read_after_hold:
+                try:
+                    self._read_clock()
+                except Exception:
+                    pass  # counted; the next send raises it
+            self._check_faults(host)
+        return [(ticket, start + guard_s) for ticket, start, _e, _a in stamped]
+
+    @property
+    def clock_pair(self) -> tuple[float, float, float] | None:
+        """(host monotonic before, device seconds, host after) of the read in use."""
+
+        read = self._timing.clock.read
+        return None if read is None else read.as_tuple()
+
+    def _check_faults(self, host: float) -> None:
+        if not self._auto.enabled or self._fault_collector is None:
+            return
+        if host - self._faults_checked_at < 0.02:
+            return
+        self._faults_checked_at = host
+        faults = self._fault_collector.snapshot()
+        self._auto.observe(faults.tx_time_error + faults.tx_underflow, host)
 
     def set_gain(self, gain_db: float) -> float:
         """Change the transmit gain while bursts keep flowing; returns the readback."""
@@ -637,37 +822,35 @@ class UhdSampleSink:
 
     @property
     def tx_lead_seconds(self) -> float:
-        """The lead the next burst handed to :meth:`send` is timed with."""
+        """The lead setting (with --tx-auto-lead the floor of the lead in use)."""
 
-        return float(self._limits.tx_lead_seconds)
+        return float(self._auto.setting_s)
 
     def set_tx_lead(self, seconds: float) -> float:
-        """Change the TX lead while bursts keep flowing; returns the lead now in use.
+        """Change the TX lead setting while bursts keep flowing; returns the setting.
 
-        Only the bursts handed to :meth:`send` from now on are timed with it.  A
-        burst already queued keeps the ``tx_time`` it was given, and a new burst
-        still starts no earlier than ``tx_burst_gap_seconds`` past the end of the
-        one before it, so a shorter lead never moves a burst before, or onto, one
-        already queued; a longer one leaves a gap.  The change is one assignment of
-        a new frozen :class:`UhdSinkLimits`, which :meth:`send` reads once per
-        burst, so a burst is timed with the old lead or the new one, never a mix.
-        A lead that is not a finite positive number raises ValueError (the rule
-        of ``--tx-lead-ms``) and changes nothing.
+        Bursts stamped from now on use it (stamped in ``work()``, so also those
+        already queued); a stamp is still no earlier than ``tx_burst_gap_seconds``
+        past the end of the one before it, so a shorter lead never moves a burst
+        before, or onto, one already handed over; a longer one leaves a gap.  With
+        the auto lead it is the floor, and the lead in use moves to it at once if
+        it was below, else steps down to it.  A lead that is not a finite positive
+        number raises ValueError (the rule of ``--tx-lead-ms``) and changes nothing.
         """
 
-        self._limits = replace(self._limits, tx_lead_seconds=seconds)
-        return float(self._limits.tx_lead_seconds)
+        self._auto.set_setting(seconds)
+        return float(self._auto.setting_s)
 
     def wait_until_drained(self, timeout: float) -> bool:
         """Wait until every queued sample has been consumed by the UHD sink."""
 
-        if self._source_block is None or self._sink_block is None:
+        if self._queue is None or self._sink_block is None:
             raise TransportError("sink is not started")
         if not np.isfinite(timeout) or timeout <= 0.0:
             raise TransportError("timeout must be finite and positive")
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            source = self._source_block.snapshot()
+            source = self._queue.snapshot()
             consumed = _block_item_count(self._sink_block, "nitems_read")
             if source["depth"] == 0 and consumed >= source["samples_enqueued"]:
                 return True
@@ -677,8 +860,9 @@ class UhdSampleSink:
     def stop(self) -> None:
         if self._top is None:
             return
-        if self._source_block is not None:
-            self._source_block.shutdown()
+        _RUNNING_SINKS.discard(self)
+        if self._queue is not None:
+            self._queue.shutdown()
         self._top.stop()
         self._top.wait()
         self._top = None
@@ -688,7 +872,7 @@ class UhdSampleSink:
         self._fault_collector = None
 
     def snapshot(self) -> dict[str, object]:
-        source = None if self._source_block is None else self._source_block.snapshot()
+        source = None if self._queue is None else self._queue.snapshot()
         consumed = (
             None
             if self._sink_block is None
@@ -699,6 +883,7 @@ class UhdSampleSink:
             if self._fault_collector is None
             else self._fault_collector.snapshot().to_dict()
         )
+        timing = self._timing
         return {
             "transport": "uhd",
             "device_args": getattr(self._settings, "device_args", ""),
@@ -710,15 +895,46 @@ class UhdSampleSink:
                 else getattr(self._settings, "tx_gain", None)
             ),
             "peak_amplitude": self._peak_amplitude,
-            # The lead in use now (set_tx_lead may have changed it since the start).
-            "tx_lead_s": float(self._limits.tx_lead_seconds),
+            # The lead in use now, and the setting (set_tx_lead changes the
+            # setting; with the auto lead the one in use may be longer).
+            "tx_lead_s": float(self._auto.active_s),
+            "tx_lead_setting_s": float(self._auto.setting_s),
+            "tx_auto_lead": {
+                "enabled": self._auto.enabled,
+                "max_s": self._auto.ceiling_s,
+                "raises": self._auto.raises,
+                "relaxes": self._auto.relaxes,
+            },
             "bursts_sent": self._bursts_sent,
             "bursts_rejected_queue_full": self._rejected_full,
+            "usb_tail_pad": self._limits.usb_tail_pad,
+            "bursts_usb_tail_padded": self._tail_padded,
+            "max_scheduled_s": self._limits.max_scheduled_seconds,
             "tx_source": source,
+            "tx_clock": {
+                **timing.clock.snapshot(),
+                "read_failures": self._read_failures,
+                "stale_stamps": timing.stale_stamps,
+                "schedule_restarts": timing.restarts,
+                "holds": timing.holds,
+                "held": timing.held,
+            },
+            # Host time from send() to the stamp in work(): how much of the
+            # lead the handover used up (a wait near the lead risks late bursts).
+            "tx_handoff_wait": self._waits.snapshot(),
             "samples_consumed_by_uhd_sink": consumed,
             "uhd_faults": faults,
             "readback": self._readback,
         }
+
+
+def _hold_running_sinks() -> list[UhdSampleSink]:
+    """Stop the running B210 sinks' stamping: a receiver is about to start."""
+
+    sinks = list(_RUNNING_SINKS)
+    for sink in sinks:
+        sink._clock_hold()
+    return sinks
 
 
 class UhdSampleSource:
@@ -798,6 +1014,18 @@ class UhdSampleSource:
     def start(self) -> None:
         if self._top is not None:
             return
+        # Opening and configuring the receiver of a radio whose transmitter
+        # already runs may set its device time again (a B2xx re-clocks when its
+        # tick rate changes).  The running sinks stamp nothing meanwhile, and
+        # read the device clock again before they do.
+        held = _hold_running_sinks()
+        try:
+            self._start_streaming()
+        finally:
+            for sink in held:
+                sink._clock_release()
+
+    def _start_streaming(self) -> None:
         import pmt
         from gnuradio import gr
 
@@ -1096,20 +1324,21 @@ def _device_time_now(sink_block: Any) -> float:
     return seconds
 
 
-def _build_tx_source_block(capacity: int) -> type:
-    """Build the queue-fed, length-tagged TX source block.
+def _build_tx_source_block(queue: HandoffQueue) -> type:
+    """Build the length-tagged, timed TX source block around ``queue``.
 
     Defined lazily so importing this module never imports GNU Radio, which
-    keeps the UDP transport usable where GNU Radio is not installed.
+    keeps the UDP transport usable where GNU Radio is not installed.  All the
+    logic is in :meth:`~.tx_timing.HandoffQueue.fill`; here only the tags.
     """
-
-    import threading as _threading
-    from collections import deque
 
     import pmt
     from gnuradio import gr
 
     from ofdm_link.radio.uhd import TX_LENGTH_TAG, TX_TIME_TAG
+
+    length_key = pmt.intern(TX_LENGTH_TAG)
+    time_key = pmt.intern(TX_TIME_TAG)
 
     class TxBurstSource(gr.sync_block):  # type: ignore[misc]
         def __init__(self) -> None:
@@ -1118,93 +1347,24 @@ def _build_tx_source_block(capacity: int) -> type:
                 in_sig=None,
                 out_sig=[np.complex64],
             )
-            self._pending: deque[tuple[NDArray[np.complex64], float | None]] = deque()
-            self._current: NDArray[np.complex64] | None = None
-            self._current_time: float | None = None
-            self._offset = 0
-            self._bursts_enqueued = 0
-            self._bursts_emitted = 0
-            self._samples_enqueued = 0
-            self._samples_emitted = 0
-            self._stopping = False
-            self._lock = _threading.Lock()
-            self._ready = _threading.Condition(self._lock)
-
-        def enqueue(
-            self,
-            samples: NDArray[np.complex64],
-            device_time: float | None = None,
-        ) -> bool:
-            with self._lock:
-                if len(self._pending) + (self._current is not None) >= capacity:
-                    return False
-                self._pending.append((samples, device_time))
-                self._bursts_enqueued += 1
-                self._samples_enqueued += int(samples.size)
-                self._ready.notify()
-                return True
-
-        def shutdown(self) -> None:
-            """Release a ``work`` call waiting for a burst so the graph can stop."""
-
-            with self._lock:
-                self._stopping = True
-                self._ready.notify_all()
-
-        def snapshot(self) -> dict[str, int]:
-            with self._lock:
-                return {
-                    "capacity": capacity,
-                    "depth": len(self._pending) + (self._current is not None),
-                    "bursts_enqueued": self._bursts_enqueued,
-                    "bursts_emitted": self._bursts_emitted,
-                    "samples_enqueued": self._samples_enqueued,
-                    "samples_emitted": self._samples_emitted,
-                }
+            self.queue = queue
 
         def work(self, input_items: object, output_items: list[np.ndarray]) -> int:
             del input_items
-            with self._lock:
-                if self._current is None:
-                    # Returning 0 from a source parks its scheduler thread for
-                    # about 250 ms, so queued bursts would leave in clumps
-                    # after long silences.  Wait here for the next burst.
-                    while not self._pending and not self._stopping:
-                        self._ready.wait(_TX_IDLE_WAIT_S)
-                    if not self._pending:
-                        return 0
-                    self._current, self._current_time = self._pending.popleft()
-                    self._offset = 0
-                current = self._current
-                output = output_items[0]
-                count = min(len(output), current.size - self._offset)
-                if self._offset == 0:
-                    offset = int(self.nitems_written(0))
-                    self.add_item_tag(
-                        0,
-                        offset,
-                        pmt.intern(TX_LENGTH_TAG),
-                        pmt.from_long(int(current.size)),
-                    )
-                    if self._current_time is not None:
-                        seconds = math.floor(self._current_time)
-                        self.add_item_tag(
-                            0,
-                            offset,
-                            pmt.intern(TX_TIME_TAG),
-                            pmt.make_tuple(
-                                pmt.from_uint64(int(seconds)),
-                                pmt.from_double(self._current_time - seconds),
-                            ),
-                        )
-                output[:count] = current[self._offset : self._offset + count]
-                self._offset += count
-                self._samples_emitted += count
-                if self._offset == current.size:
-                    self._current = None
-                    self._offset = 0
-                    self._bursts_emitted += 1
-                return count
+            offset = self.nitems_written(0)
+            count, start, size = queue.fill(output_items[0])
+            if start is not None:
+                # The time was taken after the copy; from here to the return
+                # only the two tags.
+                seconds = math.floor(start)
+                self.add_item_tag(0, offset, length_key, pmt.from_long(size))
+                self.add_item_tag(
+                    0,
+                    offset,
+                    time_key,
+                    pmt.make_tuple(pmt.from_uint64(int(seconds)), pmt.from_double(start - seconds)),
+                )
+            return count
 
     return TxBurstSource
 
