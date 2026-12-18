@@ -534,7 +534,9 @@ class TransmitWorker:
                 )
                 self._accepted_bursts += 1
                 self._streak = None
-                if ticket is not None and self._policy is not None:
+                # Kept for on_air only: a policy without it gets none, and the
+                # sink's reports are still taken (and dropped) every iteration.
+                if ticket is not None and getattr(self._policy, "on_air", None) is not None:
                     self._in_flight[ticket] = unsent.burst
                     if len(self._in_flight) > _IN_FLIGHT_MAX:
                         self._in_flight.popitem(last=False)

@@ -502,3 +502,63 @@ def test_the_queue_wait_cap_refuses_new_messages_while_the_oldest_waits_too_long
     assert worker.rejected_queue_wait == 1
     with pytest.raises(ValueError):
         TransmitWorker(transmitter, _Bridge(), max_queue_wait_s=0.0)
+
+
+class _NoAirPolicy(_AirPolicy):
+    """A BurstPolicy without the optional on_air hook."""
+
+    on_air = None
+
+
+def test_without_an_on_air_hook_nothing_is_kept_and_the_idle_worker_does_not_poll_fast():
+    sink, policy = _TimedSink(), _NoAirPolicy()
+    profile = build_phy_profile(load_link_config("configs/default.yaml"))
+    worker, bridge = _start(profile, policy=policy, limits=AggregationLimits(enabled=False))
+    for n in range(10):
+        assert worker.submit("t", b"m%d" % n)
+    calls = [0]
+    take = sink.take_on_air
+
+    def counting():
+        calls[0] += 1
+        return take()
+
+    sink.take_on_air = counting
+    worker.start()
+    worker.attach(sink)
+    try:
+        assert _wait_for(lambda: len(bridge.sent.values) >= 10)
+        time.sleep(0.05)
+        idle_from = calls[0]
+        time.sleep(0.5)
+        idle_calls = calls[0] - idle_from
+    finally:
+        worker.stop()
+    assert len(worker._in_flight) == 0
+    assert sink._ready == []  # the sink's reports were still taken
+    assert idle_calls < 20  # not every 3 ms
+
+
+class _LateReportSink(_TimedSink):
+    """Its reports show only after the stop: the last bursts it handed over."""
+
+    def stop(self):
+        self.release()
+
+
+def test_a_new_radio_does_not_lose_the_on_air_of_the_old_ones_last_bursts():
+    old, new, policy = _LateReportSink(held=True), _TimedSink(), _AirPolicy()
+    profile = build_phy_profile(load_link_config("configs/default.yaml"))
+    worker, bridge = _start(profile, policy=policy)
+    assert worker.submit("t", b"on the old radio")
+    worker.start()
+    worker.attach(old)
+    try:
+        assert _wait_for(lambda: len(bridge.sent.values) >= 1)
+        worker.detach()
+        worker.attach(new)
+        assert _wait_for(lambda: policy.air, 1.0)
+    finally:
+        worker.stop()
+    ((burst, device_time_s, _pair),) = policy.air
+    assert device_time_s == pytest.approx(old.times[0] + 1.6e-6, abs=1e-12)

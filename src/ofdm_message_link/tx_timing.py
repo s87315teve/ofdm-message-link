@@ -154,6 +154,12 @@ class DeviceClock:
         fit = self._fit
         return math.inf if fit is None else host - fit.read.middle
 
+    def state(self) -> _Fit | None:
+        """The estimate as one object: read it once, so a read adopted meanwhile
+        (a jump) cannot mix two clocks into one stamp."""
+
+        return self._fit
+
     def now(self, host: float) -> float:
         """The device time at host time ``host``.  Raises before the first read."""
 
@@ -219,16 +225,25 @@ class AutoLead:
         self.relaxes = 0
         self._seen: int | None = None
         self._clean_since: float | None = None
+        # set_setting (control thread) and observe (TX thread) change both
+        # leads together: the one in use is never below the setting.
+        self._lock = threading.Lock()
 
     def set_setting(self, seconds: float) -> None:
-        self.setting_s = check_lead(seconds)
-        self.ceiling_s = max(self.ceiling_s, self.setting_s)
-        if not self.enabled or self.active_s < self.setting_s:
-            self.active_s = self.setting_s
+        seconds = check_lead(seconds)
+        with self._lock:
+            self.setting_s = seconds
+            self.ceiling_s = max(self.ceiling_s, seconds)
+            if not self.enabled or self.active_s < seconds:
+                self.active_s = seconds
 
     def observe(self, late_count: int, host: float) -> None:
         if not self.enabled:
             return
+        with self._lock:
+            self._observe(late_count, host)
+
+    def _observe(self, late_count: int, host: float) -> None:
         if self._seen is None or self._clean_since is None:
             self._seen, self._clean_since = int(late_count), host
             return
@@ -319,15 +334,16 @@ class TxTiming:
     def _now(self, host: float) -> tuple[float, float]:
         """(device time now, extra margin for a stale read); restarts after a jump."""
 
-        clock = self.clock
-        generation = clock.generation
-        if generation != self._generation:
-            self._generation = generation
+        fit = self.clock.state()
+        if fit is None:
+            raise RuntimeError("the device clock has not been read yet")
+        if fit.generation != self._generation:
+            self._generation = fit.generation
             self.scheduler.restart()
             self.restarts += 1
-        age = clock.age(host)
+        age = host - fit.read.middle
         margin = DRIFT_BOUND * age if age > STALE_S else 0.0
-        return clock.now(host), margin
+        return host + fit.offset, margin
 
     def wait_s(self, host: float) -> float:
         """0 when a burst may be stamped now, else how long to wait first."""

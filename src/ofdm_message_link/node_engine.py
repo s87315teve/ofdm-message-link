@@ -928,7 +928,8 @@ class ProcessNodeWorker:
     def set_tx_lead(self, seconds: float, source: str = "") -> tuple[float, float]:
         """Change the B210 sink's TX lead now: (before, now), seconds.
 
-        Only bursts sent from now on are timed with it (``UhdSampleSink.set_tx_lead``).
+        Bursts stamped from now on are timed with it, also those already queued
+        (the sink stamps each burst when it hands it to UHD; ``UhdSampleSink.set_tx_lead``).
         TransportError when the radio is not running, has no lead (udp, Pluto) or the
         lead is not a finite positive number; the link goes on as it was.
         ``source`` (short text) goes into the ``tx_lead`` event.

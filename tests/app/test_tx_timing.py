@@ -397,3 +397,80 @@ def test_a_stopped_sink_hands_nothing_more_over_and_reports_only_what_it_did(run
     assert sink.snapshot()["tx_source"]["bursts_dropped_at_stop"] == 5
     with pytest.raises(transport.TransportError):
         sink.send(_burst(), ticket="after")
+
+
+def test_a_stamp_reads_the_clock_once_so_a_jump_cannot_mix_two_clocks():
+    from ofdm_message_link.tx_timing import _Fit
+
+    old = _Fit(ClockRead(100.0, 500.0, 100.0), 400.0, 0)
+    new = _Fit(ClockRead(100.0, 0.3, 100.0), -99.7, 1)  # the device time was set again
+
+    class Switching(DeviceClock):
+        """Gives the old estimate to the first look, the new one after (a read in between)."""
+
+        looks = 0
+
+        def _look(self):
+            self.looks += 1
+            return old if self.looks == 1 else new
+
+        def state(self):
+            return self._look()
+
+        @property
+        def generation(self):
+            return self._look().generation
+
+        def age(self, host):
+            return host - self._look().read.middle
+
+        def now(self, host):
+            return host + self._look().offset
+
+    clock = Switching()
+    timing = TxTiming(RATE, AutoLead(0.004), gap_s=GAP, clock=clock)
+    timing.scheduler.next_free = 500.001  # a burst just stamped on the old clock
+    # On one clock: the old one, so the start follows the old schedule ...
+    assert timing.stamp(100.0, 100) == pytest.approx(500.004, abs=1e-9)
+    # ... and the next stamp starts over on the new clock, never 500 s ahead of it.
+    assert timing.stamp(100.0, 100) == pytest.approx(0.304, abs=1e-9)
+
+
+def test_the_lead_in_use_never_drops_below_a_setting_raised_meanwhile():
+    class Paused(AutoLead):
+        """Holds the TX thread just after it read the setting for its step down."""
+
+        def __init__(self, *args, **kwargs):
+            self.tx_thread = None
+            self.reads = 0
+            self.inside, self.go = threading.Event(), threading.Event()
+            super().__init__(*args, **kwargs)
+
+        @property
+        def setting_s(self):
+            value = self._setting
+            if threading.current_thread() is self.tx_thread:
+                self.reads += 1
+                if self.reads == 3:  # the one the new lead is computed from
+                    self.inside.set()
+                    self.go.wait(1.0)
+            return value
+
+        @setting_s.setter
+        def setting_s(self, value):
+            self._setting = value
+
+    lead = Paused(0.004, enabled=True, ceiling_s=0.04)
+    lead.active_s, lead._seen, lead._clean_since = 0.02, 0, 0.0
+    tx = threading.Thread(target=lead.observe, args=(0, AUTO_LEAD_RELAX_S))
+    lead.tx_thread = tx
+    tx.start()
+    assert lead.inside.wait(1.0)
+    control = threading.Thread(target=lead.set_setting, args=(0.03,))
+    control.start()
+    control.join(0.05)  # waits for the TX thread's step (or not, without a lock)
+    lead.go.set()
+    tx.join(1.0)
+    control.join(1.0)
+    assert lead.setting_s == 0.03
+    assert lead.active_s >= lead.setting_s

@@ -454,6 +454,12 @@ def _timed(sink, radio, samples=1000):
 _SLACK = 0.003
 
 
+def _slack(sink):
+    """_SLACK plus half the start's clock read: a loaded host stretches the stand-in's read."""
+
+    return _SLACK + sink._timing.clock.read.half
+
+
 def test_the_tx_lead_defaults_to_the_sinks_own_50_ms(stand_in):
     from ofdm_message_link import transport
 
@@ -468,7 +474,7 @@ def test_the_tx_lead_defaults_to_the_sinks_own_50_ms(stand_in):
     assert transport.UhdSinkLimits().tx_lead_seconds == 0.05
     sink, radio = stand_in(None)
     start, sent_at = _timed(sink, radio)
-    assert start == pytest.approx(sent_at + 0.05, abs=_SLACK)
+    assert start == pytest.approx(sent_at + 0.05, abs=_slack(sink))
     assert sink.take_on_air() == [(None, pytest.approx(start + 1250 / 5e6, abs=1e-12))]
 
 
@@ -537,7 +543,7 @@ def test_the_sink_times_each_burst_with_the_lead_it_was_given(stand_in, lead, gu
     # tx_time is the device clock at the stamp plus the lead, and the guard's
     # zeros are the first samples sent from it: the preamble is on the air
     # lead + guard after the stamp, also when the lead is shorter than the guard.
-    assert first == pytest.approx(radio.handed[0].device_at + used_lead, abs=_SLACK)
+    assert first == pytest.approx(radio.handed[0].device_at + used_lead, abs=_slack(sink))
     assert first >= sent_at + 0.02
     zeros = int(round(used_guard * rate))
     assert not np.any(burst[:zeros]) and burst[zeros] != 0
@@ -634,7 +640,7 @@ def test_a_new_lead_times_the_bursts_stamped_after_it(stand_in):
     rate, gap = 5_000_000.0, 20e-6
     sink, radio = stand_in(transport.UhdSinkLimits(tx_lead_seconds=0.02))
     first, sent_at = _timed(sink, radio, 50_000)  # 10 ms of air
-    assert first == pytest.approx(sent_at + 0.02, abs=_SLACK)
+    assert first == pytest.approx(sent_at + 0.02, abs=_slack(sink))
     assert sink.set_tx_lead(0.005) == 0.005 and sink.tx_lead_seconds == 0.005
     # The first burst is not yet on the air.  A shorter lead does not put the
     # next one before it, nor onto it: it follows the gap.
@@ -644,11 +650,11 @@ def test_a_new_lead_times_the_bursts_stamped_after_it(stand_in):
     # Once those are through, the new lead is what times a burst.
     time.sleep(0.04)
     third, sent_at = _timed(sink, radio)
-    assert third == pytest.approx(sent_at + 0.005, abs=_SLACK)
+    assert third == pytest.approx(sent_at + 0.005, abs=_slack(sink))
     # A longer lead leaves a gap.
     assert sink.set_tx_lead(0.05) == 0.05
     fourth, sent_at = _timed(sink, radio)
-    assert fourth == pytest.approx(sent_at + 0.05, abs=_SLACK)
+    assert fourth == pytest.approx(sent_at + 0.05, abs=_slack(sink))
     starts = radio.starts()
     ends = [start + size / rate for start, size in starts]
     # Never back in time, never overlapping, whatever the lead did.
@@ -667,7 +673,7 @@ def test_a_bad_lead_changes_nothing_and_the_sink_goes_on(stand_in, lead):
     assert sink.tx_lead_seconds == 0.02
     time.sleep(0.03)
     start, sent_at = _timed(sink, radio)
-    assert start == pytest.approx(sent_at + 0.02, abs=_SLACK)
+    assert start == pytest.approx(sent_at + 0.02, abs=_slack(sink))
     assert sink.snapshot()["tx_lead_s"] == 0.02
 
 
