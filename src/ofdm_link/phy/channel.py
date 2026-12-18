@@ -544,10 +544,13 @@ def equalize_with_pilots(
       ramp of a window moved by ``d`` whole samples);
     * the common phase stays per symbol -- phase noise moves it from one
       symbol to the next -- as the mean pilot rotation weighted by the
-      pilots' channel power, so a faded pilot does not steer it;
-    * the optional magnitude correction is one quadratic log-magnitude
-      across carriers plus a linear drift in time, fitted to every pilot of
-      the batch (weighted the same way).
+      pilots' channel power at that symbol (the LTF's times the pilot's own
+      change since), so a faded pilot does not steer it;
+    * the slope may also wander slowly around the line, and the optional
+      magnitude correction is a quadratic log-magnitude across carriers;
+      both are fitted per symbol to the pilots of a sliding window of 33
+      symbols (weighted the same way), so a channel that changes within a
+      burst is followed and a static one is still averaged over many pilots.
     """
 
     _require_numerology(numerology)
@@ -778,6 +781,29 @@ def _slopes_tracked_in_time(
 
 # Gauss-Newton passes of the burst phase model after its first line fit.
 _BURST_MODEL_REFINEMENTS = 2
+# Half-width, in OFDM symbols, of the sliding window over which the burst
+# model lets the slope and the magnitude shape move: 33 symbols = 264 us at
+# 10 MS/s, 6 % of a fading cycle at 215 Hz Doppler (40 km/h at 5.8 GHz),
+# while averaging 33 x 4 pilots leaves little of their noise on the data.
+_BURST_MODEL_HALF_WINDOW = 16
+
+
+def _line_fit(time_index: NDArray[np.float64], values: NDArray[np.float64]) -> tuple[float, float]:
+    """Least-squares ``(rate, offset)`` of ``values = offset + rate * time_index`` (two or more points)."""
+
+    t_mean = float(np.mean(time_index))
+    centred = time_index - t_mean
+    rate = float(np.dot(centred, values) / np.dot(centred, centred))
+    return rate, float(np.mean(values)) - rate * t_mean
+
+
+def _window_sum(values: NDArray[np.float64], half: int) -> NDArray[np.float64]:
+    """Sum over symbols ``n - half .. n + half`` (cut at the batch's ends), along axis 0."""
+
+    symbols = values.shape[0]
+    total = np.concatenate((np.zeros((1,) + values.shape[1:]), np.cumsum(values, axis=0)))
+    index = np.arange(symbols)
+    return total[np.minimum(index + half + 1, symbols)] - total[np.maximum(index - half, 0)]
 
 
 def _burst_phase_model(
@@ -786,43 +812,54 @@ def _burst_phase_model(
     steps: NDArray[np.float64],
     indices: _NumerologyIndices,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    """Per-symbol slope from one line in time (plus ``steps``) and weighted common phase.
+    """Per-symbol slope from a line in time (plus ``steps``) plus a slow wander, and weighted common phase.
 
     The first line goes through the per-symbol slopes unwrapped along time
     (:func:`_slopes_tracked_in_time`).  Each refinement removes the model and
-    each symbol's weighted common phase, and fits the line's correction to
-    the wrapped pilot phase that is left -- which never needs an unwrap, so a
-    pilot buried in noise moves the fit by at most pi.
+    each symbol's weighted common phase, and fits the correction to the
+    wrapped pilot phase that is left -- which never needs an unwrap, so a
+    pilot buried in noise moves the fit by at most pi.  The correction is a
+    line plus what is left of it averaged over a sliding window
+    (:data:`_BURST_MODEL_HALF_WINDOW`): a channel whose delay moves during a
+    long burst is followed, a static one keeps the line.
     """
 
     symbols = ordered_pilots.shape[0]
     raw, _ = _slopes_tracked_in_time(ordered_pilots, indices)
     time_index = np.arange(symbols, dtype=np.float64)
     if symbols >= 2:
-        rate, offset = np.polyfit(time_index, raw - steps, 1)
+        rate, offset = _line_fit(time_index, raw - steps)
     else:
         rate, offset = 0.0, float(raw[0] - steps[0])
+    wander = np.zeros(symbols)
     pilot_x = indices.pilot_x
-    weight = pilot_power / np.sum(pilot_power)
-    centred_x = pilot_x - np.sum(weight * pilot_x)
     pilots = ordered_pilots.astype(np.complex128)
+    # Each pilot weighted by its channel power now: the LTF power times the
+    # pilot's own power relative to it, so a pilot the channel has faded
+    # since the LTF stops steering the fit.
+    power = pilot_power[None, :] * np.abs(pilots) ** 2
+    weight = power / np.sum(power, axis=1, keepdims=True)
+    centred_x = pilot_x[None, :] - np.sum(weight * pilot_x[None, :], axis=1, keepdims=True)
+    scale = np.sum(weight * centred_x**2, axis=1)
+    counts = _window_sum(np.ones(symbols), _BURST_MODEL_HALF_WINDOW)
     for _ in range(_BURST_MODEL_REFINEMENTS):
-        slope = offset + rate * time_index + steps
+        slope = offset + rate * time_index + steps + wander
         aligned = pilots * np.exp(-1j * slope[:, None] * pilot_x[None, :])
-        common = aligned @ weight
+        common = np.sum(aligned * weight, axis=1)
         rest = np.angle(aligned * np.conj(common)[:, None])
-        # Weighted least squares of rest[n, p] = (d_offset + d_rate * n) * centred_x[p].
-        per_symbol = rest @ (weight * centred_x)
-        scale = float(np.sum(weight * centred_x**2))
+        # Weighted least squares of rest[n, p] = correction[n] * centred_x[n, p].
+        per_symbol = np.sum(rest * weight * centred_x, axis=1) / scale
         if symbols >= 2:
-            d_rate, d_offset = np.polyfit(time_index, per_symbol / scale, 1)
+            d_rate, d_offset = _line_fit(time_index, per_symbol)
         else:
-            d_rate, d_offset = 0.0, float(per_symbol[0] / scale)
+            d_rate, d_offset = 0.0, float(per_symbol[0])
         rate += d_rate
         offset += d_offset
-    slope = offset + rate * time_index + steps
+        wander += _window_sum(per_symbol - d_offset - d_rate * time_index,
+                              _BURST_MODEL_HALF_WINDOW) / counts
+    slope = offset + rate * time_index + steps + wander
     aligned = pilots * np.exp(-1j * slope[:, None] * pilot_x[None, :])
-    return slope, np.angle(aligned @ weight)
+    return slope, np.angle(np.sum(aligned * weight, axis=1))
 
 
 def _burst_magnitude_model(
@@ -833,47 +870,45 @@ def _burst_magnitude_model(
     fit_minimum: float,
     maximum_gain: float,
 ):
-    """One quadratic log-magnitude across carriers plus a linear drift in time, for the batch.
+    """A quadratic log-magnitude across carriers per symbol, fitted over a sliding window in time.
 
-    Pilots below ``fit_minimum`` are left out of the fit (a deep fade, not a
-    gain change); with none left every symbol falls back to unit gain.
+    Each symbol's quadratic is the weighted least-squares fit to the pilots
+    of the symbols within :data:`_BURST_MODEL_HALF_WINDOW` of it (weighted by
+    their channel power at that symbol, as the phase model), so the gain
+    follows a fade that rises and falls within the burst while the fit still
+    averages 33 symbols' pilots.  Pilots below ``fit_minimum`` are left out
+    (a deep fade, not a gain change); a symbol whose window holds fewer than
+    three usable pilot carriers falls back to unit gain.
     """
 
     symbols = phase_corrected.shape[0]
     pilot_x = indices.pilot_x
     ordered = pilot_magnitude[:, indices.pilot_order]
     power = np.abs(channel_estimate.coefficients[indices.pilot_indices])[indices.pilot_order] ** 2
-    time_centre = (symbols - 1) / 2.0
-    time_index = np.arange(symbols, dtype=np.float64) - time_centre
     usable = ordered >= fit_minimum
     data_indices = indices.data_indices
     channel_power = np.abs(channel_estimate.coefficients[data_indices]) ** 2
-    if not np.any(usable):
-        gain = np.ones(phase_corrected.shape)
-        fit_rmse = np.zeros(symbols)
-        fallback_count = symbols
-        clamp_count = 0
-    else:
-        n_grid, x_grid = np.meshgrid(time_index, pilot_x, indexing="ij")
-        design = np.column_stack((
-            np.ones(n_grid.size), x_grid.ravel(), x_grid.ravel() ** 2,
-            n_grid.ravel() if symbols >= 2 else np.zeros(n_grid.size),
-        ))
-        target = np.log(np.maximum(ordered, _MIN_USABLE_MAGNITUDE)).ravel()
-        sqrt_weight = np.sqrt(np.broadcast_to(power, ordered.shape).ravel() * usable.ravel())
-        coefficients, *_ = np.linalg.lstsq(
-            design * sqrt_weight[:, None], target * sqrt_weight, rcond=None
-        )
-        residual = (design @ coefficients - target).reshape(ordered.shape)
-        residual[~usable] = 0.0
-        fit_rmse = np.sqrt(np.mean(residual**2, axis=1))
-        carriers = indices.active_carriers.astype(np.float64)
-        across = coefficients[0] + coefficients[1] * carriers + coefficients[2] * carriers**2
-        predicted = across[None, :] + coefficients[3] * time_index[:, None]
-        unbounded = np.exp(-predicted)
-        gain = np.clip(unbounded, 1.0 / maximum_gain, maximum_gain)
-        clamp_count = int(np.count_nonzero(gain != unbounded))
-        fallback_count = 0
+    basis = np.column_stack((np.ones_like(pilot_x), pilot_x, pilot_x**2))
+    weight = power[None, :] * ordered**2 * usable
+    target = np.log(np.maximum(ordered, _MIN_USABLE_MAGNITUDE))
+    half = _BURST_MODEL_HALF_WINDOW
+    normal = _window_sum(np.einsum("np,pi,pj->nij", weight, basis, basis), half)
+    projected = _window_sum((weight * target) @ basis, half)
+    carriers_seen = np.count_nonzero(_window_sum(usable.astype(np.float64), half) > 0, axis=1)
+    fitted = carriers_seen >= 3
+    coefficients = np.zeros((symbols, 3))
+    if np.any(fitted):
+        coefficients[fitted] = np.linalg.solve(normal[fitted], projected[fitted][:, :, None])[:, :, 0]
+    residual = coefficients @ basis.T - target
+    residual[~usable | ~fitted[:, None]] = 0.0
+    fit_rmse = np.sqrt(np.mean(residual**2, axis=1))
+    carriers = indices.active_carriers.astype(np.float64)
+    predicted = coefficients @ np.vstack((np.ones_like(carriers), carriers, carriers**2))
+    unbounded = np.exp(-predicted)
+    gain = np.clip(unbounded, 1.0 / maximum_gain, maximum_gain)
+    clamp_count = int(np.count_nonzero((gain != unbounded)[fitted]))
+    gain[~fitted] = 1.0
+    fallback_count = int(np.count_nonzero(~fitted))
     data_symbols = phase_corrected[:, data_indices] * gain[:, data_indices]
     noise_enhancement = gain[:, data_indices] ** 2 / channel_power[np.newaxis, :]
     return (

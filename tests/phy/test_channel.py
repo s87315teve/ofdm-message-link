@@ -662,6 +662,43 @@ def test_burst_pilot_model_leaves_less_pilot_noise_on_the_data(magnitude: bool) 
     assert ratio_db > (1.0 if magnitude else 0.4)
 
 
+@pytest.mark.parametrize("noise_std", [0.05, 0.3])
+def test_burst_pilot_model_follows_a_channel_that_changes_within_the_burst(noise_std) -> None:
+    # A flat fade of +-2 dB that rises and falls once, and a delay that
+    # wanders by +-0.25 sample, within 300 symbols: the per-symbol fit
+    # follows both by construction; the burst model must not do worse.
+    # (Its first version had one magnitude drift line per burst and lost
+    # 8 dB here, review 2026-12-18.)
+    rng = np.random.default_rng(23)
+    symbols = 300
+    numerology = OfdmNumerology()
+    payload = np.exp(2j * np.pi * rng.integers(0, 4, symbols * 48) / 4).astype(np.complex64)
+    waveform = modulate_ofdm(payload, numerology, first_symbol_index=3)
+    time = np.arange(symbols)
+    slope = -2.0 * np.pi * (0.3 + 0.25 * np.sin(2 * np.pi * time / symbols)) / 64
+    cpe = np.cumsum(rng.normal(0.0, 0.05, symbols))
+    channel = (np.linspace(0.6, 1.3, 52) * np.exp(1j * np.linspace(-1.0, 2.0, 52))).astype(
+        np.complex64
+    )
+    received = _apply_frequency_response_and_phase(
+        waveform.samples, numerology, channel, cpe, slope
+    ).reshape(symbols, -1)
+    received *= 10 ** (2.0 * np.sin(2 * np.pi * time / symbols + 0.7) / 20)[:, None]
+    received = received.reshape(-1) + noise_std * (
+        rng.standard_normal(received.size) + 1j * rng.standard_normal(received.size)
+    ) / np.sqrt(2)
+    estimate = ChannelEstimate(channel, numerology.active_carriers)
+    errors = {}
+    for burst in (False, True):
+        result = equalize_with_pilots(
+            received, estimate, numerology, first_symbol_index=3, track_slope_in_time=True,
+            burst_pilot_model=burst, correct_pilot_magnitude=True,
+        )
+        errors[burst] = np.mean(np.abs(result.data_symbols.reshape(-1) - payload) ** 2)
+    # Measured margins 1.6 dB (noise 0.05) and 2.1 dB (noise 0.3).
+    assert 10 * np.log10(errors[False] / errors[True]) > (0.5 if noise_std < 0.1 else 1.0)
+
+
 def test_burst_pilot_model_needs_the_time_tracked_slope() -> None:
     received, estimate, numerology = _equalizable_batch()
     with pytest.raises(ChannelEstimationError):
