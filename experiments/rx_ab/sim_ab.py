@@ -96,7 +96,7 @@ def plan(args, pool, turn):
 def run(args, pool, turn):
     grid = json.loads(GRID.read_text())
     variants = args.variants.split(",")
-    labels = [args.label] if args.label else variants
+    labels = [args.label] if args.label else [v + args.suffix for v in variants]
     if args.label and len(variants) != 1:
         raise SystemExit("--label needs exactly one variant")
     for name, scenario, mcs, length in curves(args.only):
@@ -126,6 +126,7 @@ def main():
     ap.add_argument("cmd", choices=("plan", "run"))
     ap.add_argument("--variants", default="old")
     ap.add_argument("--label")
+    ap.add_argument("--suffix", default="", help="appended to each variant's label (e.g. _ref)")
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--procs", type=int, default=10)
     ap.add_argument("--coarse", type=int, default=40)
@@ -140,7 +141,9 @@ def main():
     print("receiver:", ofdm_link.__file__, flush=True)
     RESULTS.mkdir(parents=True, exist_ok=True)
     os.nice(19)
-    with shared_turn() as turn, mp.get_context("fork").Pool(args.procs) as pool:
+    # The pool is forked before the lock is opened: a worker holding a copy
+    # of the lock's file would keep it locked while the main process pauses.
+    with mp.get_context("fork").Pool(args.procs) as pool, shared_turn() as turn:
         (plan if args.cmd == "plan" else run)(args, pool, turn)
 
 

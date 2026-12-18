@@ -146,7 +146,7 @@ def plan(args, pool, turn):
 def run(args, pool, turn):
     grid = json.loads(GRID.read_text())
     variants = args.variants.split(",")
-    labels = [args.label] if args.label else variants
+    labels = [args.label] if args.label else [v + args.suffix for v in variants]
     for name, g in grid.items():
         paths = {v: RESULTS / "raw" / lab / f"{name}.jsonl" for v, lab in zip(variants, labels)}
         for p in paths.values():
@@ -172,6 +172,7 @@ def main():
     ap.add_argument("cmd", choices=("refs", "plan", "run"))
     ap.add_argument("--variants", default="old")
     ap.add_argument("--label")
+    ap.add_argument("--suffix", default="", help="appended to each variant's label (e.g. _ref)")
     ap.add_argument("--procs", type=int, default=10)
     ap.add_argument("--per-mcs", type=int, default=300)
     ap.add_argument("--coarse", type=int, default=60)
@@ -183,12 +184,13 @@ def main():
     import ofdm_link
     print("receiver:", ofdm_link.__file__, flush=True)
     os.nice(19)
-    with shared_turn() as turn:
-        if args.cmd == "refs":
+    if args.cmd == "refs":
+        with shared_turn():
             refs(args)
-            return
-        with mp.get_context("fork").Pool(args.procs) as pool:
-            (plan if args.cmd == "plan" else run)(args, pool, turn)
+        return
+    # Pool first, lock second: forked workers must not inherit the lock's file.
+    with mp.get_context("fork").Pool(args.procs) as pool, shared_turn() as turn:
+        (plan if args.cmd == "plan" else run)(args, pool, turn)
 
 
 if __name__ == "__main__":

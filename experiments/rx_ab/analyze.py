@@ -28,7 +28,11 @@ def load(label: str, curve: str):
     p = RESULTS / "raw" / label / f"{curve}.jsonl"
     if not p.exists():
         return None
-    rows = sorted((json.loads(l) for l in p.open()), key=lambda r: r["snr"])
+    rows = {}
+    for line in p.open():
+        r = json.loads(line)
+        rows.setdefault(r["snr"], r)  # two runs writing the same point: keep the first
+    rows = sorted(rows.values(), key=lambda r: r["snr"])
     return [r["snr"] for r in rows], [np.frombuffer(r["out"].encode(), np.uint8) != ord("o")
                                       for r in rows]
 
@@ -166,12 +170,85 @@ def plot(out, ref, labels, dest):
         plt.close(fig)
 
 
+def load_chars(label: str, curve: str):
+    p = RESULTS / "raw" / label / f"{curve}.jsonl"
+    if not p.exists():
+        return None
+    rows = {}
+    for line in p.open():
+        r = json.loads(line)
+        rows.setdefault(r["snr"], r["out"])
+    return rows
+
+
+def worst(ref: str, labels: list[str]):
+    """Where does a variant lose bursts its reference decodes?  Per label: the point with
+    the largest net loss (paired: lost only by the variant minus lost only by the
+    reference), and whether acquisition/SIG outcomes ever differ (they should not:
+    no variant touches them)."""
+
+    lines = [f"| variant | worst curve @ SNR | lost only by variant | lost only by {ref} | "
+             f"{ref} loss there | acq/SIG outcome changes (all points) |", "|---|---|---:|---:|---:|---:|"]
+    for lab in labels:
+        best = None
+        front = 0
+        front_total = 0
+        for curve in curve_names():
+            a, b = load_chars(ref, curve), load_chars(lab, curve)
+            if a is None or b is None:
+                continue
+            for snr in sorted(set(a) & set(b)):
+                x, y = a[snr], b[snr]
+                only_var = sum(1 for p, q in zip(x, y) if p == "o" and q != "o")
+                only_ref = sum(1 for p, q in zip(x, y) if p != "o" and q == "o")
+                front += sum(1 for p, q in zip(x, y) if (p in "ah" or q in "ah") and p != q)
+                front_total += len(x)
+                key = (only_var - only_ref, only_var)
+                if best is None or key > best[0]:
+                    best = (key, curve, snr, only_var, only_ref, 1 - x.count("o") / len(x), len(x))
+        if best:
+            _, curve, snr, ov, orf, loss, n = best
+            lines.append(f"| {lab} | {curve} @ {snr} dB (n={n}) | {ov} | {orf} | {loss:.1%} | "
+                         f"{front} of {front_total} |")
+    text = "\n".join(lines) + "\n"
+    print(text)
+    (RESULTS / "analysis").mkdir(exist_ok=True)
+    (RESULTS / "analysis" / f"worst_vs_{ref}.md").write_text(text)
+
+
+def identical(a: str, b: str):
+    """Trials whose outcome differs between two labels, per curve (receiver switches check)."""
+
+    lines = []
+    for curve in curve_names():
+        x, y = load(a, curve), load(b, curve)
+        if x is None or y is None:
+            continue
+        pa = {s: o for s, o in zip(*x)}
+        pb = {s: o for s, o in zip(*y)}
+        common = sorted(set(pa) & set(pb))
+        diff = sum(int(np.sum(pa[s] != pb[s])) for s in common)
+        total = sum(pa[s].size for s in common)
+        lines.append(f"{curve}: {diff} of {total} trials differ")
+    print("\n".join(lines))
+    (RESULTS / "analysis").mkdir(exist_ok=True)
+    (RESULTS / "analysis" / f"identical_{a}_{b}.txt").write_text("\n".join(lines) + "\n")
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--worst", action="store_true")
+    ap.add_argument("--identical", help="a,b: compare two labels trial by trial and stop")
     ap.add_argument("--ref", default="v3")
     ap.add_argument("--labels", default="")
     ap.add_argument("--plots", action="store_true")
     a = ap.parse_args()
+    if a.identical:
+        identical(*a.identical.split(","))
+        return
+    if a.worst:
+        worst(a.ref, [x for x in a.labels.split(",") if x])
+        return
     analyse(a.ref, [x for x in a.labels.split(",") if x], a.plots)
 
 
