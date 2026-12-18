@@ -34,6 +34,8 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
+from ofdm_link.runtime.gc_tuning import settle_after_startup
+
 from .engine import (
     _ATTACH_TIMEOUT_S,
     _DETACH_TIMEOUT_S,
@@ -414,6 +416,8 @@ class NodeSpec:
     lock_timeout_s: float = 1.0
     # Receive feed batching (--rx-min-feed-samples, --rx-max-merge-wait-ms).
     receive_feed: ReceiveFeed = ReceiveFeed()
+    # --rx-inline-decode-samples (MessageReceiver inline_decode_max_samples); 0 = off.
+    rx_inline_decode_samples: int = 0
 
 
 def la_context(spec: NodeSpec, sample_rate: float):
@@ -622,6 +626,7 @@ def _node_main(profile, spec: NodeSpec, ui_fps, decode_workers, aggregation, cpu
         decode_workers=decode_workers,
         control_handler=controller,
         own_seed_range=tuple(spec.seed_range),
+        inline_decode_max_samples=spec.rx_inline_decode_samples,
     )
     egress = EgressForwarder(*spec.egress)
     observer = controller
@@ -773,6 +778,8 @@ def _node_main(profile, spec: NodeSpec, ui_fps, decode_workers, aggregation, cpu
             },
         )
 
+    # Everything long-lived exists now: out of the collector's full passes.
+    settle_after_startup()
     try:
         # _serve applies an opt-in --realtime request (ofdm_link.runtime.realtime)
         # to every thread started above, and to the radio's after each attach.

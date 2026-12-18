@@ -56,6 +56,13 @@ UHD_MIN_TX_GAIN_DB = 0.0
 UHD_MAX_TX_GAIN_DB = 89.75
 UHD_MAX_RX_GAIN_DB = 76.0
 DEFAULT_DECODE_WORKERS = 3
+# --rx-inline-decode-samples: the longest burst segment (samples) the receive thread decodes
+# itself while the decode workers are idle; 0 = never.  4096 at 10 MS/s takes a control burst
+# and a datagram of up to ~150 B at MCS 8 or ~900 B at MCS 17: about 1-2 ms on the receive
+# thread on a PC, against about 4.6 ms (median) for the round trip through a worker
+# (W2, 2026-12-18, UDP node at 300 bursts/s).
+DEFAULT_RX_INLINE_DECODE_SAMPLES = 4096
+MAX_RX_INLINE_DECODE_SAMPLES = 1_000_000
 DEFAULT_LINK_ADAPTATION = "olla"
 DEFAULT_REPORTER = "default"
 ISM_BAND_HZ = (2_400_000_000.0, 2_483_500_000.0)
@@ -214,6 +221,13 @@ def _snr_fft_advance(value: str) -> int:
     return parsed
 
 
+def _inline_samples(value: str) -> int:
+    parsed = int(value)
+    if not 0 <= parsed <= MAX_RX_INLINE_DECODE_SAMPLES:
+        raise argparse.ArgumentTypeError(f"must be 0 to {MAX_RX_INLINE_DECODE_SAMPLES}")
+    return parsed
+
+
 def _duty(value: str) -> float:
     parsed = float(value)
     if not 0.05 <= parsed <= 1.0:
@@ -326,6 +340,12 @@ def build_parser() -> argparse.ArgumentParser:
                             "acceleration.decode_workers in the configuration, else "
                             f"{DEFAULT_DECODE_WORKERS})"))
     options.add_receive_feed_arguments(node)
+    node.add_argument("--rx-inline-decode-samples", type=_inline_samples,
+                      default=DEFAULT_RX_INLINE_DECODE_SAMPLES, metavar="N",
+                      help=("with decode workers: a burst of at most N samples is decoded on the "
+                            "receive thread when no burst is with the workers, which saves the "
+                            "round trip to them; 0 = always the workers "
+                            f"(default {DEFAULT_RX_INLINE_DECODE_SAMPLES})"))
     node.add_argument("--snr-db", type=float, default=None,
                       help="udp transport only: add AWGN at this SNR")
     node.add_argument("--snr-fft-advance", type=_snr_fft_advance, default=None, metavar="N",
