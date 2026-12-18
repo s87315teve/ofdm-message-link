@@ -137,16 +137,18 @@ def gb10_steps(d: Path, numerologies, rate=10e6, tone_hz=1e6):
         seg = x[: x.size // n * n].reshape(-1, n)
         return psd_blocks(seg), n
 
-    noise = {s["rx_gain"]: s["file"] for s in steps if s["tx_signal"] is None and s["label"].startswith("noise")}
+    noise = {(s["config"]["name"], s["rx_gain"]): s["file"] for s in steps
+             if s["tx_signal"] is None and "noise" in s["label"]}
     out = []
     for s in steps:
         if s["tx_signal"] != "tone":
             continue
         P, n = psd_file(s["file"])
-        Poff = psd_file(noise[s["rx_gain"]])[0] if s["rx_gain"] in noise else None
+        key = (s["config"]["name"], s["rx_gain"])
+        Poff = psd_file(noise[key])[0] if key in noise else None
         f = np.fft.fftshift(np.fft.fftfreq(n, 1 / rate))
         r = analyse_psd(P, Poff, f, rate, tone_hz, numerologies)
-        r.update(label=s["label"], tx_gain=s["tx_gain"], rx_gain=s["rx_gain"], config=s["config"]["name"], peak=s["peak"])
+        r.update(label=s["label"], tx_gain=s["tx_gain"], rx_gain=s["rx_gain"], config=s["config"]["name"], peak=s["peak_envelope"])
         out.append(r)
     return out
 
