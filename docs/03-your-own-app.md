@@ -382,7 +382,7 @@ RX 端的 reporter 用同樣的方式寫與載入：`Class(context: ReporterCont
 | `on_rx_health(now_s, health: RxHealth)` | 每次 RX feed（一個 transport chunk，或併在一起的幾個短 chunk，至少 8192 samples） | overflow、header／FCS 失敗、clipping、decode backlog |
 | `due(now_s)` / `next_due_s(now_s)` | TX 準備下一個 burst 時 | 是否該回報；下一次何時該回報（閒置的 node 會在那時醒來送 control burst） |
 | `build(now_s)` | `due` 為真時 | 回傳 `FeedbackReport` 並結束這個量測窗 |
-| `on_transmitted(report_seq, device_time_s)`（選用，v2.4.0） | 帶這份 report 的 burst 在 TX source 的 `work()` 排好 `tx_time` 之後，由 TX thread 取走時（比 `send()` 晚幾 ms，見 [07-reference](07-reference.md)） | 這個 burst 的 preamble 第一個 sample 上天線的裝置時間（秒）：timed burst 的 `tx_time` 加上前面的零（`--tx-guard-us`，預設 250 µs）與 burst 自己的 `guard_pre_samples` |
+| `on_transmitted(report_seq, device_time_s)`（選用，v2.4.0） | 帶這份 report 的 burst 在 TX source 的 `work()` 排好 `tx_time` 之後，由 TX thread 取走時（比 `send()` 晚：queue 空時幾 ms，有積壓時再加上在 queue 裡等的時間，可到數十 ms；見 [07-reference](07-reference.md)） | 這個 burst 的 preamble 第一個 sample 上天線的裝置時間（秒）：timed burst 的 `tx_time` 加上前面的零（`--tx-guard-us`，預設 250 µs）與 burst 自己的 `guard_pre_samples` |
 | `on_clock_pair(host_before_s, device_s, host_after_s)`（選用，v2.4.0） | 每秒最多一次，和 `on_transmitted` 同一個時機（TX thread） | 發送端最近一次讀裝置時間（`get_time_now`，約每秒一次）前後的 `time.monotonic()`，和讀到的裝置時間 |
 
 兩個選用 hook 只有 UHD 會呼叫（udp、Pluto 沒有裝置時間，不呼叫），和其他 method 一樣在 controller 的 lock 裡，
