@@ -20,12 +20,13 @@ from __future__ import annotations
 import argparse
 import functools
 import json
+import math
 import queue
 import socket
 import sys
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Protocol
@@ -81,6 +82,12 @@ _SEND_STREAK_REPORT_S = 5.0
 # (max_wait / min_burst_interval, added per worker), so a gap of 1 s plus
 # that wait only happens when there was nothing to send in between.
 _SEND_STREAK_GAP_S = 1.0
+# While bursts sent through a sink with on-air reports (UHD) are on their way,
+# the worker looks for their reports at least this often, also while idle.
+_ON_AIR_POLL_S = 0.003
+# Bursts waiting for their on-air report; more means the sink lost track (its
+# report list overflowed), and the oldest are forgotten.
+_IN_FLIGHT_MAX = 1024
 _MODULATION_LABEL = {"QPSK": "QPSK", "QAM16": "16QAM", "QAM64": "64QAM"}
 
 
@@ -200,12 +207,16 @@ class BurstPolicy(Protocol):
     # when it returns None, the wait is sized at the transmitter's active entry.
     #
     # Optional (v2.4.0): ``on_air(burst, device_time_s, clock_pair)``, called
-    # right after ``on_sent`` when the transport has a device clock (UHD; the
-    # sink's ``last_send_device_time``).  ``device_time_s`` is the device time,
-    # in seconds, of the burst's first preamble sample (the sink's settle
-    # guard and the burst's own leading guard skipped); ``clock_pair`` is
-    # (host ``time.monotonic()`` before, device seconds, host after) around
-    # the device-clock read of that send.  Never called on udp or Pluto.
+    # after ``on_sent``, with the same burst object, once the transport has
+    # handed the burst to the radio and timed it (UHD: the sink's
+    # ``take_on_air``, a few ms later; bursts are reported in the order sent).
+    # ``device_time_s`` is the device time, in seconds, of the burst's first
+    # preamble sample (the sink's settle guard and the burst's own leading
+    # guard skipped); ``clock_pair`` is (host ``time.monotonic()`` before,
+    # device seconds, host after) of the device-clock read the sink's
+    # estimate stands on (a real read, about once a second).  A burst the
+    # transport dropped before handing it over (stop, detach) gets none.
+    # Never called on udp or Pluto.
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,7 +336,13 @@ class TransmitWorker:
         clock: Callable[[], float] = time.monotonic,
         policy: BurstPolicy | None = None,
         events: Callable[[str, dict], None] | None = None,
+        max_queue_wait_s: float | None = None,
     ) -> None:
+        if max_queue_wait_s is not None and not (
+            math.isfinite(max_queue_wait_s) and max_queue_wait_s > 0.0
+        ):
+            raise ValueError("max_queue_wait_s must be a finite positive number or None")
+        self._max_queue_wait_s = max_queue_wait_s
         self._transmitter = transmitter
         self._policy = policy
         self._events = events
@@ -364,6 +381,13 @@ class TransmitWorker:
         self.encode_failures = 0
         self.dropped_encode_datagrams = 0
         self._encode_dropped_now = 0
+        # On-air reports (sinks with ``take_on_air``): bursts by ticket until
+        # their report, and the sink the tickets belong to.
+        self._next_ticket = 0
+        self._in_flight: OrderedDict[int, OutgoingBurst] = OrderedDict()
+        self._on_air_sink = None
+        self.on_air_forgotten = 0
+        self.rejected_queue_wait = 0
 
     @property
     def pending(self) -> int:
@@ -420,8 +444,23 @@ class TransmitWorker:
             sink.stop()
 
     def submit(self, source: str, payload: bytes) -> bool:
+        """Queue one message; False (the caller counts it) when the queue is full.
+
+        With ``max_queue_wait_s`` also False while the oldest queued message has
+        waited longer than that: the worker is not keeping up, and a new message
+        would wait longer still (counted in ``rejected_queue_wait`` too).
+        """
+
+        now = self._clock()
+        cap = self._max_queue_wait_s
+        if cap is not None:
+            with self._queue.mutex:
+                oldest = self._queue.queue[0].submitted_at if self._queue.queue else None
+            if oldest is not None and now - oldest > cap:
+                self.rejected_queue_wait += 1
+                return False
         try:
-            self._queue.put_nowait(_Submitted(source, payload, self._clock()))
+            self._queue.put_nowait(_Submitted(source, payload, now))
             return True
         except queue.Full:
             return False
@@ -441,6 +480,7 @@ class TransmitWorker:
             except Exception as error:
                 self._event_flush_failed(error)
             sink = self.sink
+            self._poll_on_air(sink)
             if sink is None:
                 # Hold the queue rather than draining it into nothing.  Time
                 # without a radio is no failure: a new radio starts afresh.
@@ -470,8 +510,11 @@ class TransmitWorker:
                 # stamping after the push returned would add the whole
                 # interval as idle air after every long burst.
                 handed_at = self._clock()
+                ticket = None
+                if self._on_air_sink is sink:
+                    ticket, self._next_ticket = self._next_ticket, self._next_ticket + 1
                 try:
-                    accepted = self._send_when_there_is_room(sink, unsent.burst.samples)
+                    accepted = self._send_when_there_is_room(sink, unsent.burst.samples, ticket)
                 except Exception as error:
                     verdict = self._send_failed(sink, unsent, error, handed_at)
                     if verdict == "raise":
@@ -491,13 +534,19 @@ class TransmitWorker:
                 )
                 self._accepted_bursts += 1
                 self._streak = None
+                # Kept for on_air only: a policy without it gets none, and the
+                # sink's reports are still taken (and dropped) every iteration.
+                if ticket is not None and getattr(self._policy, "on_air", None) is not None:
+                    self._in_flight[ticket] = unsent.burst
+                    if len(self._in_flight) > _IN_FLIGHT_MAX:
+                        self._in_flight.popitem(last=False)
+                        self.on_air_forgotten += 1
                 self._last_burst_at = handed_at
                 self._plot_buffers.set_samples(unsent.burst.samples)
                 self._report(unsent, accepted_at)
                 if self._policy is not None:
                     self._policy_call("on_sent", None, self._policy.on_sent,
                                       unsent.burst, self._clock())
-                    self._tell_on_air(sink, unsent.burst)
             except Exception as error:  # surfaced in the window, never silent
                 text = f"{type(error).__name__}: {error}"
                 if self._encode_dropped_now:
@@ -669,16 +718,46 @@ class TransmitWorker:
             )
             return fallback
 
-    def _tell_on_air(self, sink, burst: OutgoingBurst) -> None:
-        """The policy's optional ``on_air``: when the burst's preamble goes on the air."""
+    def _poll_on_air(self, sink) -> None:
+        """Hand the sink's on-air reports to the policy's optional ``on_air``.
 
+        Tickets belong to one sink: when the radio changes, the old one's last
+        reports are taken (a stopped sink still has those it handed over) and the
+        rest forgotten (dropped before they were handed over: no report).
+        """
+
+        if sink is not self._on_air_sink:
+            if self._on_air_sink is not None:
+                self._dispatch_on_air(self._on_air_sink)
+            self._in_flight.clear()
+            self._on_air_sink = sink if callable(getattr(sink, "take_on_air", None)) else None
+            return
+        if sink is not None:
+            self._dispatch_on_air(sink)
+
+    def _dispatch_on_air(self, sink) -> None:
+        try:
+            reports = sink.take_on_air()
+        except Exception as error:
+            self._report_error("on_air", f"take_on_air: {type(error).__name__}: {error}")
+            return
+        if not reports:
+            return
         on_air = getattr(self._policy, "on_air", None)
-        sink_time = getattr(sink, "last_send_device_time", None)
-        if on_air is None or sink_time is None:
+        if on_air is None:
             return
         profile = self._transmitter.profile
-        device_time_s = sink_time + profile.guard_pre_samples / float(profile.sample_rate)
-        self._policy_call("on_air", None, on_air, burst, device_time_s, sink.last_clock_pair)
+        guard_s = profile.guard_pre_samples / float(profile.sample_rate)
+        pair = sink.clock_pair
+        for ticket, device_time_s in reports:
+            burst = self._in_flight.pop(ticket, None)
+            if burst is not None:
+                self._policy_call("on_air", None, on_air, burst, device_time_s + guard_s, pair)
+
+    def _poll_wait(self, wait: float) -> float:
+        """``wait``, or less while on-air reports are due."""
+
+        return min(wait, _ON_AIR_POLL_S) if self._in_flight else wait
 
     def _admit(self, pending: deque[_Pending], item: _Submitted) -> None:
         """Fragment one submitted message onto the end of ``pending``."""
@@ -735,8 +814,11 @@ class TransmitWorker:
             if remaining <= 0.0:
                 return
             try:
-                item = self._queue.get(timeout=remaining)
+                item = self._queue.get(timeout=self._poll_wait(remaining))
             except queue.Empty:
+                if self._in_flight:
+                    self._poll_on_air(self.sink)
+                    continue
                 return
             self._admit(pending, item)
 
@@ -849,7 +931,7 @@ class TransmitWorker:
             return _ERROR_BACKOFF_S
         wait = self._policy_call("idle_wait_s", None, self._policy.idle_wait_s, self._clock())
         # At least 1 ms, so a policy that stays due without a plan cannot spin.
-        return 0.1 if wait is None else min(0.1, max(0.001, float(wait)))
+        return self._poll_wait(0.1 if wait is None else min(0.1, max(0.001, float(wait))))
 
     def _encode_idle_control(self) -> _Encoded | None:
         """A control-only burst if the policy has one due while idle, else None."""
@@ -923,7 +1005,7 @@ class TransmitWorker:
             )
         )
 
-    def _send_when_there_is_room(self, sink, samples) -> bool:
+    def _send_when_there_is_room(self, sink, samples, ticket=None) -> bool:
         """Block this worker until the transport accepts the burst.
 
         The radio's queue is short by design, and a batch of messages fills it
@@ -934,10 +1016,11 @@ class TransmitWorker:
         """
 
         while not self._stop.is_set():
-            if sink.send(samples):
+            if (sink.send(samples) if ticket is None else sink.send(samples, ticket)):
                 return True
             if self.sink is not sink:
                 return False  # the radio was stopped underneath us
+            self._poll_on_air(sink)
             self._stop.wait(0.005)
         return False
 

@@ -1,9 +1,10 @@
 """set_tx_lead through a real node engine child, without a radio.
 
 The child runs ``_node_main`` exactly as node_app runs it.  Its sink is the
-real :class:`~ofdm_message_link.transport.UhdSampleSink` (``send`` and
-``set_tx_lead`` unchanged) on two stand-ins: a device clock that is the host's
-monotonic clock and a queue that keeps each burst's ``tx_time``.  The idle
+real :class:`~ofdm_message_link.transport.UhdSampleSink` (``send``, the
+hand-over queue and ``set_tx_lead`` unchanged) on the stand-ins of
+``tx_stand_in``: a device clock that is the host's monotonic clock and a radio
+thread that keeps each burst's ``tx_time``.  The idle
 node's own control bursts are what it sends.
 """
 
@@ -15,6 +16,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
+import tx_stand_in
 
 from ofdm_message_link import node_options
 from ofdm_message_link.link import build_phy_profile
@@ -36,46 +38,25 @@ RATE = 5_000_000.0
 GAP_S = 20e-6
 
 
-class _MonotonicDevice:
-    def __init__(self):
-        self.last = None
-
-    def get_time_now(self):
-        self.last = time.monotonic()
-        return self.last
-
-
-class _TimedQueue:
-    def __init__(self, device):
-        self.device = device
-        self.timed = []                 # (device time read by send, tx_time, end)
-        self.samples = 0
-
-    def enqueue(self, samples, start):
-        self.timed.append((self.device.last, start, start + samples.size / RATE))
-        self.samples += samples.size
-        return True
-
-    def snapshot(self):
-        return {"depth": 0, "samples_enqueued": self.samples}
-
-    def shutdown(self):
-        pass
-
-
 class StandInUhdSink(UhdSampleSink):
-    """The B210 sink with its flowgraph replaced; everything else is the real one."""
+    """The B210 sink on the stand-in device and radio thread (tx_stand_in); the
+    device clock is the host's monotonic clock.  Its snapshot adds each handed-over
+    burst as (device time just after the hand-over, tx_time, end)."""
 
     def start(self):
-        self._sink_block = _MonotonicDevice()
-        self._source_block = _TimedQueue(self._sink_block)
+        device = tx_stand_in.Device(at=time.monotonic())
+        tx_stand_in.start(self, device)
+        self._radio = tx_stand_in.Radio(self._queue, device)
+        self._radio.start()
 
     def stop(self):
-        pass
+        super().stop()
+        self._radio.stop()
 
     def snapshot(self):
         snapshot = super().snapshot()
-        snapshot["timed"] = list(self._source_block.timed)
+        snapshot["timed"] = [(h.device_at, h.start, h.start + h.size / RATE)
+                             for h in list(self._radio.handed) if h.start is not None]
         return snapshot
 
 
@@ -178,7 +159,8 @@ def test_the_child_times_the_bursts_after_a_change_with_the_new_lead():
         for previous, row in zip([None, *rows[:-1]], rows, strict=True):
             # timed with this lead, unless it waits behind the burst before it
             behind = previous is not None and row[1] == pytest.approx(previous[2] + GAP_S)
-            assert behind or _lead_of(row) == pytest.approx(lead, abs=1e-9)
+            # (row[0] is read just after the hand-over: up to a few ms late)
+            assert behind or _lead_of(row) == pytest.approx(lead, abs=0.003)
     starts = [row[1] for row in timed]
     pairs = zip(timed[:-1], timed[1:], strict=True)
     assert all(row[1] >= previous[2] + GAP_S - 1e-9 for previous, row in pairs)

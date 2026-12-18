@@ -600,104 +600,94 @@ def test_the_evidence_banner_never_claims_acceptance():
 # not transmit and are not RF evidence.
 
 
-@pytest.mark.gnuradio
-def test_tx_source_block_emits_one_length_tagged_run_per_burst():
-    gr = pytest.importorskip("gnuradio.gr")
-    blocks = pytest.importorskip("gnuradio.blocks")
-    pmt = pytest.importorskip("pmt")
+def _handoff_queue(capacity=8, lead=0.004, device_at=12.0):
+    """A hand-over queue whose device clock reads ``device_at`` now."""
 
-    from ofdm_link.radio.uhd import TX_LENGTH_TAG
+    from ofdm_message_link.tx_timing import AutoLead, ClockRead, HandoffQueue, TxTiming
+
+    timing = TxTiming(5_000_000.0, AutoLead(lead), gap_s=20e-6)
+    now = time.monotonic()
+    timing.observe_read(ClockRead(now, device_at, now))
+    return HandoffQueue(capacity, timing)
+
+
+def _tx_source(queue, gr, *, buffer=None, min_items=None):
     from ofdm_message_link.transport import _build_tx_source_block
 
-    source = _build_tx_source_block(8)()
-    first = np.exp(1j * np.linspace(0, 6.0, 300)).astype(np.complex64)
-    second = np.exp(1j * np.linspace(0, 3.0, 150)).astype(np.complex64)
-    assert source.enqueue(first) is True
-    assert source.enqueue(second) is True
-
-    collected = blocks.vector_sink_c()
-    tags = blocks.tag_debug(gr.sizeof_gr_complex, "tags")
-    tags.set_save_all(True)
-    # Keep the tags, not the block's own printout: it lands after pytest's summary.
-    tags.set_display(False)
-    top = gr.top_block("tx_source_block_test")
-    top.connect(source, collected)
-    top.connect(source, tags)
-    top.start()
-    time.sleep(0.5)
-    source.shutdown()
-    top.stop()
-    top.wait()
-
-    emitted = np.asarray(collected.data(), dtype=np.complex64)
-    assert emitted.size >= first.size + second.size
-    np.testing.assert_allclose(emitted[: first.size], first, rtol=1e-5, atol=1e-6)
-    np.testing.assert_allclose(
-        emitted[first.size : first.size + second.size], second, rtol=1e-5, atol=1e-6
-    )
-
-    lengths = [
-        (int(tag.offset), pmt.to_long(tag.value))
-        for tag in tags.current_tags()
-        if pmt.symbol_to_string(tag.key) == TX_LENGTH_TAG
-    ]
-    assert (0, first.size) in lengths
-    assert (first.size, second.size) in lengths
-    assert source.snapshot() == {
-        "capacity": 8,
-        "depth": 0,
-        "bursts_enqueued": 2,
-        "bursts_emitted": 2,
-        "samples_enqueued": first.size + second.size,
-        "samples_emitted": first.size + second.size,
-    }
+    source = _build_tx_source_block(queue)()
+    if buffer is not None:
+        source.set_min_output_buffer(buffer)
+    if min_items is not None:
+        source.set_min_noutput_items(min_items)
+    return source
 
 
 @pytest.mark.gnuradio
-def test_tx_source_block_times_each_scheduled_burst():
+def test_tx_source_block_emits_one_length_and_time_tagged_run_per_burst():
     gr = pytest.importorskip("gnuradio.gr")
     blocks = pytest.importorskip("gnuradio.blocks")
     pmt = pytest.importorskip("pmt")
 
     from ofdm_link.radio.uhd import TX_LENGTH_TAG, TX_TIME_TAG
-    from ofdm_message_link.transport import _build_tx_source_block
 
-    source = _build_tx_source_block(8)()
-    assert source.enqueue(np.ones(100, dtype=np.complex64), 12.25) is True
-    assert source.enqueue(np.ones(50, dtype=np.complex64)) is True
+    queue = _handoff_queue()
+    # As UhdSampleSink.start builds it: room for the longest burst in one call.
+    source = _tx_source(queue, gr, buffer=1 << 18, min_items=83_840)
+    first = np.exp(1j * np.linspace(0, 6.0, 80_000)).astype(np.complex64)
+    second = np.exp(1j * np.linspace(0, 3.0, 150)).astype(np.complex64)
+    sent_at = time.monotonic()
+    assert queue.enqueue(first, "a") is True
+    assert queue.enqueue(second, "b") is True
+
     collected = blocks.vector_sink_c()
-    top = gr.top_block("tx_source_time_test")
+    top = gr.top_block("tx_source_block_test")
     top.connect(source, collected)
     top.start()
     deadline = time.monotonic() + 2.0
-    while len(collected.data()) < 150 and time.monotonic() < deadline:
+    while len(collected.data()) < first.size + second.size and time.monotonic() < deadline:
         time.sleep(0.005)
-    source.shutdown()
+    queue.shutdown()
     top.stop()
     top.wait()
 
-    tags = {
-        (int(tag.offset), pmt.symbol_to_string(tag.key)): tag.value
-        for tag in collected.tags()
-    }
-    assert pmt.to_long(tags[(0, TX_LENGTH_TAG)]) == 100
-    timed = tags[(0, TX_TIME_TAG)]
-    assert pmt.to_uint64(pmt.tuple_ref(timed, 0)) == 12
-    assert pmt.to_double(pmt.tuple_ref(timed, 1)) == pytest.approx(0.25)
-    assert pmt.to_long(tags[(100, TX_LENGTH_TAG)]) == 50
-    assert (100, TX_TIME_TAG) not in tags
+    emitted = np.asarray(collected.data(), dtype=np.complex64)
+    assert emitted.size == first.size + second.size
+    np.testing.assert_allclose(emitted[: first.size], first, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(emitted[first.size :], second, rtol=1e-5, atol=1e-6)
+    tags = {(int(tag.offset), pmt.symbol_to_string(tag.key)): tag.value
+            for tag in collected.tags()}
+    assert set(tags) == {(0, TX_LENGTH_TAG), (0, TX_TIME_TAG),
+                         (first.size, TX_LENGTH_TAG), (first.size, TX_TIME_TAG)}
+    assert pmt.to_long(tags[(0, TX_LENGTH_TAG)]) == first.size
+    assert pmt.to_long(tags[(first.size, TX_LENGTH_TAG)]) == second.size
+
+    def seconds(value):
+        return pmt.to_uint64(pmt.tuple_ref(value, 0)) + pmt.to_double(pmt.tuple_ref(value, 1))
+
+    stamped = queue.take_stamped()
+    assert [ticket for ticket, *_ in stamped] == ["a", "b"]
+    t_first, t_second = seconds(tags[(0, TX_TIME_TAG)]), seconds(tags[(first.size, TX_TIME_TAG)])
+    assert (t_first, t_second) == (pytest.approx(stamped[0][1], abs=1e-9),
+                                   pytest.approx(stamped[1][1], abs=1e-9))
+    # The device clock read 12.0; the stamp is that clock at the hand-over plus
+    # the 4 ms lead; the second follows the first by its length and the gap.
+    at, read_at = stamped[0][3], queue.timing.clock.read.middle
+    assert at > sent_at
+    assert t_first == pytest.approx(12.0 + (at - read_at) + 0.004, abs=1e-9)
+    assert t_second == pytest.approx(t_first + first.size / 5e6 + 20e-6, abs=1e-9)
+    assert queue.snapshot()["bursts_emitted"] == 2
 
 
 @pytest.mark.gnuradio
-def test_tx_source_block_emits_a_burst_promptly_after_idle():
+def test_tx_source_block_emits_a_short_burst_promptly_after_idle():
     # A source whose work() returns 0 is parked by the scheduler for about
-    # 250 ms, which made OTA bursts leave in back-to-back clumps.
+    # 250 ms, which made OTA bursts leave in back-to-back clumps.  The minimum
+    # of 83 840 items per call must not hold a short burst back either.
     gr = pytest.importorskip("gnuradio.gr")
     blocks = pytest.importorskip("gnuradio.blocks")
 
-    from ofdm_message_link.transport import _build_tx_source_block
-
-    source = _build_tx_source_block(8)()
+    queue = _handoff_queue()
+    source = _tx_source(queue, gr, buffer=1 << 18, min_items=83_840)
     collected = blocks.vector_sink_c()
     top = gr.top_block("tx_source_idle_test")
     top.connect(source, collected)
@@ -708,29 +698,27 @@ def test_tx_source_block_emits_a_burst_promptly_after_idle():
             time.sleep(0.3)
             before = len(collected.data())
             started = time.monotonic()
-            assert source.enqueue(np.ones(64, dtype=np.complex64)) is True
+            assert queue.enqueue(np.ones(64, dtype=np.complex64)) is True
             while len(collected.data()) == before and time.monotonic() - started < 1.0:
-                time.sleep(0.001)
+                time.sleep(0.0002)
             latencies.append(time.monotonic() - started)
     finally:
         stop_started = time.monotonic()
-        source.shutdown()
+        queue.shutdown()
         top.stop()
         top.wait()
-    assert max(latencies) < 0.05
+    assert max(latencies) < 0.005
     assert time.monotonic() - stop_started < 1.0
 
 
 @pytest.mark.gnuradio
 def test_tx_source_block_refuses_to_grow_past_its_capacity():
-    from ofdm_message_link.transport import _build_tx_source_block
-
     pytest.importorskip("gnuradio.gr")
-    source = _build_tx_source_block(2)()
+    queue = _handoff_queue(capacity=2)
     samples = np.zeros(64, dtype=np.complex64)
-    assert source.enqueue(samples) is True
-    assert source.enqueue(samples) is True
-    assert source.enqueue(samples) is False
+    assert queue.enqueue(samples) is True
+    assert queue.enqueue(samples) is True
+    assert queue.enqueue(samples) is False
 
 
 @pytest.mark.gnuradio
@@ -2406,34 +2394,27 @@ def test_uhd_sink_never_schedules_timed_bursts_back_to_back():
     1470 bursts were late, with 20 us spacing none were.
     """
 
-    from types import SimpleNamespace
-
-    class Clock:
-        def get_time_now(self):
-            return 10.0
-
-    class Queue:
-        def __init__(self):
-            self.starts = []
-
-        def enqueue(self, samples, start):
-            self.starts.append((start, samples.size))
-            return True
+    import tx_stand_in
 
     rate = 5_000_000.0
     limits = transport.UhdSinkLimits()
-    sink = transport.UhdSampleSink(SimpleNamespace(sample_rate=rate), rf_enable=None)
-    sink._sink_block = Clock()
-    sink._source_block = Queue()
+    sink = tx_stand_in.sink(rate)
+    device = tx_stand_in.start(sink)
+    radio = tx_stand_in.Radio(sink._queue, device)
+    radio.pause_s = 0.02  # all three are queued before the first is handed over
+    radio.start()
+    try:
+        for _ in range(3):
+            assert sink.send(np.ones(20_000, dtype=np.complex64))
+        assert tx_stand_in.wait_for(lambda: len(radio.starts()) == 3)
+    finally:
+        sink.stop()
+        radio.stop()
 
-    for _ in range(3):
-        assert sink.send(np.ones(20_000, dtype=np.complex64))
-
-    (first, size), *rest = sink._source_block.starts
-    assert first == pytest.approx(10.0 + limits.tx_lead_seconds)
+    (first, size), *rest = radio.starts()
     previous_end = first + size / rate
     for start, size in rest:
-        assert start - previous_end == pytest.approx(limits.tx_burst_gap_seconds)
+        assert start - previous_end == pytest.approx(limits.tx_burst_gap_seconds, abs=1e-9)
         assert limits.tx_burst_gap_seconds >= 20e-6
         previous_end = start + size / rate
 

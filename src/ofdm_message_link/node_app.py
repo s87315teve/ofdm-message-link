@@ -553,6 +553,8 @@ def build_spec(args, setup: node_options.NodeSetup) -> NodeSpec:
         lock_timeout_s=float(getattr(args, "events_lock_timeout", 1.0)),
         receive_feed=setup.resolved.receive_feed,
         rx_inline_decode_samples=getattr(args, "rx_inline_decode_samples", 0),
+        tx_queue_max_wait_s=(None if getattr(args, "tx_queue_max_wait_ms", None) is None
+                             else args.tx_queue_max_wait_ms / 1e3),
     )
 
 
@@ -609,6 +611,10 @@ def uhd_factory(args, setup: node_options.NodeSetup, *, serial: str, tx_gain_db:
                            else args.tx_guard_us * 1e-6),
         tx_lead_s=(None if getattr(args, "tx_lead_ms", None) is None
                    else args.tx_lead_ms / 1e3),
+        tx_auto_lead_max_s=(None if getattr(args, "tx_auto_lead_ms", None) is None
+                            else args.tx_auto_lead_ms / 1e3),
+        tx_max_scheduled_s=(None if getattr(args, "tx_max_scheduled_ms", None) is None
+                            else args.tx_max_scheduled_ms / 1e3),
     )
     factory.settings()  # every B210 setting checked here (ValueError), before a child exists
     return factory

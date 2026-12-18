@@ -318,6 +318,19 @@ def build_parser() -> argparse.ArgumentParser:
                       help=("uhd: time each burst this far past the device clock, in "
                             "milliseconds (default: the sink's 50); any positive value, but too "
                             "short and UHD gets the burst late (dropped) or underflows"))
+    node.add_argument("--tx-auto-lead-ms", type=_tx_lead_ms, default=None, metavar="MS",
+                      help=("uhd: lengthen the TX lead after UHD reports a late burst or an "
+                            "underflow, up to MS, and step it back to --tx-lead-ms (the floor) "
+                            "after 5 s without one (default: off, the lead stays as set)"))
+    node.add_argument("--tx-max-scheduled-ms", type=_tx_lead_ms, default=None, metavar="MS",
+                      help=("uhd: refuse a burst while the timed air not yet over (from now to "
+                            "the end of the last burst handed to the radio, the lead included) "
+                            "plus the bursts waiting in the sink would pass MS; the transmit "
+                            "worker waits (default: off, only the 16-burst queue bounds it)"))
+    node.add_argument("--tx-queue-max-wait-ms", type=_tx_lead_ms, default=None, metavar="MS",
+                      help=("refuse a new message (counted as ingress_dropped_queue_full) while "
+                            "the oldest one in the transmit queue has waited longer than MS "
+                            "(default: off, only the 256-message queue bounds it)"))
     node.add_argument("--rx-kernel-buffers", type=_kernel_buffers, default=4, metavar="N",
                       help="libiio RX kernel buffers (default 4; 8 rides out longer USB stalls)")
     node.add_argument("--tx-duty-cap", type=_duty, default=0.7, metavar="D",
@@ -451,7 +464,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         for flag, value in (("--tx-lo-offset", args.tx_lo_offset),
                             ("--tx-analog-bw", args.tx_analog_bw),
                             ("--tx-guard-us", args.tx_guard_us),
-                            ("--tx-lead-ms", args.tx_lead_ms)):
+                            ("--tx-lead-ms", args.tx_lead_ms),
+                            ("--tx-auto-lead-ms", args.tx_auto_lead_ms),
+                            ("--tx-max-scheduled-ms", args.tx_max_scheduled_ms)):
             if value is not None:
                 parser.error(f"{flag} applies to --transport uhd only")
     else:
