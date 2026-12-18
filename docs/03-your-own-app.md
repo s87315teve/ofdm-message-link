@@ -382,14 +382,14 @@ RX 端的 reporter 用同樣的方式寫與載入：`Class(context: ReporterCont
 | `on_rx_health(now_s, health: RxHealth)` | 每次 RX feed（一個 transport chunk，或併在一起的幾個短 chunk，至少 8192 samples） | overflow、header／FCS 失敗、clipping、decode backlog |
 | `due(now_s)` / `next_due_s(now_s)` | TX 準備下一個 burst 時 | 是否該回報；下一次何時該回報（閒置的 node 會在那時醒來送 control burst） |
 | `build(now_s)` | `due` 為真時 | 回傳 `FeedbackReport` 並結束這個量測窗 |
-| `on_transmitted(report_seq, device_time_s)`（選用，v2.4.0） | 帶這份 report 的 burst 被 UHD 接受之後（TX thread） | 這個 burst 的 preamble 第一個 sample 上天線的裝置時間（秒）：timed burst 的 `tx_time` 加上前面的零（`--tx-guard-us`，預設 250 µs）與 burst 自己的 `guard_pre_samples` |
-| `on_clock_pair(host_before_s, device_s, host_after_s)`（選用，v2.4.0） | 每秒最多一次，在一個 burst 被 UHD 接受之後（TX thread） | 那次 send 讀裝置時間（`get_time_now`）前後的 `time.monotonic()`，和讀到的裝置時間 |
+| `on_transmitted(report_seq, device_time_s)`（選用，v2.4.0） | 帶這份 report 的 burst 在 TX source 的 `work()` 排好 `tx_time` 之後，由 TX thread 取走時（比 `send()` 晚幾 ms，見 [07-reference](07-reference.md)） | 這個 burst 的 preamble 第一個 sample 上天線的裝置時間（秒）：timed burst 的 `tx_time` 加上前面的零（`--tx-guard-us`，預設 250 µs）與 burst 自己的 `guard_pre_samples` |
+| `on_clock_pair(host_before_s, device_s, host_after_s)`（選用，v2.4.0） | 每秒最多一次，和 `on_transmitted` 同一個時機（TX thread） | 發送端最近一次讀裝置時間（`get_time_now`，約每秒一次）前後的 `time.monotonic()`，和讀到的裝置時間 |
 
 兩個選用 hook 只有 UHD 會呼叫（udp、Pluto 沒有裝置時間，不呼叫），和其他 method 一樣在 controller 的 lock 裡，
 要快、不能阻塞。裝置時間是 B210 自己的時鐘（這個程式不設定它，也不對到主機或 GNSS）；`node_app` 的 uhd
 transport 的 TX 與 RX 開的是同一台 B210（同一個 `--serial`），`on_transmitted`、`on_clock_pair` 與收到的
 `received_device_time_s` 都讀這台的裝置時鐘。兩個 node 的裝置時鐘各自走，彼此的差要靠雙向交換自己算。
-`on_clock_pair` 不另外讀 radio：它用發送端排每個 timed burst 時本來就讀的那一次。node 完全不發送時（沒有 burst）
+`on_clock_pair` 不另外讀 radio：它用發送端為了排 timed burst 本來就約每秒讀一次的那一次。node 完全不發送時（沒有 burst）
 就沒有 pair；閒置的 node 仍會每 `keepalive_ms` 送 control burst。Report 是 build 之後才送出，所以 `on_transmitted`
 一定在 `build` 之後；一份 report 若沒有送出（encode 或 send 失敗而丟掉），就不會有 `on_transmitted`。
 `on_transmitted` 給的是排定的 `tx_time`，不是量到的：radio 因為太晚而丟掉的 burst，peer 收不到，那份 report 就只是
