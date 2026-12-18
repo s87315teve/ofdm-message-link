@@ -779,3 +779,56 @@ def test_the_queue_wait_cap_reaches_the_child_spec():
     assert node_app.build_spec(args, setup).tx_queue_max_wait_s == 0.05
     plain = node_options.parse_args(["--node-id", "1"])
     assert node_app.build_spec(plain, node_options.resolve_node(plain)).tx_queue_max_wait_s is None
+
+
+# --------------------------------------------------------------------------
+# --tx-usb-tail-pad: no burst ends on a USB packet boundary
+# --------------------------------------------------------------------------
+
+
+def test_a_last_packet_on_a_usb_packet_boundary_gets_one_more_sample():
+    from ofdm_message_link import transport
+
+    spp = transport.b200_samples_per_packet("serial=x")
+    assert spp == 2040  # UHD 4.11 B200 send_frame_size 8176, 16-byte header, sc16
+    # 1020 samples: 16 + 4 * 1020 = 4096 bytes, four USB 3 packets, no short one.
+    assert transport.usb_tail_pad(2040 + 1020, spp) == 1
+    assert transport.usb_tail_pad(2040 + 1019, spp) == 0
+    assert transport.usb_tail_pad(2040 + 1021, spp) == 0
+    assert transport.usb_tail_pad(2 * 2040, spp) == 0  # 8176 bytes
+    for total in range(1, 3 * spp + 1):
+        padded = total + transport.usb_tail_pad(total, spp)
+        tail = padded % spp or spp
+        assert (16 + 4 * tail) % 512, total
+    assert transport.b200_samples_per_packet("serial=x,send_frame_size=4096") == 1020
+
+
+@pytest.mark.parametrize("pad", [True, False])
+def test_the_sink_pads_only_a_burst_ending_on_the_boundary(stand_in, pad):
+    from ofdm_message_link import transport
+
+    sink, radio = stand_in(transport.UhdSinkLimits(usb_tail_pad=pad))
+    guard = 1250  # 250 us at 5 MS/s
+    assert sink.send(np.ones(2040 + 1020 - guard, dtype=np.complex64))
+    assert sink.send(np.ones(2040 + 1000 - guard, dtype=np.complex64))
+    assert tx_stand_in.wait_for(lambda: len(radio.handed) == 2)
+    sizes = [len(burst.samples) for burst in radio.handed]
+    assert sizes == ([3061, 3040] if pad else [3060, 3040])
+    assert (radio.handed[0].samples[-1] == 0) == pad
+    snapshot = sink.snapshot()
+    assert (snapshot["usb_tail_pad"], snapshot["bursts_usb_tail_padded"]) == (pad, int(pad))
+
+
+def test_the_usb_tail_pad_option_reaches_the_sink():
+    from ofdm_message_link import transport
+
+    assert transport.UhdSinkLimits().usb_tail_pad is True
+    args = node_options.parse_args(_uhd_args("--tx-usb-tail-pad", "off", "--enable-rf",
+                                             "--acknowledgement", ACK))
+    setup = node_options.resolve_node(args)
+    factory = node_app.uhd_factory(args, setup, serial=args.serial,
+                                   tx_gain_db=args.tx_gain, rx_gain_db=args.rx_gain)
+    assert factory.sink_limits() == transport.UhdSinkLimits(usb_tail_pad=False)
+    with pytest.raises(SystemExit):
+        node_options.parse_args(["--node-id", "1", "--transport", "udp",
+                                 "--tx-usb-tail-pad", "on"])

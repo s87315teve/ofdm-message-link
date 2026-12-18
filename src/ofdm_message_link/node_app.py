@@ -615,6 +615,8 @@ def uhd_factory(args, setup: node_options.NodeSetup, *, serial: str, tx_gain_db:
                             else args.tx_auto_lead_ms / 1e3),
         tx_max_scheduled_s=(None if getattr(args, "tx_max_scheduled_ms", None) is None
                             else args.tx_max_scheduled_ms / 1e3),
+        tx_usb_tail_pad=(None if getattr(args, "tx_usb_tail_pad", None) is None
+                         else args.tx_usb_tail_pad == "on"),
     )
     factory.settings()  # every B210 setting checked here (ValueError), before a child exists
     return factory

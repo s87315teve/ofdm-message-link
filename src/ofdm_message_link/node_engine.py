@@ -289,6 +289,8 @@ class UhdDuplexFactory:
     tx_auto_lead_max_s: float | None = None
     # --tx-max-scheduled-ms: the sink's timed-air cap in seconds (None: none).
     tx_max_scheduled_s: float | None = None
+    # --tx-usb-tail-pad on|off (None: the sink's default, on).
+    tx_usb_tail_pad: bool | None = None
 
     def sink_limits(self):
         """The sink's :class:`~.transport.UhdSinkLimits`, or None for its own defaults.
@@ -310,6 +312,8 @@ class UhdDuplexFactory:
             given["tx_auto_lead_max_seconds"] = self.tx_auto_lead_max_s
         if self.tx_max_scheduled_s is not None:
             given["max_scheduled_seconds"] = self.tx_max_scheduled_s
+        if self.tx_usb_tail_pad is not None:
+            given["usb_tail_pad"] = bool(self.tx_usb_tail_pad)
         return UhdSinkLimits(**given) if given else None
 
     def settings(self):

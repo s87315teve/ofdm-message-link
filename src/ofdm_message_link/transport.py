@@ -529,6 +529,9 @@ class UhdSinkLimits:
     # the last stamped burst, which includes the lead -- plus the bursts waiting
     # in the queue would pass this.  None: only queue_capacity bounds it.
     max_scheduled_seconds: float | None = None
+    # node_app --tx-usb-tail-pad: append one zero sample to a burst whose last
+    # USB packet would be a whole number of USB packets long (usb_tail_pad).
+    usb_tail_pad: bool = True
 
     def __post_init__(self) -> None:
         check_lead(self.tx_lead_seconds)
@@ -544,6 +547,47 @@ class UhdSinkLimits:
 # B210 sinks that are running; a receiver starting on the same process's radio
 # holds their stamping until each has read the device clock again.
 _RUNNING_SINKS: weakref.WeakSet[UhdSampleSink] = weakref.WeakSet()
+
+
+# The B2xx sends a burst as packets of at most SPP samples, each with a 16-byte
+# header (CHDR 8 bytes plus the 8-byte timestamp UHD puts on every fragment of a
+# timed burst: super_send_packet_handler.hpp), sc16 on the wire (4 bytes a
+# sample).  UHD 4.11 b200_impl.hpp: send_frame_size defaults to 8176 bytes, so
+# SPP = (8176 - 16) / 4 = 2040; device args may set another.  UHD submits each
+# packet as one libusb bulk transfer without LIBUSB_TRANSFER_ADD_ZERO_PACKET
+# (libusb1_zero_copy.cpp), so a last packet that is a whole number of USB packets
+# (1024 bytes on USB 3, 512 on USB 2: 1020 samples is 4096 bytes) ends with no
+# short packet: the B210 holds it until the next transfer arrives, and with a
+# gap before the next burst the radio runs dry there ('U'; GB10 B1 at 1500/s,
+# lead 2 ms: 100 underflows, 97 of the 117 bursts with that tail lost their
+# last subframe, about 0.1% of the others).  One more zero sample moves the
+# end off the boundary.
+_B200_SEND_FRAME_BYTES = 8176
+_B200_PACKET_HEADER_BYTES = 16
+_SC16_BYTES = 4
+_USB_PACKET_BYTES = 512  # USB 2; USB 3's 1024 is a multiple of it
+
+
+def b200_samples_per_packet(device_args: str | None) -> int:
+    """Samples per B2xx TX packet for these device args (their send_frame_size, if any)."""
+
+    frame = _B200_SEND_FRAME_BYTES
+    for part in (device_args or "").split(","):
+        key, _, value = part.partition("=")
+        if key.strip() == "send_frame_size":
+            try:
+                frame = int(float(value))
+            except ValueError:
+                pass
+    return max(1, (frame - _B200_PACKET_HEADER_BYTES) // _SC16_BYTES)
+
+
+def usb_tail_pad(total_samples: int, samples_per_packet: int) -> int:
+    """Zero samples to append so the burst's last USB transfer ends on a short packet."""
+
+    tail = total_samples % samples_per_packet or samples_per_packet
+    last_bytes = _B200_PACKET_HEADER_BYTES + _SC16_BYTES * tail
+    return 1 if total_samples and last_bytes % _USB_PACKET_BYTES == 0 else 0
 
 
 class UhdSampleSink:
@@ -597,6 +641,8 @@ class UhdSampleSink:
         )
         rate = float(settings.sample_rate)
         self._guard = int(round(self._limits.tx_settle_guard_seconds * rate))
+        self._spp = b200_samples_per_packet(getattr(settings, "device_args", ""))
+        self._tail_padded = 0
         self._timing = TxTiming(rate, self._auto, gap_s=self._limits.tx_burst_gap_seconds)
         # Kept after stop: take_on_air still gives what was handed over before it.
         self._queue: HandoffQueue | None = None
@@ -655,7 +701,7 @@ class UhdSampleSink:
         from ofdm_link.phy.burst_v5 import V5_MAX_TRACKED_BURST_SAMPLES
 
         return min(self._limits.source_buffer_samples // 2,
-                   V5_MAX_TRACKED_BURST_SAMPLES + self._guard)
+                   V5_MAX_TRACKED_BURST_SAMPLES + self._guard + 1)  # + usb_tail_pad
 
     def _start_queue(self) -> None:
         """A fresh queue and schedule for this start (the stand-ins in tests call it too)."""
@@ -705,8 +751,15 @@ class UhdSampleSink:
         if self._source_block is None or queue is None or queue.stopping:
             raise TransportError("sink is not started")
         scaled = scale_to_peak(samples, self._peak_amplitude)
-        if self._guard:
-            scaled = np.concatenate((np.zeros(self._guard, dtype=np.complex64), scaled))
+        pad = (usb_tail_pad(self._guard + len(scaled), self._spp)
+               if self._limits.usb_tail_pad else 0)
+        if self._guard or pad:
+            parts = [scaled]
+            if self._guard:
+                parts.insert(0, np.zeros(self._guard, dtype=np.complex64))
+            if pad:
+                parts.append(np.zeros(pad, dtype=np.complex64))
+            scaled = np.concatenate(parts)
         host = time.monotonic()
         if self._timing.needs_read_after_hold or self._timing.clock.age(host) >= REFRESH_S:
             self._read_clock()
@@ -715,6 +768,7 @@ class UhdSampleSink:
             self._rejected_full += 1
             return False
         self._bursts_sent += 1
+        self._tail_padded += bool(pad)
         return True
 
     def take_on_air(self) -> list[tuple[object, float]]:
@@ -853,6 +907,8 @@ class UhdSampleSink:
             },
             "bursts_sent": self._bursts_sent,
             "bursts_rejected_queue_full": self._rejected_full,
+            "usb_tail_pad": self._limits.usb_tail_pad,
+            "bursts_usb_tail_padded": self._tail_padded,
             "max_scheduled_s": self._limits.max_scheduled_seconds,
             "tx_source": source,
             "tx_clock": {

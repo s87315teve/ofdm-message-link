@@ -327,6 +327,11 @@ def build_parser() -> argparse.ArgumentParser:
                             "the end of the last burst handed to the radio, the lead included) "
                             "plus the bursts waiting in the sink would pass MS; the transmit "
                             "worker waits (default: off, only the 16-burst queue bounds it)"))
+    node.add_argument("--tx-usb-tail-pad", choices=("on", "off"), default=None,
+                      help=("uhd: append one zero sample to a burst whose last USB packet "
+                            "would end on a USB packet boundary; without it the B210 holds "
+                            "that packet until the next burst's data and underflows when a "
+                            "gap comes first (default: on)"))
     node.add_argument("--tx-queue-max-wait-ms", type=_tx_lead_ms, default=None, metavar="MS",
                       help=("refuse a new message (counted as ingress_dropped_queue_full) while "
                             "the oldest one in the transmit queue has waited longer than MS "
@@ -466,7 +471,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                             ("--tx-guard-us", args.tx_guard_us),
                             ("--tx-lead-ms", args.tx_lead_ms),
                             ("--tx-auto-lead-ms", args.tx_auto_lead_ms),
-                            ("--tx-max-scheduled-ms", args.tx_max_scheduled_ms)):
+                            ("--tx-max-scheduled-ms", args.tx_max_scheduled_ms),
+                            ("--tx-usb-tail-pad", args.tx_usb_tail_pad)):
             if value is not None:
                 parser.error(f"{flag} applies to --transport uhd only")
     else:
