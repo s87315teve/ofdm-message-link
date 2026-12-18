@@ -73,7 +73,7 @@ def rx_side(burst, ref_payload_data: np.ndarray):
     return err.sum(axis=0), (np.abs(g * ref) ** 2).sum(axis=0)
 
 
-def analyse_capture(path: Path, a, cfg, bc, noise_k) -> dict:
+def analyse_capture(path: Path, a, cfg, bc, noise_k, hits=()) -> dict:
     fs = float(cfg.phy.sample_rate)
     x = load(path, fs, a.rx_fs, a.rx_off_hz)
     peak_iq = float(np.max(np.abs(np.concatenate([x.real, x.imag])))) if not a.rx_fs else None
@@ -88,8 +88,12 @@ def analyse_capture(path: Path, a, cfg, bc, noise_k) -> dict:
     rx_sig = np.zeros(48)
     lines = []
     data_cols = np.searchsorted(genie.ACTIVE, genie.DATA)
+    skipped = 0
     for b in bursts:
         ref = common.reencode(b, bc)
+        if any(s < b.burst_start + ref.size and e > b.burst_start for s, e in hits):
+            skipped += 1             # a foreign signal hit this burst (gb10_capture.py hit_segments)
+            continue
         acq = b.diagnostics.acquisition
         try:
             r = genie.analyse_burst(x, ref, b.burst_start, acq.normalized_cfo, tx_peak=a.tx_peak)
@@ -143,13 +147,16 @@ def analyse_capture(path: Path, a, cfg, bc, noise_k) -> dict:
         "rx_evm": {"err": rx_err.tolist(), "sig": rx_sig.tolist()},
         "noise": noise_k.tolist() if noise_k is not None else None,
         "bursts": lines,
+        "skipped_foreign": skipped,
     }
     return out
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("captures", nargs="+")
+    ap.add_argument("captures", nargs="*")
+    ap.add_argument("--steps", default=None,
+                    help="a gb10_capture.py folder: every OFDM step there, each with the TX-off recording its steps.jsonl names")
     ap.add_argument("--out", required=True)
     ap.add_argument("--overlay", action="append", default=[])
     ap.add_argument("--mcs", type=int, default=17)
@@ -164,12 +171,38 @@ def main() -> int:
     fs = float(cfg.phy.sample_rate)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    noise_k = None
-    if a.noise:
-        noise_k = genie.noise_per_carrier(load(Path(a.noise), fs, a.rx_fs, a.rx_off_hz).astype(np.complex128))
+    jobs = [(Path(c), a.noise, []) for c in a.captures]
+    uplink = []
+    if a.steps:
+        d = Path(a.steps)
+        for line in (d / "steps.jsonl").read_text().splitlines():
+            st = json.loads(line)
+            if st.get("tx_signal") == "ofdm" and st.get("usable", True):
+                jobs.append((d / st["file"], str(d / st["noise_file"]) if st.get("noise_file") else None,
+                             st.get("hit_segments", [])))
+            elif st.get("tx_signal") == "ofdm_uplink" and st.get("usable", True):
+                uplink.append((st, d))
+    noise_cache = {}
+
+    def noise_for(path):
+        if path is None:
+            return None
+        if path not in noise_cache:
+            noise_cache[path] = genie.noise_per_carrier(load(Path(path), fs, a.rx_fs, a.rx_off_hz).astype(np.complex128))
+        return noise_cache[path]
+
+    for st, d in uplink:
+        # own uplink at another frequency: nothing to decode; the noise rise per carrier over the TX-off recording
+        on = genie.noise_per_carrier(load(d / st["file"], fs, 0, 0).astype(np.complex128))
+        off = genie.noise_per_carrier(load(d / st["noise_file"], fs, 0, 0).astype(np.complex128))
+        rise = 10 * np.log10(on / off)
+        res = {"file": st["file"], "noise_file": st["noise_file"], "tx_gain": st["tx_gain"], "rx_gain": st["rx_gain"],
+               "carriers": genie.ACTIVE.tolist(), "rise_db": rise.tolist(), "rise_db_mean": float(10 * np.log10(np.mean(on) / np.mean(off)))}
+        (out / f"{d.name}_{Path(st['file']).stem}_uplink.json").write_text(json.dumps(res))
+        print(f"{d.name}_{Path(st['file']).stem}: own uplink TX {st['tx_gain']}: noise rise {res['rise_db_mean']:+.2f} dB "
+              f"(max carrier {rise.max():+.2f})", flush=True)
     with common.rf_shared_lock() as lock:
-        for cap in a.captures:
-            path = Path(cap)
+        for path, noise_path, hits in jobs:
             name = f"{path.parent.name}_{path.stem}"
             dest = out / f"{name}.json"
             if dest.exists() and not a.force:
@@ -177,7 +210,8 @@ def main() -> int:
                 continue
             common.yield_to_rf(lock)
             t0 = time.time()
-            res = analyse_capture(path, a, cfg, bc, noise_k)
+            res = analyse_capture(path, a, cfg, bc, noise_for(noise_path), hits)
+            res["noise_file"] = noise_path
             res["overlays"] = a.overlay
             res["rx_fs"], res["rx_off_hz"] = a.rx_fs, a.rx_off_hz
             dest.write_text(json.dumps(res))
