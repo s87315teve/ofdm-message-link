@@ -329,6 +329,9 @@ class SegmentDecodePool:
     _closing = False
     _unfinished_at_close = 0
     _manager: threading.Thread | None = None
+    # Off unless __init__ is given inline_max_samples.
+    _inline_max_samples = 0
+    _inline_decoded = 0
 
     def __init__(
         self,
