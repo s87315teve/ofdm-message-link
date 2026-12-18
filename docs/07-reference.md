@@ -512,7 +512,7 @@ process 默默分流。
 | `--channel` / `--antenna` | `uhd`：RX 的前端（0 = RF A，1 = RF B，預設 1；TX 用另一個）與 RX port（`TX/RX` 預設，或 `RX2`）；TX 一律 `TX/RX` |
 | `--tx-lo-offset HZ` / `--tx-analog-bw HZ` | `uhd`：TX LO 離載波的距離（預設 8e6，`tune_request`；0 = 不偏移）與 TX analog filter。沒有偏移時 TX 的 LO 洩漏落在對方 RX 中心約 2.4 kHz，淹沒 acquisition。其他 transport 給這兩個會被拒絕。TX filter 的預設值依 sample rate 與 LO offset 計算（見下表）；給 `--tx-analog-bw 25e6` 就是 v2.0 以前的設定 |
 | `--tx-guard-us US` | `uhd`（v2.1.1 起）：每個 burst 前送的零值保護段，讓前端 key-up 後穩定，單位 µs（0–20000）。**不給時是 sink 自己的 250 µs，和 v2.1.0 完全相同。** 每個 burst 會多佔這段 air time（1000 µs 比 250 µs 多 0.75 ms）。桌上兩台 B210（2026-11-12）：一台閒置後第一個 burst 有 key-up 暫態，1000 µs 讓那個方向的 preamble SNR 中位數高約 12 dB，1300/s 時 air time 約從 77 % 升到 88 %。是否改成預設還沒決定。其他 transport 給這個會被拒絕 |
-| `--tx-lead-ms MS` | `uhd`（v2.4.0 之後）：每個 burst 的 `tx_time` 排在讀到的裝置時間之後多少，單位 ms，任何有限的正數（沒有下限）。**不給時是 sink 自己的 50 ms，和之前完全相同。** queue 空的時候，這段就是一個 burst 被 sink 接受到上空中的主要等待：桌上兩台 B210 的單向延遲 54–60 ms 裡約 50 ms 是它。每個 burst 前的零值保護段（`--tx-guard-us`）在 `tx_time` 之後送，所以 preamble 在 lead 加上保護段之後上天線；queue 裡已有 burst 時，下一個排在前一個結束後 20 µs，和 lead 無關。太短時第一批 sample 到 radio 已經過了 `tx_time`（UHD 回報 late，`tx_late`，那個 burst 被丟掉），或 burst 開始後其餘的 sample 跟不上（underflow，`tx_underflow`）；多短還安全要在桌上量（看 `uhd_faults`）。其他 transport 給這個會被拒絕；不能從 profile／overlay 設。`--events` 的 `start` 行記下用的值（`tx_lead_s`）。執行中可以用 control socket 的 `set_tx_lead` 改（見下面 Control socket） |
+| `--tx-lead-ms MS` | `uhd`（v2.4.0 起）：每個 burst 的 `tx_time` 排在讀到的裝置時間之後多少，單位 ms，任何有限的正數（沒有下限）。**不給時是 sink 自己的 50 ms，和之前完全相同。** queue 空的時候，這段就是一個 burst 被 sink 接受到上空中的主要等待：桌上兩台 B210 的單向延遲 54–60 ms 裡約 50 ms 是它。每個 burst 前的零值保護段（`--tx-guard-us`）在 `tx_time` 之後送，所以 preamble 在 lead 加上保護段之後上天線；queue 裡已有 burst 時，下一個排在前一個結束後 20 µs，和 lead 無關。太短時第一批 sample 到 radio 已經過了 `tx_time`（UHD 回報 late，`tx_late`，那個 burst 被丟掉），或 burst 開始後其餘的 sample 跟不上（underflow，`tx_underflow`）；多短還安全要在桌上量（看 `uhd_faults`）。其他 transport 給這個會被拒絕；不能從 profile／overlay 設。`--events` 的 `start` 行記下用的值（`tx_lead_s`）。執行中可以用 control socket 的 `set_tx_lead` 改（見下面 Control socket） |
 | `--tx-freq` / `--rx-freq` | 覆寫 profile 的頻率；信號邊緣離開 2400–2483.5 MHz 時警告 |
 | `--tx-gain` / `--rx-gain` | Pluto／udp：TX −89.75–0 dB（衰減），預設 −89.75 / 15 dB。B210（`uhd`）：TX 0–89.75 dB、RX 0–76 dB，預設 0 / 30 dB；兩種尺度不能互用。`--gain` 會被拒絕（node 有兩個 gain） |
 | `--rx-analog-bw HZ` | AD9361 RX analog filter，預設 = sample rate |
@@ -562,7 +562,7 @@ process 默默分流。
 |---|---|
 | `{"cmd":"set_gain","dir":"tx","db":-20}` | 立即改 gain，回 `{"ok":true,"readback":-20.0}` |
 | `{"cmd":"set_mcs","mcs":12}` | 固定 MCS；`"mcs":null` 交回 LA |
-| `{"cmd":"set_tx_lead","ms":10,"source":"x"}` | 只有 `uhd`（v2.4.0 之後）：執行中改 TX lead（`--tx-lead-ms` 的值），回 `{"ok":true,"old_ms":20.0,"tx_lead_ms":10.0}`。規則與啟動時相同（有限的正數，ms）；不合規則、不是 `uhd`（udp／Pluto 沒有 lead）或 radio 沒在跑時回 `{"ok":false,"error":...}`，什麼都不變、鏈路照常。只影響之後交給 sink 的 burst：已在 queue 裡的照它原本的 `tx_time`；新的 burst 仍排在前一個結束後 20 µs 以後，所以改短不會插到已排的前面或重疊，改長會留空檔。`source`（選填，最多 64 字）寫進 `tx_lead` 事件。stats log 的 `tx.transport.tx_lead_s` 是現在用的值，每次改動另寫 `tx_lead_changes`（`old_s`、`new_s`、`source`、`t`），`--events` 寫一行 `tx_lead`。node 重啟或 radio 重新 attach 後回到啟動時的值 |
+| `{"cmd":"set_tx_lead","ms":10,"source":"x"}` | 只有 `uhd`（v2.4.0 起）：執行中改 TX lead（`--tx-lead-ms` 的值），回 `{"ok":true,"old_ms":20.0,"tx_lead_ms":10.0}`。規則與啟動時相同（有限的正數，ms）；不合規則、不是 `uhd`（udp／Pluto 沒有 lead）或 radio 沒在跑時回 `{"ok":false,"error":...}`，什麼都不變、鏈路照常。只影響之後交給 sink 的 burst：已在 queue 裡的照它原本的 `tx_time`；新的 burst 仍排在前一個結束後 20 µs 以後，所以改短不會插到已排的前面或重疊，改長會留空檔。`source`（選填，最多 64 字）寫進 `tx_lead` 事件。stats log 的 `tx.transport.tx_lead_s` 是現在用的值，每次改動另寫 `tx_lead_changes`（`old_s`、`new_s`、`source`、`t`），`--events` 寫一行 `tx_lead`。node 重啟或 radio 重新 attach 後回到啟動時的值 |
 | `{"cmd":"set_la","mode":"auto"}` | `auto` 或 `fixed`（凍結目前的 MCS） |
 | `{"cmd":"mark","text":"phase 2"}` | 同時寫入 stats log 與 LA log |
 | `{"cmd":"stats"}` / `{"cmd":"stop"}` | 最近一行 stats／停止 |
@@ -831,7 +831,7 @@ listener callback（見 `node_engine.ProcessNodeWorker`），或在自己的程�
 | `sent` | 發送端每個被 transport 接受的 burst（data 與 control-only 都寫；v2.3.0 起） | 見下面〈發送端〉 |
 | `tx_dropped` | 發送端丟掉的 burst：encode 失敗，或 send 失敗而不再重送（v2.3.0 起） | 見下面〈發送端〉 |
 | `mark` / `failed` | control socket 的 `mark`、引擎回報的錯誤 | `text` |
-| `tx_lead` | control socket 的 `set_tx_lead` 每次生效（v2.4.0 之後） | `old_s`、`new_s`（秒）、`source`；`mono` 是子 process 改的時間 |
+| `tx_lead` | control socket 的 `set_tx_lead` 每次生效（v2.4.0 起） | `old_s`、`new_s`（秒）、`source`；`mono` 是子 process 改的時間 |
 | `gap` | 子 process 到母 process 的事件 queue 滿了，掉了幾批 burst | `lost_batches`、`next_seq` |
 | `stop` | 關檔時 | 各種行的數量、`lost_batches`、`write_errors` |
 
