@@ -720,6 +720,66 @@ def test_the_started_sink_stops_at_once_in_an_open_run_and_sorts_uhds_reports(mo
     assert usrp.taken == SPP + 2 + 50 * MS
 
 
+@pytest.mark.gnuradio
+def test_a_saturated_run_stays_open_at_a_lead_of_20_ms(monkeypatch):
+    """usrp_sink frees its input only when UHD has taken all of a call: taking the whole
+    buffer in one, it left the source no room until it was too late to append."""
+
+    gr = pytest.importorskip("gnuradio.gr")
+    pmt = pytest.importorskip("pmt")
+    import ofdm_link.radio.uhd as uhd
+
+    held = 18 * SPP  # what the USB frames and the FPGA take ahead of the air
+
+    class Usrp(gr.sync_block):
+        def __init__(self):
+            super().__init__(name="usrp", in_sig=[np.complex64], out_sig=None)
+            self.message_port_register_out(pmt.intern("async_msgs"))
+            self.end, self.most = 0.0, 0
+
+        def get_time_now(self):
+            return time.monotonic()
+
+        def get_center_freq(self, chan=0):
+            return 2.42e9
+
+        def work(self, inputs, _outputs):
+            count, at = len(inputs[0]), self.nitems_read(0)
+            for tag in self.get_tags_in_window(0, 0, count):  # a call ends with a run
+                key = pmt.symbol_to_string(tag.key)
+                if key == "tx_eob":
+                    count = min(count, tag.offset - at + 1)
+                elif key == "tx_time" and tag.offset == at:
+                    self.end = sum(pmt.to_python(tag.value))
+                elif tag.offset > at:
+                    count = min(count, tag.offset - at)
+            self.end += count / RATE
+            self.most = max(self.most, count)
+            time.sleep(max(0.0, self.end - held / RATE - time.monotonic()))
+            return count
+
+    def saturated():
+        usrp = Usrp()
+        monkeypatch.setattr(uhd, "create_b210_sink", lambda settings, token: usrp)
+        sink = tx_stand_in.sink(RATE, tx_lead_seconds=0.02, keyed_runs=True)
+        sink.start()
+        burst, until = np.ones(2 * MS, dtype=np.complex64), time.monotonic() + 0.6
+        try:
+            while time.monotonic() < until:
+                if not sink.send(burst):
+                    time.sleep(0.0005)
+            return sink.snapshot()["tx_runs"], usrp.most
+        finally:
+            sink.stop()
+
+    for _ in range(3):  # a busy host may cut a run by itself
+        runs, most = saturated()
+        assert most <= 8 * SPP
+        if runs["runs"] <= 2:
+            break
+    assert runs["runs"] <= 2 and runs["bursts_appended"] > 250  # 0.6 s are 300 bursts
+
+
 def test_keyed_runs_are_off_unless_asked_for():
     assert UhdSinkLimits().keyed_runs is False
     assert tx_stand_in.sink(RATE).snapshot()["tx_runs"]["keyed_runs"] is False

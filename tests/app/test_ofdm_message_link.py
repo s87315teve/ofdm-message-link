@@ -631,7 +631,7 @@ def test_tx_source_block_tags_the_start_time_and_end_of_each_run(keyed):
 
     queue = _handoff_queue(keyed_runs=keyed)
     # As UhdSampleSink.start builds it: room for the longest burst in one call.
-    source = _tx_source(queue, gr, buffer=1 << 18, min_items=83_840)
+    source = _tx_source(queue, gr, buffer=1 << 19, min_items=83_840)
     first = np.exp(1j * np.linspace(0, 6.0, 80_000)).astype(np.complex64)
     second = np.exp(1j * np.linspace(0, 3.0, 150)).astype(np.complex64)
     sent_at = time.monotonic()
@@ -693,7 +693,7 @@ def test_tx_source_block_emits_a_short_burst_promptly_after_idle():
     blocks = pytest.importorskip("gnuradio.blocks")
 
     queue = _handoff_queue()
-    source = _tx_source(queue, gr, buffer=1 << 18, min_items=83_840)
+    source = _tx_source(queue, gr, buffer=1 << 19, min_items=83_840)
     collected = blocks.vector_sink_c()
     top = gr.top_block("tx_source_idle_test")
     top.connect(source, collected)

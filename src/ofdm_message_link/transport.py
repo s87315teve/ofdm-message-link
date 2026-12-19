@@ -515,10 +515,13 @@ class UhdSinkLimits:
     # Items in the TX source's output buffer.  GNU Radio hands a source's work()
     # at most half its buffer, and while the sink drains it only what is free
     # (about 1k items measured); the block therefore also asks for at least the
-    # longest burst per call (set_min_noutput_items).  2**18 makes half of it
-    # 131072 items, more than the longest burst (80 000 samples,
-    # V5_MAX_TRACKED_BURST_SAMPLES, plus the settle guard: 3840 at 15.36 MS/s).
-    source_buffer_samples: int = 1 << 18
+    # longest burst per call (set_min_noutput_items): 80 000 samples
+    # (V5_MAX_TRACKED_BURST_SAMPLES) plus the settle guard, 3840 at 15.36 MS/s.
+    # That much must be free while the lead (and up to MAX_AHEAD_S more) waits in
+    # here, or the next burst comes too late to be appended to the run: 2**19 does
+    # for a lead of 20 ms at 15.36 MS/s.  How far ahead bursts are handed over,
+    # and so the air after a stop, is tx_timing's business, not this size's.
+    source_buffer_samples: int = 1 << 19
     # node_app --tx-auto-lead: lengthen the lead after UHD reports a late burst
     # (or an underflow), up to tx_auto_lead_max_seconds, and back toward
     # tx_lead_seconds after a clean spell (tx_timing.AutoLead).
@@ -692,6 +695,12 @@ class UhdSampleSink:
         # one underflowed mid-burst on air.
         self._source_block.set_min_output_buffer(self._limits.source_buffer_samples)
         self._source_block.set_min_noutput_items(self._min_noutput_items())
+        # usrp_sink sends all it is given before any of it is free again, and the
+        # bursts of a keyed run have no tag between them to end a call: without a
+        # limit it took the whole buffer, and the source got room for the next
+        # burst when it was too late to append it.  Whole packets, so that the
+        # packets of a burst are the same as in one send.
+        self._sink_block.set_max_noutput_items(8 * self._spp)
         self._top = gr.top_block("ofdm_message_link_tx")
         self._top.connect(self._source_block, self._sink_block)
         self._top.msg_connect(

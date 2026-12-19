@@ -8,7 +8,7 @@
 
 - B210 TX：burst 的 `tx_time` 在 GNU Radio TX source 的 `work()` 把它交給 `usrp_sink` 時才決定（推算的裝置時間加上 lead，不早於前一個 burst 結束後 20 µs），不再在 `send()` 時讀 `get_time_now`；裝置時間約每秒讀一次，中間用主機時間推算（`tx_timing.py`）。`--tx-lead-ms` 的預設仍是 50 ms。
 - B210 TX：`work()` 最多提前 lead 加 10 ms 交出 burst，其餘留在 sink 的 queue；停止時 queue 裡還沒交出的 burst 直接丟掉（`tx_source.bursts_dropped_at_stop`）。
-- B210 TX：TX source 的 buffer（`UhdSinkLimits.source_buffer_samples`）預設從 65536 改成 262144 samples，並設 `set_min_noutput_items`，讓一個 burst 在一次 `work()` 交完。
+- B210 TX：TX source 的 buffer（`UhdSinkLimits.source_buffer_samples`）預設從 65536 改成 524288 samples，並設 `set_min_noutput_items`，讓一個 burst 在一次 `work()` 交完；`usrp_sink` 一次最多拿 8 個滿封包（`set_max_noutput_items`，16320 samples），送完就釋放空間。lead 20 ms 飽和時 TX source 才來得及排下一個 burst（兩種 `--tx-keyed-runs` 都是）。
 - 有 burst 在途、policy 又有 `on_air` 時，transmit worker 每 3 ms 醒一次去取 on_air 回報。
 - B210 TX：接收端啟動時暫停排時間，等到啟動後的一次裝置時間讀數才繼續。
 - B210 TX：BurstPolicy 的 `on_air`（reporter 的 `on_transmitted`）在 `work()` 排好時間之後才回報，比以前晚；每個回報配到它自己的 burst。給的仍是排定的時間。
