@@ -42,6 +42,7 @@ SIDES = ("pc", "gb10")
 WHO = {"pc": "PC", "gb10": "GB10"}
 CARRIER_TO_SAMPLE_DB = 10 * math.log10(52 / 64)
 BOOT = 300
+DIP = 0.88                              # of the burst's median gain: -1.1 dB
 ADDED = np.arange(-5.5, 8.1, 1.0)       # dB from two_host_iq.OLD_10: the SNRs that noise is added for
 
 
@@ -258,7 +259,7 @@ def decode(folder: Path, label: str, procs: int, reps: int) -> None:
 
 def dips(folder: Path, label: str) -> None:
     """Bursts of the highest-gain recordings during which the receiver's gain fell (a strong signal outside the 10 MHz):
-    amplitude against the known samples in 30 us windows.  No receiver is involved but for where the train starts."""
+    amplitude against the known samples, through the burst's own 12-tap channel, in 30 us windows.  No receiver is involved but for where the train starts."""
 
     import common
     import ofdm_link
@@ -273,20 +274,28 @@ def dips(folder: Path, label: str) -> None:
         step = next(s for s in steps(folder, r["side"]) if s["file"] == r["file"])
         train, bursts = sent[step["heard"][0]]
         x = common.load_int16_iq(folder / r["side"] / r["file"])
-        flags = []
+        flags, depth = [], []
         for at, one in _expected(x.size, r["shift"], bursts, train.size, step["hit_segments"]):
             size = one["length"] // 50 * 50
-            known = train[one["offset"]:one["offset"] + size].reshape(-1, 50)
-            best = max(range(-3, 4), key=lambda d: np.sum(np.abs(np.sum(x[at + d:at + d + size].reshape(-1, 50) * known.conj(), 1))))
-            part = np.sum(x[at + best:at + best + size].reshape(-1, 50) * known.conj(), 1)
-            turn = np.angle(np.sum(part[1:] * part[:-1].conj()))        # the clock difference
-            part = part * np.exp(-1j * turn * np.arange(part.size))
-            gain = np.abs(np.convolve(part, np.ones(6), "valid")) / np.convolve(np.sum(np.abs(known) ** 2, 1), np.ones(6), "valid")
-            flags.append(bool(gain.min() < 0.88 * np.median(gain)))
+            known = np.pad(train[one["offset"]:one["offset"] + size], 8)
+            head = known[8:1508].conj()             # the two sample clocks drift apart: some 10 samples a second
+            at += max(range(-40, 41), key=lambda d: abs(np.sum(x[at + d:at + d + 1500] * head)))
+            y = x[at:at + size]
+            part = np.sum((y * known[8:-8].conj()).reshape(-1, 50), 1)
+            turn = np.polyfit(np.arange(part.size), np.unwrap(np.angle(part)), 1, w=np.abs(part))[0]        # the clock difference
+            y = y * np.exp(-1j * turn / 50 * np.arange(size))
+            paths = np.stack([known[8 - d:8 - d + size] for d in range(-4, 8)], 1)
+            heard = paths @ np.linalg.lstsq(paths, y, rcond=None)[0]
+            ones = np.ones(6)
+            gain = np.abs(np.convolve(np.sum((y * heard.conj()).reshape(-1, 50), 1), ones, "valid"))
+            gain /= np.convolve(np.sum(np.abs(heard.reshape(-1, 50)) ** 2, 1), ones, "valid")
+            depth.append(float(gain.min() / np.median(gain)))
+            flags.append(depth[-1] < DIP)
         found[f"{r['side']}/{r['file']}"] = flags
         print(f"{r['side']:5} {r['label']:14} dipped {sum(flags)} of {len(flags)}; lost at the highest gain: "
               f"{sum(o == 'x' and f for o, f in zip(r['out'], flags))} dipped, "
-              f"{sum(o == 'x' and not f for o, f in zip(r['out'], flags))} others")
+              f"{sum(o == 'x' and not f for o, f in zip(r['out'], flags))} others; lowest / median gain, percentiles 1 10 50 90: "
+              + " ".join(f"{v:.2f}" for v in np.percentile(depth, (1, 10, 50, 90))))
     (folder / "analysis" / "dips.json").write_text(json.dumps(found))
 
 
@@ -369,13 +378,16 @@ def thresholds(folder: Path, labels: list[str]) -> None:
                                 + f" | {gain} | {'、'.join(f'{a}×{b}' for a, b in sizes)} |")
                     result.append({"table": key, "rx": side, "mcs": mcs, "target": target, "at": at, "gain": gain,
                                    "curves": {lab: [(p[0], p[1], float(p[2].mean())) for p in points[lab]] for lab in labels}})
-    gaps = []
-    for r in (r for r in result if r["table"] == "lowered"):
-        twin = next((q for q in result if q["table"] == "added_all" and (q["rx"], q["mcs"], q["target"]) == (r["rx"], r["mcs"], 0.1)), None)
-        gaps += [twin["at"][lab][0] - r["at"][lab][0] for lab in labels if twin and all(
-            v is not None and math.isfinite(v) for v in (twin["at"][lab][0], r["at"][lab][0]))]
-    if gaps:
-        text += ["", f"加噪和真的降 gain 的 10% 點（前導，每個 burst 都算）差：中位 {np.median(gaps):+.2f}、範圍 {min(gaps):+.2f} 到 {max(gaps):+.2f} dB，{len(gaps)} 條。"]
+    text.append("")
+    for side in SIDES:
+        gaps = []
+        for r in (r for r in result if r["table"] == "lowered" and r["rx"] == side):
+            twin = next((q for q in result if (q["table"], q["rx"], q["mcs"], q["target"]) == ("added_all", side, r["mcs"], 0.1)), None)
+            gaps += [twin["at"][lab][0] - r["at"][lab][0] for lab in labels if twin and all(
+                v is not None and math.isfinite(v) for v in (twin["at"][lab][0], r["at"][lab][0]))]
+        if gaps:
+            text.append(f"{WHO[side]} 收：10% 點（前導，每個 burst 都算）加噪減去真的降 gain，中位 {np.median(gaps):+.2f}、"
+                        f"範圍 {min(gaps):+.2f} 到 {max(gaps):+.2f} dB，{len(gaps)} 條。")
     (folder / "analysis" / "thresholds.json").write_text(json.dumps(result, indent=1))
     (folder / "analysis" / "thresholds.md").write_text("\n".join(text) + "\n")
     print("\n".join(text))
