@@ -1,0 +1,411 @@
+"""Do back-to-back bursts without an end of burst behave on a real B210?  See README.md.
+
+    probe.py --dry-run                                    the plan, and that everything imports
+    probe.py bench|soak|off --enable-rf --out DIR         on the radio's host
+    probe.py pc-kill --enable-rf --host USER@HOST ...     on the PC: kills on the host, watches from here
+    probe.py report DIR                                   verdict.json and the text
+
+``--simulate`` in place of ``--enable-rf`` goes the same way without opening any radio.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import fcntl
+import gc
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+sys.path[:0] = [str(HERE), str(REPO / "src")]
+
+import analysis  # noqa: E402
+import schedule as s  # noqa: E402
+
+HW_LOCK = "/tmp/ofdm_hw.lock"
+VEHICLE_SERIAL, PC_SERIAL = "3150380", "30FE782"
+PR_SET_PDEATHSIG = 1
+KILL_WATCH_S = 2.0  # the air after a SIGKILL, before anything touches the radio again
+CONFIRM_S = 1.3
+
+
+def emit(event: str, **more: object) -> None:
+    """One JSON line; a reader that is gone must not stop the clean-up."""
+
+    try:
+        print(json.dumps({"event": event, **more}, ensure_ascii=False), flush=True)
+    except OSError:
+        pass
+
+
+def die_with_parent(sig: int) -> None:
+    ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, sig)
+
+
+# ---------------------------------------------------------------- the child: the only process with the radio
+
+def open_bench(a: argparse.Namespace, tx_gain: float):
+    import radio
+
+    if a.simulate:
+        return radio.SimBench(tx_gain)
+    from ofdm_link.radio.uhd import RF_ENABLE_ACKNOWLEDGEMENT, acknowledge_rf_transmission
+
+    if not a.enable_rf:
+        raise SystemExit("--enable-rf is missing")
+    return radio.Bench(a.serial, tx_gain, a.rx_gain, acknowledge_rf_transmission(RF_ENABLE_ACKNOWLEDGEMENT))
+
+
+def follow(bench, until: int, marks: list[tuple[int, str]] = ()) -> None:
+    """Wait for a device sample, reading the device clock and saying when each mark has passed."""
+
+    marks, read_at = list(marks), time.monotonic()
+    while (now := bench.now() * s.FS) < until:
+        while marks and now >= marks[0][0]:
+            emit(marks.pop(0)[1])
+        if time.monotonic() - read_at > 0.5:
+            bench.read_clock()
+            read_at = time.monotonic()
+        time.sleep(0.002)
+
+
+def known_off_db(a: argparse.Namespace) -> float:
+    """The LO level of a surely closed amplifier, if this folder's bench measured it."""
+
+    try:
+        return json.loads((a.out / "bench.json").read_text())["lo_references_db"]["off"]["median"]
+    except (OSError, ValueError, KeyError):
+        return -999.0
+
+
+def child(a: argparse.Namespace) -> int:
+    die_with_parent(signal.SIGKILL)
+    if Path(f"/proc/{os.getppid()}/comm").read_text().strip() != "timeout":
+        print("refused: not under its timer", file=sys.stderr)
+        return 2
+    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+    def leave(*_: object) -> None:
+        for sig in signals:  # timeout sends it twice; the second must not cut close() short
+            signal.signal(sig, signal.SIG_IGN)
+        sys.exit(3)
+
+    for sig in signals:
+        signal.signal(sig, leave)
+    if a.cpus and not a.simulate:
+        os.sched_setaffinity(0, {c for part in a.cpus.split(",") for low, _, high in [part.partition("-")]
+                                 for c in range(int(low), int(high or low) + 1)})
+    emit("opening", pid=os.getpid(), item=a.item)
+    gc.disable()
+    bench = open_bench(a, 0.0 if a.item == "off" else s.TX_GAIN_DB)
+    try:
+        bench.start()
+        now = round(bench.now() * s.FS)
+        idle = (now + s.FS // 5, now + s.FS * 7 // 10)
+        first = now + s.FS
+        if a.item == "off":
+            bench.keep.append((now, first))
+            follow(bench, first)
+        elif a.item == "kill":
+            pieces, block = s.chain_schedule(first, s.KILL_SIGNAL_MAX_S, s.KILL_ZEROS_S)
+            bench.send(pieces)
+            emit("idle")
+            follow(bench, block.end + s.FS // 10, [(first, "zeros"), (block.bursts[0], "signal")])
+        elif a.item == "soak":
+            pieces, block = s.chain_schedule(first, a.soak_s)
+            bench.keep += [(now, first + s.FS // 10), (block.end - s.FS // 5, block.end + s.FS // 10)]
+            bench.send(pieces)
+            follow(bench, block.end + s.FS // 2)  # gr-uhd asks for events every 0.2 s
+        else:
+            pieces, blocks = s.bench_schedule(first, a.repeats)
+            bench.keep.append((now, blocks[-1].end + s.PERIOD))
+            bench.send(pieces)
+            follow(bench, blocks[-1].end + s.FS // 2)
+    finally:
+        bench.close()
+    emit("closed")
+    if a.item == "kill":
+        return 0
+    if a.item == "off":
+        x = bench.read(idle[0], s.FS // 50)
+        level, floor = (None, None) if x is None else analysis.carrier_db(x, s.LO_RX_HZ)
+        quiet = x is not None and level <= max(floor + 6, known_off_db(a) + analysis.NEAR_DB)
+        emit("off-level", lo_db=level, floor_db=floor, quiet=quiet)
+        return 0 if quiet else 4
+    if a.item == "soak":
+        found = analysis.soak(bench.read, block, idle, bench.faults(), bench.margins_ms())
+    else:
+        found = analysis.bench(bench.read, blocks, idle, bench.faults())
+        found["handed_over_before_air_ms"] = bench.margins_ms()
+    found["settings"] = {"tx_hz": s.TX_HZ, "tx_gain_db": s.TX_GAIN_DB, "rx_hz": s.RX_HZ, "rx_gain_db": a.rx_gain,
+                         "rate": s.FS, "simulated": a.simulate}
+    a.out.mkdir(parents=True, exist_ok=True)
+    (a.out / f"{a.item}.json").write_text(json.dumps(found, ensure_ascii=False, indent=1) + "\n")
+    for point in ("a", "b_closed", "b_starved", "c", "d"):
+        if point in found:
+            emit(point, **found[point])
+    return 0
+
+
+# ---------------------------------------------------------------- the parent: lock, timer, clean-up
+
+class Stop(Exception):
+    pass
+
+
+def supervise(a: argparse.Namespace, item: str, lock) -> int:
+    """Run one child under its own SIGKILL timer; its lines go to our stdout.  Its exit code."""
+
+    words = ["timeout", "-k", "3", "-s", "KILL", str(s.TIMER_S[item]), sys.executable, str(HERE / "probe.py"),
+             "_child", item, "--serial", a.serial, "--rx-gain", f"{a.rx_gain:g}", "--cpus", a.cpus,
+             "--out", str(a.out), "--soak-s", f"{a.soak_s:g}", "--repeats", str(a.repeats),
+             "--simulate" if a.simulate else "--enable-rf"]
+    proc = subprocess.Popen(words, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+                            pass_fds=(lock.fileno(),), preexec_fn=lambda: die_with_parent(signal.SIGTERM))
+    pid, kill_at = None, None
+    lines: list[dict] = []
+
+    def read() -> None:
+        for line in proc.stdout:
+            try:
+                lines.append(json.loads(line))
+            except ValueError:
+                print(line, end="", file=sys.stderr)  # UHD's own words
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    seen = 0
+    try:
+        while reader.is_alive() or seen < len(lines):
+            while seen < len(lines):
+                event = lines[seen]
+                seen += 1
+                emit(**event)
+                if event["event"] == "opening":
+                    pid = event["pid"]
+                if item == "kill" and event["event"] == "signal":
+                    kill_at = time.monotonic() + s.KILL_SIGNAL_S
+            if kill_at is not None and time.monotonic() >= kill_at and proc.poll() is None:
+                os.kill(pid, signal.SIGKILL)
+                emit("killed", pid=pid)
+                kill_at = None
+            if a.stopping.is_set():
+                raise Stop
+            time.sleep(0.005)
+        return proc.wait()
+    except Stop:
+        proc.send_signal(signal.SIGTERM)  # timeout passes it on, and SIGKILL 3 s later
+        raise
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.wait(6)
+            except subprocess.TimeoutExpired:
+                os.kill(pid or proc.pid, signal.SIGKILL)
+                proc.wait(5)
+
+
+def switch_off(a: argparse.Namespace, lock) -> bool:
+    """Open the radio at TX gain 0, send one zero sample with an end of burst, and look for a carrier."""
+
+    emit("off_start")
+    a.stopping.clear()  # a second Ctrl-C does not skip this
+    try:
+        code = supervise(a, "off", lock)
+    except Stop:
+        code = -1
+    emit("off_done", ok=code == 0)
+    if code != 0:
+        print("!! 沒有確認發射已關掉：拔掉這台 USRP 的 USB 線", file=sys.stderr, flush=True)
+    return code == 0
+
+
+def take_lock():
+    lock = open(HW_LOCK, "a")  # noqa: SIM115 (held until the process ends)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit(f"{HW_LOCK} is held: this host's USRP is in use") from None
+    return lock
+
+
+def watch_for_stop(a: argparse.Namespace) -> None:
+    a.stopping = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: a.stopping.set())
+    if a.stop_on_eof:  # over ssh: the connection is gone
+
+        def wait() -> None:
+            while os.read(0, 4096):  # not sys.stdin: its lock would be held at exit
+                pass
+            a.stopping.set()
+
+        threading.Thread(target=wait, daemon=True).start()
+
+
+def run_item(a: argparse.Namespace) -> int:
+    watch_for_stop(a)
+    lock = take_lock()
+    if a.item == "off":
+        return 0 if switch_off(a, lock) else 1
+    code = None
+    try:
+        code = supervise(a, a.item, lock)
+        if a.item == "kill" and code != 0:
+            a.stopping.wait(KILL_WATCH_S)
+    except Stop:
+        emit("stopped")
+    finally:
+        off = True
+        if a.item == "kill" or code != 0 or not amplifier_off(a):
+            off = switch_off(a, lock)
+            if a.item == "kill":
+                time.sleep(CONFIRM_S)
+    return 0 if off and (code == 0 or a.item == "kill") else 1
+
+
+def amplifier_off(a: argparse.Namespace) -> bool:
+    """Does the item's own measurement say the amplifier was off in the end?"""
+
+    found = json.loads((a.out / f"{a.item}.json").read_text())
+    if a.item == "soak":
+        return found.get("lo_after_db", 0.0) <= found.get("lo_idle_db", -999.0) + analysis.NEAR_DB
+    return found["b_closed"]["holds"] is True and found["b_starved"]["holds"] is True
+
+
+# ---------------------------------------------------------------- the PC: watch the kills
+
+def pc_kill(a: argparse.Namespace) -> int:
+    import numpy as np
+    import radio
+
+    watch_for_stop(a)
+    if a.simulate:
+        command = [sys.executable, str(HERE / "probe.py"), "kill", "--simulate", "--stop-on-eof"]
+        lock, observer = None, radio.SimObserver()
+    else:
+        lock = take_lock()
+        remote = [a.remote_python, "experiments/keyed_probe/probe.py", "kill", "--enable-rf", "--stop-on-eof"]
+        command = ["ssh", "-o", "BatchMode=yes", a.host, f"cd {shlex.quote(a.remote_repo)} && exec {shlex.join(remote)}"]
+        observer = radio.Observer(a.serial, a.rx_gain)
+    observer.start()
+    trials, a.out = [], a.out.resolve()
+    a.out.mkdir(parents=True, exist_ok=True)
+    for k in range(a.kills):
+        if a.stopping.is_set():
+            break
+        events: dict[str, float] = {}
+        proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                start_new_session=True)
+
+        def stop(proc=proc) -> None:  # closing its stdin stops the remote side; it still switches off
+            a.stopping.wait()
+            proc.stdin.close()
+
+        threading.Thread(target=stop, daemon=True).start()
+        for line in proc.stdout:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            events.setdefault(event["event"], time.monotonic())
+            observer.state = event["event"]
+            print(f"[{k + 1}/{a.kills}] {line}", end="", flush=True)
+        code = proc.wait()
+        times, rows = np.array(observer.times), np.array(observer.rows)
+        n = min(len(times), len(rows))
+        trial = {**analysis.kill_trial(times[:n], rows[:n], events), "exit_code": code}
+        trials.append(trial)
+        print(json.dumps(trial, ensure_ascii=False), flush=True)
+        np.savez_compressed(a.out / f"kill_{k + 1}.npz", times=times[:n].astype("f8"), rows=rows[:n],
+                            events=json.dumps(events))
+        del observer.times[:n], observer.rows[:n]
+        if trial["state"] != "off" or not trial.get("off_step_confirmed"):
+            print("停在這裡：這一次沒有確認關掉，後面的不做", flush=True)
+            break
+    observer.finish()
+    found = {"b_killed": analysis.kill_verdict(trials), "trials": trials, "observer": observer.info,
+             "observer_errors": len(observer.errors), "observer_peak_iq": round(observer.peak, 3)}
+    if len(trials) < a.kills and found["b_killed"]["holds"]:
+        found["b_killed"] = analysis.verdict(None, f"只做了 {len(trials)} 次，預定 {a.kills} 次")
+    (a.out / "kill.json").write_text(json.dumps(found, ensure_ascii=False, indent=1) + "\n")
+    del lock
+    return 0 if found["b_killed"]["holds"] else 1
+
+
+def report(a: argparse.Namespace) -> int:
+    found: dict = {}
+    for name in ("bench", "soak", "kill"):
+        if (path := a.out / f"{name}.json").exists():
+            found.update({k: v for k, v in json.loads(path.read_text()).items()
+                          if k in ("a", "b_closed", "b_starved", "b_killed", "c", "d")})
+    result, text = analysis.conclusion(found)
+    (a.out / "verdict.json").write_text(json.dumps(result, ensure_ascii=False, indent=1) + "\n")
+    (a.out / "verdict.txt").write_text(text + "\n")
+    print(text)
+    return 0
+
+
+def dry_run() -> int:
+    import radio  # noqa: F401
+    from gnuradio import gr, uhd  # noqa: F401
+    import uhd as python_uhd
+
+    import ofdm_message_link
+
+    print(s.plan())
+    print(f"imports fine: GNU Radio {gr.version()}, UHD {python_uhd.get_version_string()}, "
+          f"{Path(ofdm_message_link.__file__).parent}; no radio was opened")
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("item", nargs="?", choices=("bench", "soak", "kill", "off", "pc-kill", "report", "_child"))
+    p.add_argument("child_item", nargs="?", help=argparse.SUPPRESS)
+    p.add_argument("--dry-run", action="store_true", help="print the plan, import everything, open nothing")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--enable-rf", action="store_true", help="transmit (or, for pc-kill, let the host transmit)")
+    mode.add_argument("--simulate", action="store_true", help="a model in place of every radio")
+    p.add_argument("--out", type=Path, default=Path("runs/keyed_probe"))
+    p.add_argument("--serial", help=f"default {VEHICLE_SERIAL}; pc-kill {PC_SERIAL}")
+    p.add_argument("--rx-gain", type=float, default=s.RX_GAIN_DB, help="0 to 76; lower it if peak_iq is near 1")
+    p.add_argument("--cpus", default="5-9,15-19", help="of the process with the radio (the GB10's fast cores)")
+    p.add_argument("--soak-s", type=float, default=s.SOAK_S)
+    p.add_argument("--repeats", type=int, default=s.REPEATS)
+    p.add_argument("--kills", type=int, default=s.KILLS)
+    p.add_argument("--stop-on-eof", action="store_true", help="stop when stdin closes (over ssh)")
+    p.add_argument("--host", default="steve_gb10@192.168.0.201")
+    p.add_argument("--remote-repo", default="Desktop/ofdm-message-link-v3-keyed")
+    p.add_argument("--remote-python", default="/home/steve_gb10/Desktop/miniforge3/envs/ofdm-message-link/bin/python")
+    a = p.parse_args()
+    if a.dry_run:
+        return dry_run()
+    if a.item is None:
+        p.error("an item, or --dry-run")
+    if not (0 <= a.rx_gain <= 76 and 0 < a.soak_s <= s.SOAK_S and 0 < a.repeats <= s.REPEATS
+            and 0 < a.kills <= s.KILLS):
+        p.error("beyond the plan")
+    a.serial = a.serial or (PC_SERIAL if a.item == "pc-kill" else VEHICLE_SERIAL)
+    a.out = a.out.resolve()
+    if a.item == "report":
+        return report(a)
+    if not (a.enable_rf or a.simulate):
+        p.error("this transmits: --enable-rf, or --simulate")
+    if a.item == "_child":
+        a.item = a.child_item
+        return child(a)
+    return pc_kill(a) if a.item == "pc-kill" else run_item(a)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
