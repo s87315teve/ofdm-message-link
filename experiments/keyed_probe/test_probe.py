@@ -28,12 +28,20 @@ import schedule as s  # noqa: E402
 FIRST = 12_345_678_901
 
 
-def session(repeats=3, stuck_on=False, drop=None, faults=None, **render):
-    """A bench session through the model of the radio; ``drop``: pieces that arrive too late."""
+def session(repeats=3, stuck_on=False, drop=None, faults=None, weak=None, others=None, **render):
+    """A bench session through the model of the radio.
+
+    ``drop``: pieces that arrive too late; ``weak``: (run, burst) before which the amplifier goes off and
+    on again; ``others``: blocks -> somebody else's signals.
+    """
 
     pieces, blocks = s.bench_schedule(FIRST, repeats)
     sends = [(p.at + (30 * s.MS if drop and drop(p) else 0), p) for p in pieces]
     air = radio.fpga(sends, stuck_on)
+    if weak:
+        at = blocks[weak[0]].bursts[weak[1]]
+        air["on"] = [part for a, b in air["on"] for part in ([(a, at - 50), (at, b)] if a < at < b else [(a, b)])]
+    render["others"] = others(blocks) if others else ()
     counted = {k: air[k] for k in ("tx_underflow", "tx_time_error")} | (faults or {})
     return analysis.bench(lambda at, n: radio.render(air, at, n, **render), blocks,
                           (FIRST - s.FS // 5, FIRST - s.FS // 10), counted)
@@ -97,8 +105,36 @@ def test_half_way_is_not_off():
     assert analysis.amplifier(-100.0, -90.0, -101.0, -101.0) == "unclear"  # off reaches up to on
 
 
+def test_the_coupling_inside_the_chip_is_taken_away():
+    """As measured on 2026-12-19: idle reads -59 dB whatever the amplifier does; and 0.2 Hz off."""
+
+    chip = {"lo_on_db": -52.0, "lo_off_db": -90.0, "coupling_db": -59.0, "lo_hz": s.LO_RX_HZ + 0.2}
+    found = session(repeats=6, **chip)
+    assert found["lo_references_db"]["separation"] < 10 < found["lo_without_coupling_db"]["separation"]
+    assert found["b_closed"]["holds"] is found["b_starved"]["holds"] is True
+    assert session(stuck_on=True, **chip)["b_starved"]["holds"] is False
+
+
+def test_a_chained_burst_that_is_really_low_fails_a():
+    found = session(weak=(4, 1))
+    assert found["a"]["holds"] is False
+    assert [(o["run"], o["burst"], o["kind"]) for o in found["a_outliers"]] == [(4, 2, "low")]
+
+
+def test_somebody_elses_signal_is_counted_apart():
+    def in_a_head_and_in_a_steady_part(blocks):
+        return [(blocks[3].bursts[1] + 50, 400, -12.0), (blocks[7].bursts[2] + 12_000, 9_000, -14.0)]
+
+    found = session(others=in_a_head_and_in_a_steady_part)
+    assert [(o["run"], o["burst"], o["kind"]) for o in found["a_outliers"]] == [(3, 2, "disturbed"), (7, 3, "disturbed")]
+    assert all(abs(o["head_tone_db"]) < 3 for o in found["a_outliers"])
+    assert found["a"]["holds"] is True and "干擾 2 個" in found["a"]["why"]
+    crowded = session(others=lambda blocks: [(b.bursts[1] + 50, 400, -14.0) for b in blocks])
+    assert crowded["a"]["holds"] is None
+
+
 def test_references_too_close_together_are_unclear():
-    found = session(lo_off_db=-60.0)
+    found = session(lo_on_db=-93.0, lo_off_db=-150.0, coupling_db=-59.0)
     assert found["b_closed"]["holds"] is found["b_starved"]["holds"] is None
     assert "分不出來" in found["b_starved"]["why"]
 
@@ -137,12 +173,17 @@ def test_clipping_spoils_the_whole_session():
     assert session(repeats=1, noise_db=0.0)["a"]["holds"] is None
 
 
-def chain(drop_one=False):
+def test_soak_without_a_believable_count_is_not_judged():
+    assert chain(tx_burst_ack=0)["d"]["holds"] is None
+    assert chain(unknown=2)["d"]["holds"] is None
+
+
+def chain(drop_one=False, **counts):
     pieces, block = s.chain_schedule(FIRST, 0.1)
     sends = [(p.at + (40 * s.MS if drop_one and i == 20 else 0), p) for i, p in enumerate(pieces)]
     air = radio.fpga(sorted(sends, key=lambda q: q[0]) if not drop_one else sends)
     return analysis.soak(lambda at, n: radio.render(air, at, n), block, (FIRST - s.FS // 10, FIRST),
-                         {k: air[k] for k in ("tx_underflow", "tx_time_error")}, {})
+                         {k: air[k] for k in ("tx_underflow", "tx_time_error")} | {"tx_burst_ack": 1, "unknown": 0} | counts, {})
 
 
 def test_soak():
@@ -170,7 +211,7 @@ def test_kill():
     assert off["state"] == "off" and off["off_step_confirmed"] and off["lo_offset_khz"] == 14
     on = analysis.kill_trial(*kill_rows(after="on", confirm=False))
     assert on["state"] == "on" and not on["off_step_confirmed"]
-    assert analysis.kill_trial(*kill_rows(leak=5e-6))["state"] == "unclear"
+    assert analysis.kill_trial(*kill_rows(leak=1e-6))["state"] == "unclear"
     assert analysis.kill_verdict([off] * 5)["holds"] is True
     assert analysis.kill_verdict([off, on])["holds"] is False
     assert analysis.kill_verdict([])["holds"] is None
@@ -179,8 +220,80 @@ def test_kill():
 def test_kill_with_off_below_the_noise():
     for off in (0.0, 1 / 150, 1 / 400):  # nothing; about 10 dB above and 2 dB below the noise of a bin
         found = analysis.kill_trial(*kill_rows(off=off))
-        assert found["state"] == "off" and found["off_step_confirmed"] and found["separation_db"] > 30
+        assert found["state"] == "off" and found["off_step_confirmed"] and found["separation_db"] > 30, found
     assert analysis.kill_trial(*kill_rows(after="on", off=0.0))["state"] == "on"
+
+
+def dwell_rows(left_on=(), leak=1e-3, chip=0.0, missing=False, after="off"):
+    """Rows of a whole dwell session: 2.5 s before it, the runs 14.3 kHz off, 2.5 s after it."""
+
+    rng, k = np.random.default_rng(2), np.arange(s.MS)
+
+    def some(lo, tone):
+        x = lo * np.exp(2j * np.pi * (s.LO_RX_HZ + 14e3) / s.FS * k) + tone * np.exp(2j * np.pi * (s.TONE_RX_HZ + 14e3) / s.FS * k)
+        return np.array([analysis.spectrum_row(x + rng.normal(0, 1e-4, (2, s.MS)).T @ (1, 1j)) for _ in range(60)])
+
+    closed, idle, zeros, signal = some(0, 0), some(chip, 0), some(leak + chip, 0), some(leak + chip, 0.03)
+    blocks = s.dwell_schedule(0)[1]
+    which = np.zeros(2500 + 3000 + 21_500 + 2500, int)
+    which[2500 + 2000 :] = 1
+    for n, b in enumerate(blocks):
+        at = 5500 + b.start // s.MS
+        which[at : at + 200] = 2
+        which[at + 200 : at + 300] = 1 if missing and n == 3 else 3
+        if n in left_on:
+            which[at + 300 : at + 1050] = 2
+    if after == "on":
+        which[-2600:] = 3
+    which[-2500:] = which[-2500:] if after == "on" else 0
+    turn = np.exp(2j * np.pi * 0.3 * np.arange(len(which)))[:, None, None]  # 300 Hz beside the bin
+    rows = np.empty((len(which), *closed.shape[1:]), np.complex64)
+    for i, part in enumerate((closed, idle, zeros, signal)):
+        at = np.flatnonzero(which == i)
+        rows[at] = part[at % 60]
+    return rows * turn, 2500, len(which) - 2500
+
+
+CLOSERS = s.CLOSERS * s.DWELL_REPEATS
+STARVED = {"tx_underflow": 15}
+
+
+def test_dwell_seen_by_the_other_radio():
+    rows, began, ended = dwell_rows(chip=2e-5)
+    found = analysis.dwell(rows, began, CLOSERS, STARVED, 0)
+    assert found["b_closed"]["holds"] is found["b_starved"]["holds"] is True
+    assert found["lo_db"]["separation"] > 25 and len(found["trials"]) == 20
+    assert found["lo_db"]["device_open_idle"] > found["lo_db"]["device_closed"] + 3  # the open chip leaks: seen
+    assert analysis.silent_again(rows, began, ended)["ok"] is True
+    assert analysis.dwell(rows, began, CLOSERS, {"tx_underflow": 9}, 0)["b_starved"]["holds"] is None
+    assert analysis.dwell(rows, began, CLOSERS, STARVED, 1)["b_closed"]["holds"] is None  # samples lost
+
+
+def test_dwell_sees_an_amplifier_left_on():
+    rows, began, _ = dwell_rows(left_on=(5,))  # the second run of "starve"
+    found = analysis.dwell(rows, began, CLOSERS, STARVED, 0)
+    assert found["b_closed"]["holds"] is True and found["b_starved"]["holds"] is False
+    assert [n for n, t in enumerate(found["trials"]) if t["states"] != ["off", "off"]] == [5]
+
+
+def test_dwell_that_cannot_be_judged():
+    for rows, began, _ in (dwell_rows(leak=1e-6), dwell_rows(missing=True)):
+        found = analysis.dwell(rows, began, CLOSERS, STARVED, 0)
+        assert found["b_closed"]["holds"] is found["b_starved"]["holds"] is None
+
+
+def test_a_carrier_that_stays_is_not_silence():
+    rows, began, ended = dwell_rows(after="on")
+    assert analysis.silent_again(rows, began, ended)["ok"] is False
+    assert analysis.silent_again(np.tile(rows[:100], (80, 1, 1)), 2500, 5000)["ok"] is None  # nothing was ever heard
+
+
+def test_two_views_that_disagree_decide_nothing():
+    yes, no, unknown = (analysis.verdict(v, "x") for v in (True, False, None))
+    for other, own, holds in ((yes, yes, True), (yes, unknown, True), (yes, None, True), (no, no, False), (no, unknown, False),
+                              (yes, no, None), (no, yes, None), (unknown, yes, None)):
+        assert analysis.both_views(other, own)["holds"] is holds
+    assert analysis.both_views(None, yes) is None  # the other radio has not looked
 
 
 def soak_process(folder, **streams):
@@ -280,16 +393,20 @@ def test_everything_transmitted_is_inside_the_band():
     lo, image = s.TX_HZ + s.LO_OFFSET_HZ, s.TX_HZ + 2 * s.LO_OFFSET_HZ
     edges = [s.TX_HZ - s.FS / 2, image + s.FS / 2, lo - s.TX_BANDWIDTH_HZ / 2, lo + s.TX_BANDWIDTH_HZ / 2]
     assert 5_725e6 <= min(edges) and max(edges) <= 5_850e6
-    assert s.TX_GAIN_DB <= 70 and s.RX_GAIN_DB <= 76
+    assert s.TX_GAIN_DB <= 70 and max(s.DWELL_TX_GAINS_DB) <= 80 and s.RX_GAIN_DB <= 76
 
 
 def test_no_send_of_a_starved_run_can_be_held_back_by_usb():
-    pieces, _ = s.bench_schedule(0, 1)
+    for pieces, _ in (s.bench_schedule(0, 1), s.dwell_schedule(0, 1)):
+        check_tails(pieces)
+
+
+def check_tails(pieces):
     for i, piece in enumerate(pieces):
         if piece.play is not None and (i + 1 == len(pieces) or pieces[i + 1].sob or pieces[i + 1].eob):
             total = 0
             for p in reversed(pieces[: i + 1]):
                 total += len(p.samples)
                 assert not s._held_by_usb(total)
-                if p.timed:
+                if p.timed or total > s.AHEAD + s.BURST:
                     break

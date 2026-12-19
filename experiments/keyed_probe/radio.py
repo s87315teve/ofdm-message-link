@@ -148,7 +148,8 @@ class Bench(_Flow):
         self.readback = {
             "tx_gain_db": float(self._tx.get_gain(0)), "rx_gain_db": float(self._rx.get_gain(0)),
             "tx_antenna": str(self._tx.get_antenna(0)), "rx_antenna": str(self._rx.get_antenna(0)),
-            "tx_lo_offset_hz": float(tuned.actual_rf_freq) - s.TX_HZ}
+            "tx_lo_offset_hz": float(tuned.actual_rf_freq) - s.TX_HZ,
+            "lo_rx_hz": float(tuned.actual_rf_freq) - float(self._rx.get_center_freq(0))}
         wrong = readback_problems(self.readback, tx_gain, rx_gain)
         if wrong and tx_gain:  # at gain 0 (the off step) nothing is gained by refusing
             raise RuntimeError(f"nothing sent, the radio is not set as asked: {'; '.join(wrong)}")
@@ -193,6 +194,19 @@ class Bench(_Flow):
             for top in (self.top, self._rx_top):
                 top.stop()
                 top.wait()
+
+    def save(self, path) -> list[list[int]]:
+        """Everything kept, as int16 I and Q one after the other; [first device sample, samples] of each stretch."""
+
+        stretches: list[list[int]] = []
+        with open(path, "wb") as file:
+            for at, x in self.sink.chunks:
+                (x.view(np.float32) * 32767).round().astype("<i2").tofile(file)
+                if stretches and sum(stretches[-1]) == at:
+                    stretches[-1][1] += len(x)
+                else:
+                    stretches.append([at, len(x)])
+        return stretches
 
     def read(self, start: int, n: int) -> np.ndarray | None:
         out, got = np.empty(n, np.complex64), 0
@@ -250,8 +264,11 @@ def fpga(sends: list[tuple[int, s.Piece]], stuck_on: bool = False) -> dict:
 
 
 def render(air: dict, start: int, n: int, *, lo_on_db=-55.0, lo_off_db=-80.0, noise_db=-60.0,
-           dip_db=5.0, settle=600.0, delay=96) -> np.ndarray:
-    """What the receiver records of ``fpga``'s output: cold-start dip, LO leakage, noise."""
+           dip_db=5.0, settle=600.0, delay=96, coupling_db=-200.0, lo_hz=s.LO_RX_HZ, others=()) -> np.ndarray:
+    """What the receiver records of ``fpga``'s output: cold-start dip, LO leakage, noise.
+
+    ``coupling_db``: LO inside the chip, always there; ``others``: (start, samples, dB) of somebody else.
+    """
 
     t = np.arange(start, start + n)
     x, gain = np.zeros(n, complex), np.full(n, 10 ** (lo_off_db / 20))
@@ -266,15 +283,20 @@ def render(air: dict, start: int, n: int, *, lo_on_db=-55.0, lo_off_db=-80.0, no
         if i < j:
             x[i - start : j - start] = samples[i - at - delay : j - at - delay]
     x = x * up * np.exp(-2j * np.pi * (s.RX_HZ - s.TX_HZ) / s.FS * t)
-    x += gain * np.exp(2j * np.pi * s.LO_RX_HZ / s.FS * t)
-    noise = np.random.default_rng(start & 0xFFFFFFFF).normal(0, 10 ** (noise_db / 20) / 2**0.5, (2, n))
+    x += (gain * np.exp(2j) + 10 ** (coupling_db / 20)) * np.exp(2j * np.pi * (lo_hz * t / s.FS % 1.0))
+    rng = np.random.default_rng(start & 0xFFFFFFFF)
+    for at, length, level in others:
+        i, j = max(at - start, 0), min(at + length - start, n)
+        if i < j:
+            x[i:j] += rng.normal(0, 10 ** (level / 20) / 2**0.5, (2, j - i)).T @ (1, 1j)
+    noise = rng.normal(0, 10 ** (noise_db / 20) / 2**0.5, (2, n))
     return (x + noise[0] + 1j * noise[1]).astype(np.complex64)
 
 
 class SimBench(_Flow):
     """Same source block, same scheduler, a model instead of the radio."""
 
-    readback = {"simulated": True}
+    readback = {"simulated": True, "lo_rx_hz": s.LO_RX_HZ}
 
     def __init__(self, tx_gain: float) -> None:
         super().__init__()
@@ -334,7 +356,11 @@ class SimBench(_Flow):
         return self._air
 
     def faults(self) -> dict:
-        return {k: self.air[k] for k in ("tx_underflow", "tx_time_error")}
+        return {**{k: self.air[k] for k in ("tx_underflow", "tx_time_error")},
+                "tx_burst_ack": len(self.air["on"]) - self.air["tx_underflow"], "unknown": 0}
+
+    def save(self, path) -> list:
+        return []
 
     def read(self, start: int, n: int) -> np.ndarray:
         return render(self.air, start, n, lo_off_db=self._off_db)
@@ -415,10 +441,13 @@ class SimObserver(threading.Thread):
             x = lo * np.exp(2j * np.pi * (s.LO_RX_HZ + 13e3) / s.FS * k)
             x = x + tone * np.exp(2j * np.pi * (s.TONE_RX_HZ + 13e3) / s.FS * k)
             ready[lo, tone] = [spectrum_row(x + rng.normal(0, 1e-4, (2, s.MS)).T @ (1, 1j)) for _ in range(20)]
+        began, n = time.monotonic(), 0
         while not self._end.is_set():
             state = {"zeros": (1e-3, 0), "signal": (1e-3, 0.05)}.get(self.state, (3e-5, 0))
-            self.times.append(time.monotonic())
-            self.rows.append(ready[state][len(self.rows) % 20])
+            while n < (time.monotonic() - began) * 1e3:
+                self.times.append(time.monotonic())
+                self.rows.append(ready[state][n % 20])
+                n += 1
             time.sleep(0.001)
 
     finish = Observer.finish

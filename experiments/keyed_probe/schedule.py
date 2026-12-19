@@ -38,10 +38,15 @@ GUARDS = (0, GUARD)
 REPEATS = 25
 SOAK_S = 60.0
 KILLS = 5
+# dwell: one run of each closer, then a long silence, for the other radio to integrate over
+DWELL_REPEATS = 5
+DWELL_ZEROS, DWELL_SIGNAL, DWELL_PERIOD = 200 * MS, 100 * MS, 1050 * MS
+DWELL_LATE_CLOSE = 350 * MS
+DWELL_TX_GAINS_DB = (70.0, 80.0)  # 80 only if the other radio cannot tell on from off at 70
 KILL_IDLE_S, KILL_ZEROS_S, KILL_SIGNAL_S, KILL_SIGNAL_MAX_S = 1.0, 1.0, 1.0, 5.0
 
 # The SIGKILL timer of each child process, opening the radio (up to about 20 s) included.
-TIMER_S = {"bench": 60, "soak": 110, "kill": 45, "off": 40}
+TIMER_S = {"bench": 60, "dwell": 60, "soak": 110, "kill": 45, "off": 40}
 
 
 @dataclass(frozen=True)
@@ -121,6 +126,36 @@ def bench_schedule(first: int, repeats: int = REPEATS) -> tuple[list[Piece], lis
     return pieces, blocks
 
 
+def dwell_schedule(first: int, repeats: int = DWELL_REPEATS) -> tuple[list[Piece], list[Block]]:
+    """Every closer ``repeats`` times: zeros, signal, 3 ms of zeros, the closer, 0.7 s of nothing."""
+
+    pieces: list[Piece] = []
+    blocks: list[Block] = []
+    one, zeros = burst(), np.zeros(BURST, np.complex64)
+    for k, closer in enumerate(CLOSERS * repeats):
+        block = Block(first + k * DWELL_PERIOD, GUARD, closer)
+        pieces.append(Piece(block.start - AHEAD, np.zeros(GUARD, np.complex64), block.start, timed=True, sob=True))
+        at = block.start + GUARD
+        for i in range((DWELL_ZEROS + DWELL_SIGNAL) // BURST):
+            signal = i >= DWELL_ZEROS // BURST
+            if signal:
+                block.bursts.append(at + HEAD_ZEROS)
+            pieces.append(Piece(at - AHEAD, one if signal else zeros, at))
+            at += BURST
+        silent = SILENT
+        while any(_held_by_usb(silent + i * BURST) for i in range(AHEAD // BURST + 2)):
+            silent += 1
+        pieces.append(Piece(at - AHEAD, np.zeros(silent, np.complex64), at))
+        block.end = at + silent
+        last = np.zeros(1, np.complex64)
+        if closer == "eob":
+            pieces.append(Piece(block.end - LEAD, last, block.end, eob=True))
+        elif closer != "starve":
+            pieces.append(Piece(block.end + DWELL_LATE_CLOSE, last, sob=closer == "starve_sobeob", eob=True))
+        blocks.append(block)
+    return pieces, blocks
+
+
 def chain_schedule(
     first: int, signal_s: float, zeros_s: float = 0.0
 ) -> tuple[list[Piece], Block]:
@@ -147,8 +182,12 @@ def plan() -> str:
     runs = REPEATS * len(CLOSERS) * len(GUARDS) + 1
     keyed = runs * (3 * BURST + SILENT + GUARD / 2) / FS
     kill = KILL_ZEROS_S + KILL_SIGNAL_S
+    dwells = DWELL_REPEATS * len(CLOSERS)
+    dwell = dwells * (DWELL_ZEROS + DWELL_SIGNAL + SILENT) / FS
     rows = [
-        ("bench (a)(b)(c)", f"{runs} runs of about 9 ms, one per 30 ms", runs * PERIOD / FS, keyed, 1, "bench"),
+        ("bench (a)(c)", f"{runs} runs of about 9 ms, one per 30 ms", runs * PERIOD / FS, keyed, 1, "bench"),
+        ("dwell (b)", f"{dwells} runs of 0.3 s, one per 1.05 s; gain {DWELL_TX_GAINS_DB[1]:g} dB only if 70 is too weak",
+         dwells * DWELL_PERIOD / FS, dwell, 1, "dwell"),
         ("soak (d)", "one run, 2 ms bursts back to back", SOAK_S, SOAK_S, 1, "soak"),
         ("kill (b)", "zeros 1 s, signal 1 s, SIGKILL", kill, kill, KILLS, "kill"),
         ("off", "after every kill and any bad end: TX gain 0, one zero sample", 0.0, 0.0, KILLS, "off"),
@@ -156,7 +195,7 @@ def plan() -> str:
     lines = [
         f"TX {TX_HZ / 1e6:g} MHz, LO +{LO_OFFSET_HZ / 1e6:g} MHz, TX gain {TX_GAIN_DB:g} dB (off: 0), "
         f"{FS / 1e6:g} MS/s, tone {TONE_AMPLITUDE:g} of full scale; "
-        f"RX {RX_HZ / 1e6:g} MHz, gain {RX_GAIN_DB:g} dB",
+        f"RX {RX_HZ / 1e6:g} MHz, gain {RX_GAIN_DB:g} dB; the PC only receives",
         "| item | what | span s | keyed s | times | SIGKILL timer s |",
         "|---|---|---:|---:|---:|---:|",
     ]
