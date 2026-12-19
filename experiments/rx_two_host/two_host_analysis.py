@@ -206,7 +206,7 @@ def decode(folder: Path, label: str, procs: int) -> None:
 
     common.resolve([], 8)               # a bad configuration ends here, not in the pool (it would wait for ever)
     with mp.get_context("fork").Pool(procs) as pool:
-        rows = pool.map(_decode, jobs, chunksize=1)          # 4 processes: about 2 min
+        rows = pool.map(_decode, jobs, chunksize=1)
     out = folder / "analysis"
     out.mkdir(exist_ok=True)
     (out / f"thr_{label}.json").write_text(json.dumps({"receiver": ofdm_link.__file__, "rows": rows}, indent=1))
