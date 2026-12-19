@@ -45,6 +45,7 @@ import gb10_capture as gc  # noqa: E402
 RATE = 10e6
 TX_FREQS = (5766.5e6, 5816.5e6)         # uplink, downlink: LO +8 MHz, image and filter stay inside 5725-5850 MHz
 TX_BW = 29e6
+FREQ_TOL_HZ = 100.0                     # of the frequency read back, before anything is sent
 IDLE_S = 10.0
 SHORT_BODY = 943                        # one 900 B datagram, as rx_ab's short burst
 LINK_MCS = (8, 10, 12, 13, 14, 15, 16, 17)
@@ -144,8 +145,11 @@ class Host:
         lock = self.radio.tune(tx_freq, gc.LO_OFFSET, rx_freq, 0.0, TX_BW, RATE)
         if not (lock["tx_lo_locked"] and lock["rx_lo_locked"]):
             raise gc.Abort(f"LO not locked: {lock}")
+        device = self.radio.info()
+        if abs(device["tx_freq"] - tx_freq) > FREQ_TOL_HZ or abs(device["rx_freq"] - rx_freq) > FREQ_TOL_HZ:
+            raise gc.Abort(f"read back TX {device['tx_freq']}, RX {device['rx_freq']} Hz; asked for {tx_freq}, {rx_freq}")
         self.cfg = {"name": name, "tx_freq": tx_freq, "tx_lo_offset": gc.LO_OFFSET, "rx_freq": rx_freq, "rx_lo_offset": 0.0,
-                    **lock, "device": self.radio.info()}
+                    **lock, "device": device}
         return {}
 
     def record(self, label, kind, rx_gain, seconds, scene, settle_s=0.2) -> dict:
