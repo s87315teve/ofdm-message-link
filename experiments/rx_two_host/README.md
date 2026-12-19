@@ -8,7 +8,7 @@
 |---|---|
 | `two_host_iq.py` | 在 PC 跑，指揮兩台。`--plan` 列出每段的頻率、增益、秒數；`--dry-run` 用模擬無線電走完（GB10 那支經 SSH 在 GB10 跑，`--local` 兩支都在本機） |
 | `iq_host.py` | 兩台各一支，拿著 USRP，照 stdin 的 JSON 指令發射與錄音。不要單獨跑 |
-| `two_host_analysis.py` | `ceiling`（誤差預算與兩方向差異）、`decode`（用 `PYTHONPATH` 上的接收端解門檻錄音）、`thresholds`（10% 錯誤率的 SNR，前導與有效兩種刻度） |
+| `two_host_analysis.py` | `ceiling`（誤差預算與兩方向差異）、`decode`（用 `PYTHONPATH` 上的接收端解門檻錄音）、`dips`（錄音時接收增益掉落的 burst）、`thresholds`（10% 與 1% 錯誤率的 SNR：真的降增益的點，與最高增益錄音加已知雜訊的點） |
 
 錄音格式與 `rx_ceiling/gb10_capture.py` 相同（int16 I/Q、`steps.jsonl`），所以 `rx_ceiling/` 的分析與
 `rx_ab/gb10_ab.py`（設 `RX_AB_CAPTURES`、`RX_AB_RESULTS`）直接讀得到。

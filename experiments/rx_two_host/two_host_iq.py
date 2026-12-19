@@ -14,7 +14,8 @@ host itself on its second antenna.  Parts (``--parts``, in this order):
   oneway  only the PC sends (both receivers on 5816.5), then only the GB10 (both on 5766.5); a burst train and a tone.
   swap    as fdd with the two frequencies exchanged.
   thr     threshold recordings, frequencies as fdd, both ways at once: for each --mcs six TX gains whose SNR brackets
-          the 10 % point of the old and the new receiver, 900 B bursts, --bursts per point and direction.
+          the 10 % point of the old and the new receiver, 900 B bursts, --bursts per point and direction; then twice as
+          many at the highest gain, for the analysis to add known noise to.  --shift-db moves the six (another recording).
 
 Safety (PRISM experiments/lotus_pond/SAFETY.md): bench, no amplifier, TX <= 80 (checked again in ``iq_host.py``).  Each
 host's program runs under its own ``timeout -s KILL --max-seconds``, holds /tmp/ofdm_hw.lock, and stops when its stdin
@@ -56,9 +57,9 @@ RX, RX_SELF = 60, 54            # of the other host's signal; of its own
 PEAK = 0.7                      # of full scale: higher ends the ladder, or lowers the RX gain of a self recording
 STEP_S, SURVEY_S = 0.3, 1.0
 # Preamble SNR (dB) near which v2.4.0 loses 10 % of single 900 B bursts: between the flat simulated channel and the
-# 1-3 % points of 2026-12-14.  Only where to look; the new receiver needs 1.5-3 dB less.
+# 1-3 % points of 2026-12-14.  Only where to look; the new receiver needs 1.5-3.5 dB less.
 OLD_10 = {8: 3.0, 10: 6.5, 12: 10.5, 13: 13.0, 14: 14.5, 15: 15.5, 16: 18.5, 17: 19.5}
-OFFSETS = (3.5, 2.0, 0.5, -1.0, -2.5, -4.0)
+OFFSETS = (3.5, 1.5, 0.0, -1.5, -3.5, -5.5)
 BURST_S = {8: 1.96e-3, 10: 1.02e-3, 12: 0.70e-3, 13: 0.55e-3, 14: 0.49e-3, 15: 0.49e-3, 16: 0.39e-3, 17: 0.36e-3}
 GAP_S = 0.5e-3                  # between the bursts of a train (gb10_capture.ofdm_train)
 OVERHEAD_S = 0.45               # of a step beside the recording: settling 0.2 s, orders, writing the file
@@ -271,12 +272,15 @@ class Recording:
             self.snr = {s: (66, r["snr_est_db"]) for s, r in said.items()}
         for mcs in self.a.mcs:
             for offset in OFFSETS:
+                offset += self.a.shift_db
                 gains = {}
                 for receiver, (gain, snr) in self.snr.items():
                     want = gain + OLD_10[mcs] + offset - snr
                     gains[OTHER[receiver]] = min(max(round(4 * want) / 4, 20.0), self.top or self.a.max_tx)
                 self.tx({s: f"thr{mcs}" for s in SIDES}, gains)
                 self.record(f"T_thr{mcs}_{offset:+g}", "thr", {s: RX for s in SIDES}, thr_seconds(self.a, mcs))
+            self.tx({s: f"thr{mcs}" for s in SIDES}, {s: self.top or self.a.max_tx for s in SIDES})
+            self.record(f"T_thr{mcs}_top", "thr", {s: RX for s in SIDES}, 2 * thr_seconds(self.a, mcs))
 
     def run(self) -> None:
         for part in PARTS:
@@ -300,8 +304,9 @@ def plan(a) -> str:
             "oneway": (f"PC alone 5816.5, then GB10 alone 5766.5 MHz, TX {ladder[-1]}, RX {RX} (its own {RX_SELF}); train, tone",
                        4 * step, 2 * step),
             "swap": (f"PC 5766.5 and GB10 5816.5 MHz at once, TX {ladder[-1]}, RX {RX}", step, step),
-            "thr": (f"as fdd, MCS {', '.join(map(str, a.mcs))}, {len(OFFSETS)} TX gains each (about TX 49-74, from the measured SNR), RX {RX}, "
-                    f"{a.bursts} bursts of 900 B each", sum(len(OFFSETS) * (thr_seconds(a, m) + OVERHEAD_S) for m in a.mcs), step)}
+            "thr": (f"as fdd, MCS {', '.join(map(str, a.mcs))}, {len(OFFSETS)} TX gains each (from the measured SNR; shift {a.shift_db:+g} dB) and "
+                    f"TX {ladder[-1]}, RX {RX}, {a.bursts} (highest: {2 * a.bursts}) bursts of 900 B each",
+                    sum((len(OFFSETS) + 2) * thr_seconds(a, m) + (len(OFFSETS) + 1) * OVERHEAD_S for m in a.mcs), step)}
     out, on = [], 0.0
     for part in PARTS:
         if part in a.parts:
@@ -318,6 +323,7 @@ def main() -> int:
     ap.add_argument("--parts", default=",".join(PARTS))
     ap.add_argument("--mcs", default="8,10,12,13,14,15,16,17", help="of thr")
     ap.add_argument("--bursts", type=int, default=300, help="of thr, per point and direction")
+    ap.add_argument("--shift-db", type=float, default=0.0, help="of thr: move the SNR of its six points")
     ap.add_argument("--max-tx", type=float, default=80.0)
     ap.add_argument("--max-seconds", type=float, default=180.0, help="of each host's program (timeout -s KILL)")
     ap.add_argument("--plan", action="store_true")
