@@ -332,6 +332,11 @@ def build_parser() -> argparse.ArgumentParser:
                             "would end on a USB packet boundary; without it the B210 holds "
                             "that packet until the next burst's data and underflows when a "
                             "gap comes first (default: on)"))
+    node.add_argument("--tx-keyed-runs", choices=("on", "off"), default=None,
+                      help=("uhd: on = a burst that can start right where the one before ends is "
+                            "sent on without switching the transmitter off, so without the guard "
+                            "zeros; with nothing to send it is switched off as before "
+                            "(default: off)"))
     node.add_argument("--tx-queue-max-wait-ms", type=_tx_lead_ms, default=None, metavar="MS",
                       help=("refuse a new message (counted as ingress_dropped_queue_full) while "
                             "the oldest one in the transmit queue has waited longer than MS "
@@ -472,7 +477,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                             ("--tx-lead-ms", args.tx_lead_ms),
                             ("--tx-auto-lead-ms", args.tx_auto_lead_ms),
                             ("--tx-max-scheduled-ms", args.tx_max_scheduled_ms),
-                            ("--tx-usb-tail-pad", args.tx_usb_tail_pad)):
+                            ("--tx-usb-tail-pad", args.tx_usb_tail_pad),
+                            ("--tx-keyed-runs", args.tx_keyed_runs)):
             if value is not None:
                 parser.error(f"{flag} applies to --transport uhd only")
     else:

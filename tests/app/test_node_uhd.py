@@ -832,3 +832,43 @@ def test_the_usb_tail_pad_option_reaches_the_sink():
     with pytest.raises(SystemExit):
         node_options.parse_args(["--node-id", "1", "--transport", "udp",
                                  "--tx-usb-tail-pad", "on"])
+
+
+# --------------------------------------------------------------------------
+# --tx-keyed-runs: consecutive bursts without switching the transmitter off
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("extra", "given", "used"), [
+    ((), None, False), (("--tx-keyed-runs", "on"), True, True),
+    (("--tx-keyed-runs", "off"), False, False)])
+def test_the_keyed_runs_option_reaches_the_sink_and_the_events_start_line(
+        tmp_path, extra, given, used):
+    from ofdm_message_link import transport
+    from ofdm_message_link.burst_events import read_events
+
+    path = tmp_path / "events.jsonl"
+    args = node_options.parse_args(_uhd_args(*extra, "--events", str(path), "--enable-rf",
+                                             "--acknowledgement", ACK))
+    setup = node_options.resolve_node(args)
+    factory = node_app.uhd_factory(args, setup, serial=args.serial,
+                                   tx_gain_db=args.tx_gain, rx_gain_db=args.rx_gain)
+    assert factory.tx_keyed_runs is given
+    assert factory.sink_limits() == (
+        None if given is None else transport.UhdSinkLimits(keyed_runs=given))
+    node_app.open_events(args, setup, node_app.build_spec(args, setup), factory).stop()
+    (start,) = read_events(str(path), kinds=["start"])
+    assert start["tx_keyed_runs"] is used
+
+
+def test_keyed_runs_are_refused_on_other_transports():
+    with pytest.raises(SystemExit):
+        node_options.parse_args(["--node-id", "1", "--transport", "udp", "--tx-keyed-runs", "on"])
+
+
+def test_the_sink_block_is_built_without_a_length_tag():
+    """With one, gr-uhd ignores tx_sob and tx_eob and ends every burst itself."""
+
+    sink = create_b210_sink(B210Settings(device_args="serial=30FE782"),
+                            acknowledge_rf_transmission(ACK), uhd_api=_Uhd())
+    assert sink.args[2] == ""

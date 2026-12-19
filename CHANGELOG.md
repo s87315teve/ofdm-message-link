@@ -18,6 +18,8 @@
 - `node_app`：engine 子 process 啟動完成後 `gc.freeze()`，GC 門檻改成 `(50000, 20, 100)`。
 - stats log 的 `tx.transport` 多了 `tx_lead_setting_s`、`tx_auto_lead`、`max_scheduled_s`、`tx_source`、`tx_clock`、`tx_handoff_wait`、`usb_tail_pad`、`bursts_usb_tail_padded`；`rx.decode_pool` 多了 `inline_decoded`（[7.1 節](docs/07-reference.md#71-命令列參數)、[7.9 節](docs/07-reference.md#79-node_app雙向-node-的命令列)）。
 
+**連續發射（W4）：** 新選項 `--tx-keyed-runs on|off`（`node_app`，B210，**預設 `off`**）。`on` 時排在前一個正後面的 burst 直接接著送，不關發射機、不加 250 µs 保護段；空下來就用 1 個帶 EOB 的零樣本關掉。兩種都改用 `tx_sob`／`tx_eob` tag，B210 sink 不再有 length tag。啟動後的第一個 burst 短於 2041 samples 時尾端補零到 2041（否則 UHD 會漏掉它的 EOB）。stats log 的 `tx.transport` 多 `tx_runs`，`samples_enqueued` 改成不含保護段，`--events` 的 `start` 行多 `tx_keyed_runs`（[7.1 節](docs/07-reference.md#71-命令列參數)、[7.9 節](docs/07-reference.md#79-node_app雙向-node-的命令列)）。還沒在真的 B210 上用 `node_app` 量過。
+
 **新增、預設關閉的選項（`node_app`）：** `--tx-auto-lead-ms`（late 或 underflow 後自動拉長 lead）、`--tx-max-scheduled-ms`（已排定的空中時間上限）、`--tx-queue-max-wait-ms`（最舊的 message 等太久就拒收新的）。
 
 **介面：** `UhdSampleSink` 的 `last_send_device_time`、`last_clock_pair` 換成 `take_on_air()` 與 `clock_pair`，`send(samples, ticket=None)`。**相容：** 空中格式、設定檔不變，命令列只多了選項，可以和 v2.4.0 的 node 互通。
