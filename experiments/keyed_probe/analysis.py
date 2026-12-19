@@ -43,12 +43,25 @@ def carrier_db(x: np.ndarray, hz: float) -> tuple[float, float]:
     return db(power[0]), db(power[1:].mean())
 
 
-def amplifier(level: float, on: float, off: float) -> str:
-    """``off``, ``on``, ``between``; ``unclear`` when the references are too close."""
+def off_ceiling(off: float, floor: float) -> float:
+    """The highest single reading that still counts as off.
 
-    if on - off < MIN_SEPARATION_DB:
+    ``off``: the median reading of a closed amplifier; ``floor``: the mean noise power.  One reading
+    near the floor is mostly noise and often 3 dB over its median: alone it passes floor + 10 dB once
+    in 20000, and on top of a leak of amplitude A it stays under A + 2.8 noise amplitudes about as often.
+    """
+
+    leak_and_noise = 20 * np.log10(10 ** (off / 20) + 2.8 * 10 ** (floor / 20))
+    return float(max(off + NEAR_DB, floor + 10.0, leak_and_noise))
+
+
+def amplifier(level: float, on: float, off: float, floor: float) -> str:
+    """``off``, ``on``, ``between``; ``unclear`` when off reaches too near to on."""
+
+    ceiling = off_ceiling(off, floor)
+    if on - off < MIN_SEPARATION_DB or ceiling > on - NEAR_DB:
         return "unclear"
-    if level <= off + NEAR_DB:
+    if level <= ceiling:
         return "off"
     return "on" if level >= on - NEAR_DB else "between"
 
@@ -150,10 +163,11 @@ def bench(read: Read, blocks: list[s.Block], idle: tuple[int, int], faults: dict
     out["lo_references_db"] = {
         "on": spread([r["lo_on_db"] for r in rows]), "off": spread([v for v, _ in off_ref]),
         "noise_floor": round(floor, 2), "separation": round(on - off, 2),
+        "off_ceiling": round(off_ceiling(off, floor), 2),
         "off_is_noise_floor": off < floor + NEAR_DB}
 
     def states(closers: tuple[str, ...], key: str) -> list[str]:
-        return [amplifier(r[key], on, off) for r in rows if r["closer"] in closers]
+        return [amplifier(r[key], on, off, floor) for r in rows if r["closer"] in closers]
 
     starved = ("starve", "starve_eob", "starve_sobeob")
     out["lo_levels_db"] = {c: {"after_1ms": spread([r["lo_after_db"] for r in rows if r["closer"] == c]),
@@ -162,7 +176,7 @@ def bench(read: Read, blocks: list[s.Block], idle: tuple[int, int], faults: dict
 
     def off_verdict(found: list[str], what: str) -> dict:
         if "unclear" in found:
-            return verdict(None, f"分不出來：確定開與確定關只差 {on - off:.1f} dB（要 {MIN_SEPARATION_DB:g} dB 以上）")
+            return verdict(None, f"分不出來：確定開 {on:.1f}、確定關 {off:.1f} dB，關的上限 {off_ceiling(off, floor):.1f} dB，太接近")
         return verdict(all(f == "off" for f in found),
                        f"{what}：關 {found.count('off')}、開 {found.count('on')}、介於中間 {found.count('between')}"
                        f"（確定開與確定關差 {on - off:.1f} dB）")
@@ -231,7 +245,9 @@ def soak(read: Read, block: s.Block, idle: tuple[int, int], faults: dict, margin
     out["last_burst_shift_samples"] = drift
     idle_x, after = read(idle[0], LO_WINDOW), read(block.end + s.MS, LO_WINDOW)
     if idle_x is not None and after is not None:
-        out["lo_idle_db"], out["lo_after_db"] = (round(carrier_db(x, s.LO_RX_HZ)[0], 2) for x in (idle_x, after))
+        (idle_db, floor), (after_db, _) = (carrier_db(x, s.LO_RX_HZ) for x in (idle_x, after))
+        out["lo_idle_db"], out["lo_after_db"] = round(idle_db, 2), round(after_db, 2)
+        out["amplifier_off_after"] = after_db <= off_ceiling(idle_db, floor)
     if n_bad:
         out["d"] = verdict(False, f"{out['seconds']:.0f} s 內有 {bad}")
     elif drift is None:
@@ -280,10 +296,13 @@ def kill_trial(times: np.ndarray, rows: np.ndarray, events: dict[str, float]) ->
 
     on, off = float(np.median(level(zeros, 0, lo))), float(np.median(level(idle, 0, lo)))
     tone_on, tone_off = float(np.median(level(signal, 1, tone))), float(np.median(level(idle, 1, tone)))
-    out = {"lo_on_db": round(on, 2), "lo_off_db": round(off, 2), "separation_db": round(on - off, 2),
+    # the mean noise of the same three bins, from the idle rows
+    floor = db(3 * np.median(idle[:, 0].mean(axis=0)))
+    ceiling = off_ceiling(off, floor)
+    out = {"noise_floor_db": round(floor, 2), "off_ceiling_db": round(ceiling, 2), "lo_on_db": round(on, 2), "lo_off_db": round(off, 2), "separation_db": round(on - off, 2),
            "tone_on_db": round(tone_on, 2), "tone_off_db": round(tone_off, 2),
            "lo_offset_khz": lo - HALF_BINS}
-    if tone_on - tone_off < MIN_SEPARATION_DB or on - off < MIN_SEPARATION_DB:
+    if tone_on - tone_off < MIN_SEPARATION_DB or amplifier(on, on, off, floor) == "unclear":
         return {**out, "state": "unclear", "why": "另一台聽到的高低差太小"}
     part = (times >= events["signal"] + 0.2) & (times < events["off_start"])
     heard = times[part][level(rows[part], 1, tone) > (tone_on + tone_off) / 2]
@@ -297,11 +316,11 @@ def kill_trial(times: np.ndarray, rows: np.ndarray, events: dict[str, float]) ->
         return {**out, "state": "invalid", "why": "殺掉之後錄到的太短"}
     levels = level(after, 0, lo)
     out["lo_after_kill_db"] = spread(levels.tolist())
-    out["share_of_ms_off"] = round(float(np.mean(levels <= off + NEAR_DB)), 4)
+    out["share_of_ms_off"] = round(float(np.mean(levels <= ceiling)), 4)
     out["lo_after_off_step_db"] = round(float(np.median(level(confirm, 0, lo))), 2)
     out["off_step_confirmed"] = bool(np.median(level(confirm, 0, lo)) <= off + NEAR_DB
                                      and np.median(level(confirm, 1, tone)) <= tone_off + NEAR_DB)
-    state = amplifier(float(np.median(levels)), on, off)
+    state = amplifier(float(np.median(levels)), on, off, floor)
     if state == "off" and out["share_of_ms_off"] < 0.95:
         state = "between"
     return {**out, "state": state}

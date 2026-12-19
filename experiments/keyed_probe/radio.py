@@ -114,10 +114,20 @@ class _Flow:
         return {"min": round(float(m.min()), 2), "median": round(float(np.median(m)), 2)} if len(m) else {}
 
 
+def readback_problems(got: dict, tx_gain: float, rx_gain: float) -> list[str]:
+    """What the radio says it is set to, against what was asked."""
+
+    wrong = [f"{name} {got[name]:g}, not {asked:g}" for name, asked, within in (
+        ("tx_gain_db", tx_gain, 0.5), ("rx_gain_db", rx_gain, 1.0),
+        ("tx_lo_offset_hz", s.LO_OFFSET_HZ, 1e3)) if not abs(got[name] - asked) <= within]
+    return wrong + [f"{name} {got[name]}, not TX/RX" for name in ("tx_antenna", "rx_antenna")
+                    if got[name] != "TX/RX"]
+
+
 class Bench(_Flow):
     def __init__(self, serial: str, tx_gain: float, rx_gain: float, token) -> None:
         super().__init__()
-        from gnuradio import gr
+        from gnuradio import gr, uhd
         import pmt
 
         from ofdm_link.radio.uhd import B210Settings, create_b210_source, create_b210_untagged_diagnostic_sink
@@ -133,6 +143,15 @@ class Bench(_Flow):
         self._tx = create_b210_untagged_diagnostic_sink(
             B210Settings(args, s.FS, s.TX_HZ, tx_gain=tx_gain, bandwidth=s.TX_BANDWIDTH_HZ,
                          channel=0, lo_offset=s.LO_OFFSET_HZ), token)
+        # Tuned once more as the factory did it, for the result it does not give back.
+        tuned = self._tx.set_center_freq(uhd.tune_request(s.TX_HZ, s.LO_OFFSET_HZ), 0)
+        self.readback = {
+            "tx_gain_db": float(self._tx.get_gain(0)), "rx_gain_db": float(self._rx.get_gain(0)),
+            "tx_antenna": str(self._tx.get_antenna(0)), "rx_antenna": str(self._rx.get_antenna(0)),
+            "tx_lo_offset_hz": float(tuned.actual_rf_freq) - s.TX_HZ}
+        wrong = readback_problems(self.readback, tx_gain, rx_gain)
+        if wrong and tx_gain:  # at gain 0 (the off step) nothing is gained by refusing
+            raise RuntimeError(f"nothing sent, the radio is not set as asked: {'; '.join(wrong)}")
         require_tuned(self._tx, s.TX_HZ)
         require_tuned(self._rx, s.RX_HZ)
         self.clock = DeviceClock()
@@ -254,6 +273,8 @@ def render(air: dict, start: int, n: int, *, lo_on_db=-55.0, lo_off_db=-80.0, no
 
 class SimBench(_Flow):
     """Same source block, same scheduler, a model instead of the radio."""
+
+    readback = {"simulated": True}
 
     def __init__(self, tx_gain: float) -> None:
         super().__init__()

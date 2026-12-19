@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -34,6 +35,10 @@ import schedule as s  # noqa: E402
 HW_LOCK = "/tmp/ofdm_hw.lock"
 VEHICLE_SERIAL, PC_SERIAL = "3150380", "30FE782"
 PR_SET_PDEATHSIG = 1
+RF_LOCK_DIR = Path(f"/run/user/{os.getuid()}")  # the PC's turn between radio and tests, SAFETY.md 6
+RF_WAIT_S = 900.0
+TRIAL_S = 130.0  # one remote kill at most: its two timers, the waits, ssh
+NO_REFERENCE = 5  # the off step's exit code: nothing to compare its level with
 KILL_WATCH_S = 2.0  # the air after a SIGKILL, before anything touches the radio again
 CONFIRM_S = 1.3
 
@@ -43,6 +48,15 @@ def emit(event: str, **more: object) -> None:
 
     try:
         print(json.dumps({"event": event, **more}, ensure_ascii=False), flush=True)
+    except OSError:
+        pass
+
+
+def say(text: str) -> None:
+    """To stderr, which may be gone or full: that must not end anything either."""
+
+    try:
+        print(text, file=sys.stderr, flush=True)
     except OSError:
         pass
 
@@ -78,13 +92,15 @@ def follow(bench, until: int, marks: list[tuple[int, str]] = ()) -> None:
         time.sleep(0.002)
 
 
-def known_off_db(a: argparse.Namespace) -> float:
-    """The LO level of a surely closed amplifier, if this folder's bench measured it."""
+def known_off_db(a: argparse.Namespace) -> float | None:
+    """The LO level of a surely closed amplifier, if this folder's bench measured it like this."""
 
     try:
-        return json.loads((a.out / "bench.json").read_text())["lo_references_db"]["off"]["median"]
+        found = json.loads((a.out / "bench.json").read_text())
+        same = (found["settings"]["simulated"], found["settings"]["rx_gain_db"]) == (a.simulate, a.rx_gain)
+        return found["lo_references_db"]["off"]["median"] if same else None
     except (OSError, ValueError, KeyError):
-        return -999.0
+        return None
 
 
 def child(a: argparse.Namespace) -> int:
@@ -107,6 +123,7 @@ def child(a: argparse.Namespace) -> int:
     emit("opening", pid=os.getpid(), item=a.item)
     gc.disable()
     bench = open_bench(a, 0.0 if a.item == "off" else s.TX_GAIN_DB)
+    emit("readback", **bench.readback)
     try:
         bench.start()
         now = round(bench.now() * s.FS)
@@ -138,16 +155,17 @@ def child(a: argparse.Namespace) -> int:
     if a.item == "off":
         x = bench.read(idle[0], s.FS // 50)
         level, floor = (None, None) if x is None else analysis.carrier_db(x, s.LO_RX_HZ)
-        quiet = x is not None and level <= max(floor + 6, known_off_db(a) + analysis.NEAR_DB)
-        emit("off-level", lo_db=level, floor_db=floor, quiet=quiet)
-        return 0 if quiet else 4
+        known = known_off_db(a)
+        quiet = x is not None and level <= analysis.off_ceiling(floor if known is None else known, floor)
+        emit("off-level", lo_db=level, floor_db=floor, reference_db=known, quiet=quiet)
+        return 0 if quiet else NO_REFERENCE if known is None and x is not None else 4
     if a.item == "soak":
         found = analysis.soak(bench.read, block, idle, bench.faults(), bench.margins_ms())
     else:
         found = analysis.bench(bench.read, blocks, idle, bench.faults())
         found["handed_over_before_air_ms"] = bench.margins_ms()
     found["settings"] = {"tx_hz": s.TX_HZ, "tx_gain_db": s.TX_GAIN_DB, "rx_hz": s.RX_HZ, "rx_gain_db": a.rx_gain,
-                         "rate": s.FS, "simulated": a.simulate}
+                         "rate": s.FS, "simulated": a.simulate, "readback": bench.readback}
     a.out.mkdir(parents=True, exist_ok=True)
     (a.out / f"{a.item}.json").write_text(json.dumps(found, ensure_ascii=False, indent=1) + "\n")
     for point in ("a", "b_closed", "b_starved", "c", "d"):
@@ -169,7 +187,7 @@ def supervise(a: argparse.Namespace, item: str, lock) -> int:
              "_child", item, "--serial", a.serial, "--rx-gain", f"{a.rx_gain:g}", "--cpus", a.cpus,
              "--out", str(a.out), "--soak-s", f"{a.soak_s:g}", "--repeats", str(a.repeats),
              "--simulate" if a.simulate else "--enable-rf"]
-    proc = subprocess.Popen(words, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+    proc = subprocess.Popen(words, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True, errors="replace",
                             pass_fds=(lock.fileno(),), preexec_fn=lambda: die_with_parent(signal.SIGTERM))
     pid, kill_at = None, None
     lines: list[dict] = []
@@ -179,13 +197,13 @@ def supervise(a: argparse.Namespace, item: str, lock) -> int:
             try:
                 lines.append(json.loads(line))
             except ValueError:
-                print(line, end="", file=sys.stderr)  # UHD's own words
+                say(line.rstrip())  # UHD's own words
 
     reader = threading.Thread(target=read, daemon=True)
     reader.start()
     seen = 0
     try:
-        while reader.is_alive() or seen < len(lines):
+        while proc.poll() is None or reader.is_alive() or seen < len(lines):
             while seen < len(lines):
                 event = lines[seen]
                 seen += 1
@@ -198,7 +216,7 @@ def supervise(a: argparse.Namespace, item: str, lock) -> int:
                 os.kill(pid, signal.SIGKILL)
                 emit("killed", pid=pid)
                 kill_at = None
-            if a.stopping.is_set():
+            if a.stopping.is_set() and item != "off":  # nothing cuts the off step short but its timer
                 raise Stop
             time.sleep(0.005)
         return proc.wait()
@@ -215,17 +233,21 @@ def supervise(a: argparse.Namespace, item: str, lock) -> int:
 
 
 def switch_off(a: argparse.Namespace, lock) -> bool:
-    """Open the radio at TX gain 0, send one zero sample with an end of burst, and look for a carrier."""
+    """Open the radio at TX gain 0, send one zero sample with an end of burst, and look for a carrier.
+
+    ``off_done``'s ``ok``: true, false, or null when there was no reference to judge the level by.
+    """
 
     emit("off_start")
-    a.stopping.clear()  # a second Ctrl-C does not skip this
-    try:
-        code = supervise(a, "off", lock)
-    except Stop:
-        code = -1
-    emit("off_done", ok=code == 0)
-    if code != 0:
-        print("!! 沒有確認發射已關掉：拔掉這台 USRP 的 USB 線", file=sys.stderr, flush=True)
+    code = supervise(a, "off", lock)
+    if code == NO_REFERENCE:
+        why = "缺參考值，無法確認：關閉步驟做完了（增益 0、已送 EOB），但這個資料夾沒有同樣設定的 bench.json 可以比"
+        emit("off_done", ok=None, why=why)
+        say(why)
+    else:
+        emit("off_done", ok=code == 0)
+        if code != 0:
+            say("!! 沒有確認發射已關掉：拔掉這台 USRP 的 USB 線")
     return code == 0
 
 
@@ -278,17 +300,61 @@ def amplifier_off(a: argparse.Namespace) -> bool:
 
     found = json.loads((a.out / f"{a.item}.json").read_text())
     if a.item == "soak":
-        return found.get("lo_after_db", 0.0) <= found.get("lo_idle_db", -999.0) + analysis.NEAR_DB
+        return found.get("amplifier_off_after") is True
     return found["b_closed"]["holds"] is True and found["b_starved"]["holds"] is True
 
 
 # ---------------------------------------------------------------- the PC: watch the kills
 
+@contextmanager
+def rf_turn(stopping: threading.Event, folder: Path = RF_LOCK_DIR, wait_s: float = RF_WAIT_S):
+    """This PC's radio turn: ``lotus_rf_wanted`` (the tests wait), then ``lotus_rf.lock`` alone.
+
+    A helper process takes ``lotus_rf_wanted`` away when its stdin closes, so it goes however this
+    process ends, SIGKILL included.
+    """
+
+    wanted = folder / "lotus_rf_wanted"
+    helper = subprocess.Popen(["sh", "-c", 'trap "" INT TERM HUP; echo; cat >/dev/null; rm -f -- "$1"', "sh", str(wanted)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
+    try:
+        helper.stdout.readline()  # it is there, and deaf to signals
+        wanted.touch()
+        with open(folder / "lotus_rf.lock", "a") as lock:
+            until = time.monotonic() + wait_s
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if stopping.wait(0.5) or time.monotonic() > until:
+                        raise SystemExit(f"{lock.name}: no turn, a test is running; nothing was started") from None
+            yield
+    finally:
+        helper.stdin.close()
+        try:
+            helper.wait(5)
+        except subprocess.TimeoutExpired:
+            wanted.unlink(missing_ok=True)
+
+
 def pc_kill(a: argparse.Namespace) -> int:
+    watch_for_stop(a)
+    a.out.mkdir(parents=True, exist_ok=True)
+    with nullcontext() if a.simulate else rf_turn(a.stopping):
+        trials, observer = watch_kills(a)
+    found = {"b_killed": analysis.kill_verdict(trials), "trials": trials, "observer": observer.info,
+             "observer_errors": len(observer.errors), "observer_peak_iq": round(observer.peak, 3)}
+    if len(trials) < a.kills and found["b_killed"]["holds"]:
+        found["b_killed"] = analysis.verdict(None, f"只做了 {len(trials)} 次，預定 {a.kills} 次")
+    (a.out / "kill.json").write_text(json.dumps(found, ensure_ascii=False, indent=1) + "\n")
+    return 0 if found["b_killed"]["holds"] else 1
+
+
+def watch_kills(a: argparse.Namespace) -> tuple[list[dict], object]:
     import numpy as np
     import radio
 
-    watch_for_stop(a)
     if a.simulate:
         command = [sys.executable, str(HERE / "probe.py"), "kill", "--simulate", "--stop-on-eof"]
         lock, observer = None, radio.SimObserver()
@@ -298,14 +364,16 @@ def pc_kill(a: argparse.Namespace) -> int:
         command = ["ssh", "-o", "BatchMode=yes", a.host, f"cd {shlex.quote(a.remote_repo)} && exec {shlex.join(remote)}"]
         observer = radio.Observer(a.serial, a.rx_gain)
     observer.start()
-    trials, a.out = [], a.out.resolve()
-    a.out.mkdir(parents=True, exist_ok=True)
+    trials: list[dict] = []
     for k in range(a.kills):
         if a.stopping.is_set():
             break
         events: dict[str, float] = {}
         proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                                 start_new_session=True)
+        limit = threading.Timer(TRIAL_S, proc.kill)  # a dead connection must not hold the locks
+        limit.daemon = True
+        limit.start()
 
         def stop(proc=proc) -> None:  # closing its stdin stops the remote side; it still switches off
             a.stopping.wait()
@@ -321,6 +389,7 @@ def pc_kill(a: argparse.Namespace) -> int:
             observer.state = event["event"]
             print(f"[{k + 1}/{a.kills}] {line}", end="", flush=True)
         code = proc.wait()
+        limit.cancel()
         times, rows = np.array(observer.times), np.array(observer.rows)
         n = min(len(times), len(rows))
         trial = {**analysis.kill_trial(times[:n], rows[:n], events), "exit_code": code}
@@ -333,13 +402,8 @@ def pc_kill(a: argparse.Namespace) -> int:
             print("停在這裡：這一次沒有確認關掉，後面的不做", flush=True)
             break
     observer.finish()
-    found = {"b_killed": analysis.kill_verdict(trials), "trials": trials, "observer": observer.info,
-             "observer_errors": len(observer.errors), "observer_peak_iq": round(observer.peak, 3)}
-    if len(trials) < a.kills and found["b_killed"]["holds"]:
-        found["b_killed"] = analysis.verdict(None, f"只做了 {len(trials)} 次，預定 {a.kills} 次")
-    (a.out / "kill.json").write_text(json.dumps(found, ensure_ascii=False, indent=1) + "\n")
     del lock
-    return 0 if found["b_killed"]["holds"] else 1
+    return trials, observer
 
 
 def report(a: argparse.Namespace) -> int:
