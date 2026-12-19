@@ -216,6 +216,42 @@ def worst(ref: str, labels: list[str]):
     (RESULTS / "analysis" / f"worst_vs_{ref}.md").write_text(text)
 
 
+def mcnemar_p(a: int, b: int) -> float:
+    """Exact two-sided McNemar p value of ``a`` against ``b`` discordant trials."""
+
+    n = a + b
+    tail = sum(math.comb(n, i) for i in range(min(a, b) + 1))
+    return min(1.0, 2 * tail / 2**n)  # integers: exact, and no overflow
+
+
+def paired(ref: str, labels: list[str], top: int):
+    """Lost only by the variant / only by the reference, per curve, its ``top`` highest SNR points
+    and their sum, with the McNemar p value."""
+
+    lines = ["| curve | SNR (dB) | n | " + f"{ref} loss | " + " | ".join(
+        f"{lab}: loss, only {lab} / only {ref}, p" for lab in labels) + " |",
+        "|" + "---|" * (4 + len(labels))]
+    for curve in curve_names():
+        a = load_chars(ref, curve)
+        others = {lab: load_chars(lab, curve) for lab in labels}
+        if a is None or any(o is None for o in others.values()):
+            continue
+        points = sorted(set(a).intersection(*others.values()))[-top:]
+        for name, snrs in [(f"{s}", [s]) for s in points] + [("sum", points)]:
+            n = sum(len(a[s]) for s in snrs)
+            row = [curve, name, str(n), f"{sum(c != 'o' for s in snrs for c in a[s]) / n:.4f}"]
+            for lab in labels:
+                pairs = [(x == "o", y == "o") for s in snrs for x, y in zip(a[s], others[lab][s])]
+                worse, better = pairs.count((True, False)), pairs.count((False, True))
+                loss = sum(not y for _, y in pairs) / n
+                row.append(f"{loss:.4f}, {worse}/{better}, {mcnemar_p(worse, better):.2g}")
+            lines.append("| " + " | ".join(row) + " |")
+    text = "\n".join(lines) + "\n"
+    print(text)
+    (RESULTS / "analysis").mkdir(exist_ok=True)
+    (RESULTS / "analysis" / f"paired_vs_{ref}.md").write_text(text)
+
+
 def identical(a: str, b: str):
     """Trials whose outcome differs between two labels, per curve (receiver switches check)."""
 
@@ -238,6 +274,8 @@ def identical(a: str, b: str):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--worst", action="store_true")
+    ap.add_argument("--paired", type=int, metavar="K",
+                    help="McNemar comparison with --ref at each curve's K highest SNR points")
     ap.add_argument("--identical", help="a,b: compare two labels trial by trial and stop")
     ap.add_argument("--ref", default="v3")
     ap.add_argument("--labels", default="")
@@ -245,6 +283,9 @@ def main():
     a = ap.parse_args()
     if a.identical:
         identical(*a.identical.split(","))
+        return
+    if a.paired:
+        paired(a.ref, [x for x in a.labels.split(",") if x], a.paired)
         return
     if a.worst:
         worst(a.ref, [x for x in a.labels.split(",") if x])

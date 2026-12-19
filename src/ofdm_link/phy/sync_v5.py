@@ -180,7 +180,10 @@ class V5RxConfig:
     (CPU, cross-family tests).  ``ltf_average=False`` estimates the channel
     from L1 alone, ``channel_smoothing=False`` keeps the raw LS estimate, and
     ``llr_noise_source`` picks the payload LLR noise variance: the larger of
-    the header-measured and LTF-measured values (default), or one of them.
+    the header-measured and LTF-measured values (default), or one of them;
+    with ``pilot_tracking="burst"`` the default also raises it, symbol by
+    symbol, to the error the equalized payload itself shows (a channel that
+    has moved since the preamble).
     ``max_psdu_bytes`` bounds the PSDU length a SIG may signal, and
     ``turbo_max_iterations`` the payload decoder.
 

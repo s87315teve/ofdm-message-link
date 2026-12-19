@@ -60,6 +60,7 @@ from .channel import (
     RefinedChannel,
     _numerology_indices,
     _smoothing_projection,
+    _window_sum,
     equalize_with_pilots,
     refine_channel_estimate,
 )
@@ -85,7 +86,7 @@ from .ofdm import OfdmNumerology, modulate_ofdm, pilot_symbols
 from .psdu_codec import PsduDecodeResult, RateMatchedTurboCodec
 from .turbo import DEFAULT_EXTRINSIC_SCALE
 from .scrambler import descramble_llrs, scramble_bits
-from .soft import SoftDemapResult, soft_demap_symbols
+from .soft import SoftDemapResult, decision_error_power, soft_demap_symbols
 from .sync_v5 import (
     V5_FIXED_LENGTH,
     V5_SIG_OFFSET,
@@ -485,10 +486,16 @@ def _decode_v5_acquired(
             )
         )
         payload_symbols = equalized_payload.data_symbols.reshape(-1)
+        symbol_variances = equalized_payload.post_equalization_noise_variance(noise_variance)
+        if burst_model and rx.llr_noise_source == "max" and input_noise_variance is None:
+            # noise_variance was measured at the head of the burst.  Where the
+            # payload itself shows more error, its LLRs are scaled by that.
+            measured = _decision_noise_variance(equalized_payload, entry.modulation)
+            symbol_variances = symbol_variances * np.maximum(
+                1.0, measured / noise_variance
+            )[:, np.newaxis]
         soft: SoftDemapResult = soft_demap_symbols(
-            payload_symbols,
-            entry.modulation,
-            equalized_payload.post_equalization_noise_variance(noise_variance).reshape(-1),
+            payload_symbols, entry.modulation, symbol_variances.reshape(-1)
         )
         llrs = descramble_llrs(soft.llrs, header.scrambler_seed)
     except BurstDecodeError:
@@ -671,6 +678,34 @@ def _with_sig_training(
         ChannelEstimate((total / count).astype(np.complex64), least_squares.active_carriers),
         count,
     )
+
+
+# Half-width, in OFDM symbols, of the window the payload's own error is averaged
+# over: 33 symbols = 264 us at 10 MS/s, the window over which the burst pilot
+# model follows the channel.
+_DECISION_NOISE_HALF_WINDOW = 16
+
+
+def _decision_noise_variance(
+    equalized: EqualizedBatch, modulation: MCS
+) -> NDArray[np.float64]:
+    """Pre-equalization error variance of each payload symbol, from its own decisions.
+
+    The mean squared distance of the equalized data to the nearest
+    constellation point over a sliding window.  When the channel moves within
+    a burst, the tail's error is the channel estimate's, hundreds of times the
+    noise measured on the preamble; LLRs scaled by the latter are nearly all
+    at the clip, the wrong ones too, and the Turbo decoder cannot overrule
+    them, least of all with scaled extrinsics.  Wrong decisions only make
+    this estimate too small, so on a channel that stands still it stays
+    around or below the noise and changes next to nothing.
+    """
+
+    error = decision_error_power(equalized.data_symbols, modulation)
+    per_symbol = np.mean(error / equalized.noise_enhancement, axis=1)
+    half = _DECISION_NOISE_HALF_WINDOW
+    count = _window_sum(np.ones(per_symbol.size), half)
+    return _window_sum(per_symbol, half) / count
 
 
 def _diagnostic_variance(value: float) -> float | None:

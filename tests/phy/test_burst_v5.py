@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import zlib
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -25,6 +26,7 @@ from ofdm_link.phy import (
     v5_entries,
     v5_payload_geometry,
 )
+from ofdm_link.phy import burst_v5
 from ofdm_link.phy.burst import _decode_burst_with_acquisition, _header_candidates
 from ofdm_link.phy.burst_header import (
     _CRC,
@@ -322,6 +324,75 @@ def test_burst_pilot_model_cuts_the_payload_error_under_phase_noise_and_drift(
         assert decoded.fcs_ok
         error[tracking] = np.mean(np.abs(decoded.payload_symbols - reference) ** 2)
     assert 10 * np.log10(error["symbol"] / error["burst"]) > gain_db
+
+
+def test_a_channel_that_moves_within_the_burst_does_not_lose_more_than_the_v2_receiver() -> None:
+    # 40 km/h at 5.8 GHz, 16QAM, 36 dB (experiments/rx_ab, tv40_m12_short):
+    # by the tail the channel has moved far from its estimate, and LLRs scaled
+    # by the preamble's noise were all at the clip, wrong ones included.  The
+    # v2 receiver loses a fifth of these bursts, the v3 one lost more until its
+    # LLRs took the error the payload itself shows.
+    entry = mcs_entry(12)
+    taps = np.exp(-np.arange(10) / 1.5)
+    taps = np.sqrt(taps / taps.sum() / (1 + 10**0.6))
+    taps[0] = np.sqrt(taps[0] ** 2 + 10**0.6 / (1 + 10**0.6))
+    configs = {
+        "v2": V5RxConfig(pilot_tracking="symbol", sig_channel_training=False,
+                         delay_window="fixed", turbo_extrinsic_scale=1.0),
+        "v3": V5RxConfig(),
+        "v3, preamble noise only": V5RxConfig(llr_noise_source="header"),
+    }
+    lost = dict.fromkeys(configs, 0)
+    for seed in range(80):
+        body = _body(943, seed)
+        received, _ = apply_simulation_channel(
+            _framed(encode_burst_v5(body, entry, scrambler_seed=5).samples, before=200, after=200),
+            SimulationChannelConfig(
+                taps=tuple(complex(tap) for tap in taps), snr_db=36.0, seed=seed,
+                fading_doppler_cycles_per_sample=215e-7, fading_rician_k_db=9.0,
+            ),
+        )
+        for name, rx in configs.items():
+            decoded = decode_burst(received.astype(np.complex64), BurstConfig(v5=rx))
+            lost[name] += not (decoded.fcs_ok and decoded.body == body)
+    assert lost["v2"] >= 8
+    assert lost["v3, preamble noise only"] >= 8
+    assert lost["v3"] <= 3
+
+
+@pytest.mark.parametrize("mcs_index", [8, 12, 15])
+@pytest.mark.parametrize("snr_db", [2.0, 25.0])
+def test_decision_noise_follows_the_error_and_never_exceeds_static_noise(
+    mcs_index: int, snr_db: float
+) -> None:
+    modulation = mcs_entry(mcs_index).modulation
+    bits_per_symbol = {MCS.QPSK: 2, MCS.QAM16: 4, MCS.QAM64: 6}[modulation]
+    rng = np.random.default_rng(mcs_index)
+    symbols = 200
+    points = map_symbols(
+        rng.integers(0, 2, symbols * 48 * bits_per_symbol, dtype=np.uint8), modulation
+    ).reshape(symbols, 48)
+    noise = (rng.standard_normal((symbols, 48)) + 1j * rng.standard_normal((symbols, 48))) / 2**0.5
+    enhancement = np.broadcast_to(np.linspace(0.5, 3.0, 48), noise.shape)
+    variance = 10 ** (-snr_db / 10)
+    received = points + noise * np.sqrt(variance * enhancement)
+
+    def measure(data):
+        return burst_v5._decision_noise_variance(
+            SimpleNamespace(data_symbols=data, noise_enhancement=enhancement), modulation
+        )
+
+    static = measure(received)
+    assert static.shape == (symbols,)
+    assert np.all(static < 1.2 * variance)
+    if snr_db == 25.0 and modulation is not MCS.QAM64:
+        assert np.mean(static) > 0.9 * variance  # decisions right: the noise itself
+    # A tail whose channel has turned by 0.3 rad: far more error than noise.
+    moved = received.copy()
+    moved[150:] *= np.exp(0.3j)
+    if snr_db == 25.0:
+        assert np.all(measure(moved)[170:] > 1.7 * variance)
+        np.testing.assert_allclose(measure(moved)[:130], static[:130])
 
 
 def test_pilot_tracking_is_validated() -> None:

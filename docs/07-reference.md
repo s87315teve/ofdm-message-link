@@ -147,7 +147,7 @@
 | `acquisition_prefilter` | `false` | 實驗。acquisition 前先低通到資料頻帶（兩種都用） |
 | `ltf_average` | `true` | 實驗。`false` 只用第一個 LTF symbol 估 channel |
 | `channel_smoothing` | `true` | 實驗。`false` 用沒有平滑的 LS estimate |
-| `llr_noise_source` | `max` | 實驗。`max`、`header`（SIG 量的）或 `ltf`。三者實測結果相同 |
+| `llr_noise_source` | `max` | 實驗。`max`、`header`（SIG 量的）或 `ltf`。`pilot_tracking: burst`（預設）時，`max` 還會逐 symbol 和 payload 自己的判決誤差（前後 33 個 symbol 平均）取較大值，burst 內通道會變時才有作用；通道不變時三者實測結果相同 |
 | `max_psdu_bytes` | 16384 | SIG 可以宣告的最大 PSDU（19–65535） |
 | `turbo_max_iterations` | 8 | Turbo iteration 上限（2、4、6、8） |
 | `fft_backoff_samples` | 3 | 每個 v5 FFT window 提早進入 cyclic prefix 幾個 sample（0–8） |
