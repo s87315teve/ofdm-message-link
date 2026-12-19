@@ -28,6 +28,15 @@ import schedule as s  # noqa: E402
 FIRST = 12_345_678_901
 
 
+@pytest.fixture(scope="module", autouse=True)
+def short_sessions_count():
+    """A made-up session has 50 chained bursts; the real numbers are in their own test."""
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(analysis, "MIN_UNDISTURBED", {"a": 20, "c": 1})
+        yield
+
+
 def session(repeats=3, stuck_on=False, drop=None, faults=None, weak=None, others=None, **render):
     """A bench session through the model of the radio.
 
@@ -49,7 +58,7 @@ def session(repeats=3, stuck_on=False, drop=None, faults=None, weak=None, others
 
 @pytest.fixture(scope="module")
 def good():
-    return session()
+    return session(repeats=6)
 
 
 def test_a_chained_burst_is_at_full_power_and_a_cold_one_is_not(good):
@@ -116,21 +125,52 @@ def test_the_coupling_inside_the_chip_is_taken_away():
 
 
 def test_a_chained_burst_that_is_really_low_fails_a():
-    found = session(weak=(4, 1))
+    found = session(repeats=6, weak=(4, 1))
     assert found["a"]["holds"] is False
-    assert [(o["run"], o["burst"], o["kind"]) for o in found["a_outliers"]] == [(4, 2, "low")]
+    assert [(o["run"], o["burst"], o["disturbed"]) for o in found["a_outliers"]] == [(4, 2, False)]
 
 
-def test_somebody_elses_signal_is_counted_apart():
+def heads(found):
+    return [(o["run"], o["burst"], o["disturbed"]) for o in found["a_outliers"]]
+
+
+def test_somebody_elses_signal_is_set_aside():
     def in_a_head_and_in_a_steady_part(blocks):
-        return [(blocks[3].bursts[1] + 50, 400, -12.0), (blocks[7].bursts[2] + 12_000, 9_000, -14.0)]
+        return [(blocks[3].bursts[1] - 100, 500, -12.0), (blocks[7].bursts[2] + 12_000, 9_000, -14.0)]
 
-    found = session(others=in_a_head_and_in_a_steady_part)
-    assert [(o["run"], o["burst"], o["kind"]) for o in found["a_outliers"]] == [(3, 2, "disturbed"), (7, 3, "disturbed")]
-    assert all(abs(o["head_tone_db"]) < 3 for o in found["a_outliers"])
-    assert found["a"]["holds"] is True and "干擾 2 個" in found["a"]["why"]
-    crowded = session(others=lambda blocks: [(b.bursts[1] + 50, 400, -14.0) for b in blocks])
-    assert crowded["a"]["holds"] is None
+    found = session(repeats=6, others=in_a_head_and_in_a_steady_part)
+    assert heads(found) == [(3, 2, True), (7, 3, True)]
+    assert found["a"]["holds"] is True
+
+
+def test_what_is_set_aside_is_not_chosen_by_the_first_10_us():
+    """A signal in those 10 us only: the burst stays in, and fails (a)."""
+
+    found = session(repeats=6, others=lambda blocks: [(blocks[3].bursts[1] + 96 + 20, 70, -13.0)])
+    assert heads(found) == [(3, 2, False)]
+    assert found["a"]["holds"] is False
+
+
+def test_a_cold_start_is_not_taken_for_somebody_elses_signal(good):
+    cold = good["a_undisturbed"]["cold"]
+    assert cold["bursts"] == good["a_numbers"]["cold_first_10us_db"]["n"] > 0 and cold["first_10us_db"]["max"] < -3
+
+
+def test_heads_that_are_off_more_often_than_middles_fail_a_whatever_was_set_aside():
+    found = session(repeats=6, others=lambda blocks: [(b.bursts[1] - 100, 500, -13.0) for b in blocks])
+    assert found["a_undisturbed"]["chained"]["off_by_1db"] == 0
+    assert found["a_first_against_middle"]["chained"]["p"] < 0.05 and found["a"]["holds"] is False
+
+
+def test_fisher():
+    assert analysis.fisher(3, 4, 1, 4) == pytest.approx(17 / 70)  # the lady tasting tea
+    assert analysis.fisher(0, 5, 0, 5) == 1
+
+
+def test_too_few_undisturbed_bursts_decide_nothing(monkeypatch):
+    monkeypatch.setattr(analysis, "MIN_UNDISTURBED", {"a": 200, "c": 15})
+    found = session()
+    assert found["a"]["holds"] is found["c"]["holds"] is None
 
 
 def test_references_too_close_together_are_unclear():
