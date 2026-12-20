@@ -22,6 +22,7 @@ from numpy.typing import ArrayLike, NDArray
 from .mcs_table import V5_MAX_PSDU_BYTES, V5_PSDU_FCS_BYTES, PayloadGeometry
 from .rate_match import rate_dematch, rate_match
 from .turbo import (
+    DEFAULT_EXTRINSIC_SCALE,
     NativeTurboFecAdapter,
     TurboDecodeReport,
     code_block_information_ranges,
@@ -54,10 +55,13 @@ class PsduDecodeResult:
 class RateMatchedTurboCodec:
     """Encode and decode one v5 PSDU against its :class:`PayloadGeometry`."""
 
-    def __init__(self, *, max_iterations: int = 8) -> None:
+    def __init__(
+        self, *, max_iterations: int = 8, extrinsic_scale: float = DEFAULT_EXTRINSIC_SCALE
+    ) -> None:
         self._turbo = NativeTurboFecAdapter(
             max_information_bits=8 * V5_MAX_PSDU_BYTES,
             max_iterations=max_iterations,
+            extrinsic_scale=extrinsic_scale,
         )
 
     @property

@@ -52,6 +52,7 @@ from numpy.typing import ArrayLike, NDArray
 
 from .channel import _TRAINING_BPSK_V1, ChannelEstimate, ChannelEstimationError
 from .ofdm import OfdmNumerology
+from .turbo import DEFAULT_EXTRINSIC_SCALE, validate_extrinsic_scale
 from .sync import (
     _STEADY_SIGNIFICANCE,
     AcquisitionResult,
@@ -95,6 +96,8 @@ _MINIMUM_NOISE_FRACTION = 1e-6
 _DEFAULT_NUMEROLOGY = OfdmNumerology()
 
 LlrNoiseSource = Literal["max", "header", "ltf"]
+PilotTracking = Literal["burst", "symbol"]
+DelayWindow = Literal["auto", "fixed"]
 #: Largest FFT backoff into the 16-sample CP; the rest is left for the
 #: channel's delay spread.
 MAX_FFT_BACKOFF_SAMPLES = 8
@@ -177,7 +180,10 @@ class V5RxConfig:
     (CPU, cross-family tests).  ``ltf_average=False`` estimates the channel
     from L1 alone, ``channel_smoothing=False`` keeps the raw LS estimate, and
     ``llr_noise_source`` picks the payload LLR noise variance: the larger of
-    the header-measured and LTF-measured values (default), or one of them.
+    the header-measured and LTF-measured values (default), or one of them;
+    with ``pilot_tracking="burst"`` the default also raises it, symbol by
+    symbol, to the error the equalized payload itself shows (a channel that
+    has moved since the preamble).
     ``max_psdu_bytes`` bounds the PSDU length a SIG may signal, and
     ``turbo_max_iterations`` the payload decoder.
 
@@ -197,6 +203,25 @@ class V5RxConfig:
     that as noise: a bench pair of B210s read up to a few dB more SNR with 4
     (PRISM jms1_bench, 2026-11-12).  0 (the default) is the estimate of
     v2.1.0 and earlier; decoding never uses this value.
+
+    ``pilot_tracking`` picks how the payload pilots are used: ``"burst"``
+    (default) fits the phase slope as one line over the burst, the common
+    phase per symbol as a channel-weighted mean, and lets the slope wander
+    and the 16/64QAM magnitude follow the channel over a sliding window of
+    33 symbols; ``"symbol"`` is the v2 receiver's fit of
+    slope, phase and magnitude to each symbol's four pilots on its own,
+    which adds those pilots' noise to every carrier.
+
+    ``sig_channel_training`` (default on) re-estimates the payload's channel
+    once the SIG has decoded with a good CRC: its three symbols are then
+    known on all 52 carriers and join the two LTF symbols, five in all
+    (the SIG itself is still equalized with the LTF estimate).
+    ``delay_window`` ``"auto"`` (default) lets the payload's channel use the
+    shortest delay window (8, 12, 16 or 20 taps) whose dropped taps hold
+    only noise by the LTF noise estimate; ``"fixed"`` always uses 20.
+    ``turbo_extrinsic_scale`` is the share of its extrinsic LLRs each Turbo
+    constituent decoder passes the other (scaled Max-Log-MAP, default 0.75;
+    1.0 is the decoder of v2.x).
     """
 
     acquisition: V5SyncConfig = field(default_factory=V5SyncConfig)
@@ -209,8 +234,18 @@ class V5RxConfig:
     turbo_max_iterations: int = 8
     fft_backoff_samples: int = 3
     snr_fft_advance_samples: int = 0
+    pilot_tracking: PilotTracking = "burst"
+    sig_channel_training: bool = True
+    delay_window: DelayWindow = "auto"
+    turbo_extrinsic_scale: float = DEFAULT_EXTRINSIC_SCALE
 
     def __post_init__(self) -> None:
+        if type(self.sig_channel_training) is not bool:
+            raise SyncError("sig_channel_training must be a bool")
+        if self.delay_window not in ("auto", "fixed"):
+            raise SyncError("delay_window must be 'auto' or 'fixed'")
+        if self.pilot_tracking not in ("burst", "symbol"):
+            raise SyncError("pilot_tracking must be 'burst' or 'symbol'")
         if not isinstance(self.acquisition, V5SyncConfig):
             raise SyncError("acquisition must be a V5SyncConfig")
         for name in ("legacy_acquisition", "v5_acquisition", "ltf_average", "channel_smoothing"):
@@ -224,6 +259,10 @@ class V5RxConfig:
             self.turbo_max_iterations
         ) is not int:
             raise SyncError("turbo_max_iterations must be one of 2, 4, 6, 8")
+        try:
+            validate_extrinsic_scale(self.turbo_extrinsic_scale)
+        except ValueError as error:
+            raise SyncError(f"turbo_{error}") from None
         if (
             type(self.fft_backoff_samples) is not int
             or not 0 <= self.fft_backoff_samples <= MAX_FFT_BACKOFF_SAMPLES

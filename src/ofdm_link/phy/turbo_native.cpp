@@ -17,6 +17,15 @@ namespace {
 constexpr int kCrcBits = 24;
 constexpr uint32_t kCrc24bPolynomial = 0x800063U;
 constexpr float kKnownZeroLlr = 64.0F;
+// Scaled Max-Log-MAP (Vogt & Finger, Electron. Lett. 2000): Max-Log-MAP
+// overestimates the reliability of its extrinsic output, so each half passes
+// only this fraction of it to the other as a priori information.  The
+// caller passes it with every frame (phy.rx.turbo_extrinsic_scale, default
+// 0.75); both kernels (float32 and the double-precision reference) use it.
+// 1.0 is the unscaled decoder of v2.x.
+// Version of the Python-facing call signatures; turbo.py refuses a build
+// older than the one it was written for instead of misreading its arguments.
+constexpr int kApiVersion = 2;
 constexpr double kNegativeInfinity = -std::numeric_limits<double>::infinity();
 
 struct Plan {
@@ -463,7 +472,8 @@ BlockDecode decode_block(
     int f2,
     int filler_bits,
     int max_iterations,
-    bool segmented
+    bool segmented,
+    float extrinsic_scale
 ) {
     const size_t expected = static_cast<size_t>(3 * (block_size + 4));
     if (llrs.size() != expected) {
@@ -502,7 +512,7 @@ BlockDecode decode_block(
         auto first = constituent_max_log_map(sys_one, par_one, prior_one);
         std::vector<double> prior_two(static_cast<size_t>(block_size));
         for (int index = 0; index < block_size; ++index) {
-            prior_two[static_cast<size_t>(index)] = first.second[
+            prior_two[static_cast<size_t>(index)] = extrinsic_scale * first.second[
                 static_cast<size_t>(permutation[static_cast<size_t>(index)])
             ];
             if (permutation[static_cast<size_t>(index)] < filler_bits) {
@@ -525,7 +535,7 @@ BlockDecode decode_block(
         prior_one.assign(static_cast<size_t>(block_size), 0.0);
         for (int index = 0; index < block_size; ++index) {
             prior_one[static_cast<size_t>(permutation[static_cast<size_t>(index)])] =
-                second.second[static_cast<size_t>(index)];
+                extrinsic_scale * second.second[static_cast<size_t>(index)];
         }
         for (int index = 0; index < filler_bits; ++index) {
             prior_one[static_cast<size_t>(index)] += kKnownZeroLlr;
@@ -721,6 +731,7 @@ BlockDecode decode_block_fast(
     int filler_bits,
     int max_iterations,
     bool segmented,
+    float extrinsic_scale,
     int give_up_after
 ) {
     FastWorkspace& w = workspace();
@@ -745,6 +756,7 @@ BlockDecode decode_block_fast(
         w.prior_one[static_cast<size_t>(index)] = kKnownZeroLlr;
     }
     std::fill(w.candidate.begin(), w.candidate.end(), 0);
+    const float scale = extrinsic_scale;
     bool crc_ok = false;
     std::string reason = "max_iterations";
     int used_iterations = max_iterations;
@@ -753,7 +765,7 @@ BlockDecode decode_block_fast(
                          w.posterior.data(), w.extrinsic.data());
         for (size_t index = 0; index < k; ++index) {
             const int source = permutation[index];
-            w.prior_two[index] = w.extrinsic[static_cast<size_t>(source)]
+            w.prior_two[index] = scale * w.extrinsic[static_cast<size_t>(source)]
                 + (source < filler_bits ? kKnownZeroLlr : 0.0F);
         }
         constituent_fast(w.sys_two.data(), w.par_two.data(), w.prior_two.data(), k, w,
@@ -785,7 +797,7 @@ BlockDecode decode_block_fast(
         }
         std::fill(w.prior_one.begin(), w.prior_one.end(), 0.0F);
         for (size_t index = 0; index < k; ++index) {
-            w.prior_one[static_cast<size_t>(permutation[index])] = w.extrinsic[index];
+            w.prior_one[static_cast<size_t>(permutation[index])] = scale * w.extrinsic[index];
         }
         for (int index = 0; index < filler_bits; ++index) {
             w.prior_one[static_cast<size_t>(index)] += kKnownZeroLlr;
@@ -906,21 +918,27 @@ PyObject* decode_frame(PyObject* args, bool fast) {
     Py_ssize_t information_bits = 0;
     int filler_bits = 0;
     int max_iterations = 0;
+    double extrinsic_scale = 0.0;
     int give_up_after = 0;
     if (!PyArg_ParseTuple(
             args,
-            "OnOiOi|i",
+            "OnOiOid|i",
             &observations_object,
             &information_bits,
             &block_sizes_object,
             &filler_bits,
             &qpp_object,
             &max_iterations,
+            &extrinsic_scale,
             &give_up_after
         )) {
         return nullptr;
     }
     try {
+        if (!(extrinsic_scale > 0.0 && extrinsic_scale <= 1.0)) {
+            throw std::runtime_error("extrinsic_scale must be in (0, 1]");
+        }
+        const float scale = static_cast<float>(extrinsic_scale);
         if (give_up_after < 0) {
             throw std::runtime_error("give_up_after must be non-negative");
         }
@@ -970,6 +988,7 @@ PyObject* decode_frame(PyObject* args, bool fast) {
                         index == 0 ? plan.filler_bits : 0,
                         max_iterations,
                         plan.segmented(),
+                        scale,
                         give_up_after
                     );
                 } else {
@@ -984,7 +1003,8 @@ PyObject* decode_frame(PyObject* args, bool fast) {
                         plan.qpp[index].second,
                         index == 0 ? plan.filler_bits : 0,
                         max_iterations,
-                        plan.segmented()
+                        plan.segmented(),
+                        scale
                     );
                 }
                 offset += coded_size;
@@ -1186,8 +1206,10 @@ PyObject* native_viterbi(PyObject*, PyObject* args) {
 PyMethodDef methods[] = {
     {"encode", native_encode, METH_VARARGS, "Encode one complete information frame."},
     {"decode", native_decode, METH_VARARGS,
-     "Decode one complete positive-for-zero LLR frame (float32 kernel; optional "
-     "give_up_after iteration for hopeless blocks, 0 = never)."},
+     "Decode one complete positive-for-zero LLR frame (float32 kernel): "
+     "observations, information bits, block sizes, filler bits, QPP pairs, "
+     "max_iterations, extrinsic_scale in (0, 1], optional give_up_after "
+     "iteration for hopeless blocks (0 = never)."},
     {"decode_reference", native_decode_reference, METH_VARARGS,
      "Decode one frame with the original double-precision reference kernel."},
     {"viterbi", native_viterbi, METH_VARARGS, "Decode one terminated rate-1/N convolutional frame."},
@@ -1205,5 +1227,10 @@ PyModuleDef module = {
 }  // namespace
 
 PyMODINIT_FUNC PyInit__turbo_native() {
-    return PyModule_Create(&module);
+    PyObject* created = PyModule_Create(&module);
+    if (created != nullptr && PyModule_AddIntConstant(created, "api_version", kApiVersion) < 0) {
+        Py_DECREF(created);
+        return nullptr;
+    }
+    return created;
 }

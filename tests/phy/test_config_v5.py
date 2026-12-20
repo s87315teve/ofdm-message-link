@@ -68,6 +68,10 @@ def test_burst_config_carries_every_receive_key() -> None:
             "turbo_max_iterations": 4,
             "fft_backoff_samples": 5,
             "snr_fft_advance_samples": 4,
+            "pilot_tracking": "symbol",
+            "sig_channel_training": False,
+            "delay_window": "fixed",
+            "turbo_extrinsic_scale": 1.0,
         }
     )
 
@@ -86,6 +90,8 @@ def test_burst_config_carries_every_receive_key() -> None:
     assert rx.max_psdu_bytes == 9000 and rx.turbo_max_iterations == 4
     assert rx.fft_backoff_samples == 5
     assert rx.snr_fft_advance_samples == 4
+    assert rx.pilot_tracking == "symbol" and not rx.sig_channel_training
+    assert rx.delay_window == "fixed" and rx.turbo_extrinsic_scale == 1.0
 
 
 @pytest.mark.parametrize(
@@ -104,6 +110,11 @@ def test_burst_config_carries_every_receive_key() -> None:
         ("rx", "fft_backoff_samples", -1),
         ("rx", "snr_fft_advance_samples", 9),
         ("rx", "snr_fft_advance_samples", -1),
+        ("rx", "pilot_tracking", "frame"),
+        ("rx", "sig_channel_training", "yes"),
+        ("rx", "delay_window", 12),
+        ("rx", "turbo_extrinsic_scale", 0.0),
+        ("rx", "turbo_extrinsic_scale", 1.2),
         ("rx", "unknown", True),
     ],
 )

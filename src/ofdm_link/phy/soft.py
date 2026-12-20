@@ -107,6 +107,28 @@ def soft_demap_symbols(
     )
 
 
+def decision_error_power(symbols: ArrayLike, mcs: MCS) -> NDArray[np.float64]:
+    """Squared distance of each equalized symbol to the nearest constellation point.
+
+    All three constellations are square grids of odd multiples of one
+    half-spacing, so each axis is rounded to its nearest level on its own.
+    """
+
+    mode = _require_mcs(mcs)
+    values = np.asarray(symbols)
+    half_spacing, outer = {
+        MCS.QPSK: (1.0 / np.sqrt(2.0), 1),
+        MCS.QAM16: (1.0 / np.sqrt(10.0), 3),
+        MCS.QAM64: (1.0 / np.sqrt(42.0), 7),
+    }[mode]
+    power = np.zeros(values.shape, dtype=np.float64)
+    for axis in (values.real, values.imag):
+        amplitude = np.abs(axis) / half_spacing  # levels at 1, 3, ... outer
+        level = np.minimum(2.0 * np.floor(amplitude / 2.0) + 1.0, outer)
+        power += (amplitude - level) ** 2
+    return power * half_spacing**2
+
+
 def llrs_to_hard_bits(llrs: ArrayLike) -> NDArray[np.uint8]:
     """Slice the project convention: negative selects bit 1, else bit 0."""
 

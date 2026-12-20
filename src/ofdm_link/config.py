@@ -105,6 +105,12 @@ class RxConfigSection:
     # Measurement option: start both FFT windows of the preamble SNR estimate
     # this many samples early (0-8).  0 is the v2.1.0 estimate.
     snr_fft_advance_samples: int = 0
+    # The v3 receiver improvements, each switchable back to the v2.x
+    # behaviour (V5RxConfig documents them): "symbol" / false / "fixed" / 1.0.
+    pilot_tracking: str = "burst"
+    sig_channel_training: bool = True
+    delay_window: str = "auto"
+    turbo_extrinsic_scale: float = 0.75
 
 
 @dataclass(frozen=True)
@@ -945,12 +951,15 @@ def _rx_section(phy_raw: Mapping[str, Any]) -> RxConfigSection:
         "acquisition_prefilter",
         "ltf_average",
         "channel_smoothing",
+        "sig_channel_training",
     }
     numbers = {
         "v5_detection_threshold": (0.02, 1.0),
         "v5_stf_threshold": (0.10, 1.0),
         "v5_correlation_threshold": (0.10, 1.0),
         "v5_balance_ratio": (0.05, 1.0),
+        # (0, 1] in the decoder; below 0.05 it passes nothing useful on.
+        "turbo_extrinsic_scale": (0.05, 1.0),
     }
     _only_keys(
         raw,
@@ -964,6 +973,8 @@ def _rx_section(phy_raw: Mapping[str, Any]) -> RxConfigSection:
             "turbo_max_iterations",
             "fft_backoff_samples",
             "snr_fft_advance_samples",
+            "pilot_tracking",
+            "delay_window",
         },
     )
     values: dict[str, Any] = {}
@@ -976,6 +987,10 @@ def _rx_section(phy_raw: Mapping[str, Any]) -> RxConfigSection:
         values["llr_noise_source"] = _choice(
             raw, "llr_noise_source", "phy.rx", {"max", "header", "ltf"}
         )
+    if "pilot_tracking" in raw:
+        values["pilot_tracking"] = _choice(raw, "pilot_tracking", "phy.rx", {"burst", "symbol"})
+    if "delay_window" in raw:
+        values["delay_window"] = _choice(raw, "delay_window", "phy.rx", {"auto", "fixed"})
     if "max_psdu_bytes" in raw:
         values["max_psdu_bytes"] = _bounded_int(raw, "max_psdu_bytes", "phy.rx", 19, 65535)
     if "turbo_max_iterations" in raw:

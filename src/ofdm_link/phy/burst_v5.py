@@ -50,10 +50,12 @@ from .burst import (
     _finite_tuple,
     _frozen_samples,
     _require_config,
+    realignment_shifts,
 )
 from .channel import (
     _TRAINING_BPSK_V1,
     SMOOTHING_RESIDUAL_LIMIT,
+    ChannelEstimate,
     EqualizedBatch,
     RefinedChannel,
     _numerology_indices,
@@ -81,8 +83,9 @@ from .mcs_table import (
 )
 from .ofdm import OfdmNumerology, modulate_ofdm, pilot_symbols
 from .psdu_codec import PsduDecodeResult, RateMatchedTurboCodec
+from .turbo import DEFAULT_EXTRINSIC_SCALE
 from .scrambler import descramble_llrs, scramble_bits
-from .soft import SoftDemapResult, soft_demap_symbols
+from .soft import SoftDemapResult, decision_error_power, soft_demap_symbols
 from .sync_v5 import (
     V5_FIXED_LENGTH,
     V5_SIG_OFFSET,
@@ -207,8 +210,8 @@ def v5_burst_sample_count(entry: McsTableEntry, body_bytes: int) -> int:
 
 
 @lru_cache(maxsize=4)
-def _codec(max_iterations: int) -> RateMatchedTurboCodec:
-    return RateMatchedTurboCodec(max_iterations=max_iterations)
+def _codec(max_iterations: int, extrinsic_scale: float = DEFAULT_EXTRINSIC_SCALE) -> RateMatchedTurboCodec:
+    return RateMatchedTurboCodec(max_iterations=max_iterations, extrinsic_scale=extrinsic_scale)
 
 
 @lru_cache(maxsize=1)
@@ -386,6 +389,25 @@ def _decode_v5_acquired(
         )
 
     header_noise = _sig_noise_variance(header, equalized_sig)
+    if rx.channel_smoothing and (rx.sig_channel_training or rx.delay_window == "auto"):
+        least_squares, averaged = ltf.least_squares, 2 if rx.ltf_average else 1
+        if rx.sig_channel_training:
+            least_squares, averaged = _with_sig_training(
+                least_squares, averaged, corrected_sig, header, equalized_sig, settings
+            )
+        channel = refine_channel_estimate(
+            least_squares,
+            numerology,
+            preamble_noise_variance=ltf.noise_variance,
+            preamble_degrees_of_freedom=ltf.degrees_of_freedom,
+            averaged_symbols=averaged,
+            select_delay_window=rx.delay_window == "auto",
+        ).estimate
+    elif rx.sig_channel_training:
+        channel, _ = _with_sig_training(
+            ltf.least_squares, 2 if rx.ltf_average else 1, corrected_sig, header,
+            equalized_sig, settings,
+        )
     noise_variance = {
         "max": max(header_noise, refined.noise_variance),
         "header": header_noise,
@@ -406,6 +428,7 @@ def _decode_v5_acquired(
             corrected_payload, (0, payload_sample_count - corrected_payload.size)
         )
     magnitude_correction = entry.modulation is not MCS.QPSK
+    burst_model = rx.pilot_tracking == "burst"
     try:
         # Slopes are unwrapped along time, so a drift past 2.3 samples -- where
         # pilots 14 carriers apart alias -- still reads as what it is.
@@ -417,6 +440,7 @@ def _decode_v5_acquired(
             pilot_version=settings.pilot_version,
             correct_pilot_magnitude=magnitude_correction,
             track_slope_in_time=True,
+            burst_pilot_model=burst_model,
         )
         corrected_payload, tracking = _apply_sample_clock_tracking(
             corrected_sig,
@@ -435,6 +459,16 @@ def _decode_v5_acquired(
                 f"truncated payload: need {logical_burst_end} samples, received {values.size}",
                 required_sample_count=logical_burst_end,
             )
+        # A realigned window read d samples late adds 2 pi d / N per carrier
+        # to that symbol's slope: a known step on the burst model's line.
+        steps = (
+            2.0 * np.pi / numerology.fft_size * realignment_shifts(
+                V5_FIXED_LENGTH, payload_sample_count, tracking.applied_correction_ppm,
+                numerology,
+            )
+            if burst_model and tracking.applied_correction_ppm != 0.0
+            else None
+        )
         equalized_payload = (
             provisional
             if tracking.applied_correction_ppm == 0.0
@@ -446,13 +480,21 @@ def _decode_v5_acquired(
                 pilot_version=settings.pilot_version,
                 correct_pilot_magnitude=magnitude_correction,
                 track_slope_in_time=True,
+                burst_pilot_model=burst_model,
+                slope_steps_rad_per_carrier=steps,
             )
         )
         payload_symbols = equalized_payload.data_symbols.reshape(-1)
+        symbol_variances = equalized_payload.post_equalization_noise_variance(noise_variance)
+        if burst_model and rx.llr_noise_source == "max" and input_noise_variance is None:
+            # noise_variance was measured at the head of the burst.  Where the
+            # payload itself shows more error, its LLRs are scaled by that.
+            measured = _decision_noise_variance(equalized_payload, entry.modulation)
+            symbol_variances = symbol_variances * np.maximum(
+                1.0, measured / noise_variance
+            )[:, np.newaxis]
         soft: SoftDemapResult = soft_demap_symbols(
-            payload_symbols,
-            entry.modulation,
-            equalized_payload.post_equalization_noise_variance(noise_variance).reshape(-1),
+            payload_symbols, entry.modulation, symbol_variances.reshape(-1)
         )
         llrs = descramble_llrs(soft.llrs, header.scrambler_seed)
     except BurstDecodeError:
@@ -462,7 +504,7 @@ def _decode_v5_acquired(
 
     decoder_started = time.perf_counter()
     try:
-        result = _codec(rx.turbo_max_iterations).decode(llrs, geometry)
+        result = _codec(rx.turbo_max_iterations, rx.turbo_extrinsic_scale).decode(llrs, geometry)
     except (TypeError, ValueError, RuntimeError) as error:
         raise BurstDecodeError(f"payload frame decode failed: {error}") from error
     decoder_latency = time.perf_counter() - decoder_started
@@ -596,6 +638,65 @@ def _native_header_constants(pilot_version: int) -> tuple:
         np.ascontiguousarray(indices.data_indices, dtype=np.int64).tobytes(),
         np.ascontiguousarray(expected, dtype=np.complex128).tobytes(),
     )
+
+
+def _with_sig_training(
+    least_squares: ChannelEstimate,
+    averaged: int,
+    corrected_sig: NDArray[np.complex64],
+    header: V5Header,
+    equalized_sig: EqualizedBatch,
+    settings: BurstConfig,
+) -> tuple[ChannelEstimate, int]:
+    """The LTF estimate averaged with the three decoded SIG symbols as training.
+
+    A SIG whose CRC passed is known on every active carrier: its BPSK data
+    and its pilots.  Each symbol's estimate is turned back by the common
+    phase the SIG equalizer measured against the LTF estimate (CFO residue,
+    phase noise), so all estimates share the LTF's phase reference; the
+    timing they share through the FFT backoff needs nothing.  Returns the
+    per-carrier average and how many symbols it holds.
+    """
+
+    numerology = settings.numerology
+    indices = _numerology_indices(numerology)
+    block = numerology.fft_size + numerology.cp_length
+    blocks = corrected_sig.reshape(-1, block)[:, numerology.cp_length:]
+    received = np.fft.fft(blocks, axis=1, norm="ortho")[:, indices.active_bins]
+    known = np.empty(received.shape, dtype=np.complex128)
+    known[:, indices.data_indices] = v5_header_symbols(header).reshape(received.shape[0], -1)
+    known[:, indices.pilot_indices] = pilot_symbols(
+        received.shape[0], first_symbol_index=0, version=settings.pilot_version
+    )
+    rotation = np.exp(-1j * np.asarray(equalized_sig.common_phase_rad))[:, None]
+    total = averaged * least_squares.coefficients.astype(np.complex128) + np.sum(
+        received / known * rotation, axis=0
+    )
+    count = averaged + received.shape[0]
+    return (
+        ChannelEstimate((total / count).astype(np.complex64), least_squares.active_carriers),
+        count,
+    )
+
+
+def _decision_noise_variance(
+    equalized: EqualizedBatch, modulation: MCS
+) -> NDArray[np.float64]:
+    """Pre-equalization error variance of each payload symbol, from its own decisions.
+
+    The mean squared distance of the symbol's equalized data to the nearest
+    constellation point.  When the channel moves within a burst, the tail's
+    error is the channel estimate's, hundreds of times the noise measured on
+    the preamble (and a gain that falls for a few symbols spoils just those);
+    LLRs scaled by the preamble's noise are then nearly all at the clip, the
+    wrong ones too, and the Turbo decoder cannot overrule them, least of all
+    with scaled extrinsics.  Wrong decisions only make this estimate too
+    small, so on a channel that stands still it stays around or below the
+    noise and changes next to nothing.
+    """
+
+    error = decision_error_power(equalized.data_symbols, modulation)
+    return np.mean(error / equalized.noise_enhancement, axis=1)
 
 
 def _diagnostic_variance(value: float) -> float | None:

@@ -142,12 +142,47 @@ class TurboDecodeResult:
     report: TurboDecodeReport
 
 
+#: Scaled Max-Log-MAP (Vogt & Finger, Electron. Lett. 2000): each constituent
+#: decoder passes the other this fraction of its extrinsic LLRs.  1.0 is the
+#: unscaled decoder of v2.x.  Set per receiver: ``phy.rx.turbo_extrinsic_scale``.
+#: The portable Log-MAP oracle in this module is exact Log-MAP and has no scale.
+DEFAULT_EXTRINSIC_SCALE = 0.75
+#: The native module's call signatures this file is written for.
+NATIVE_API_VERSION = 2
+
+
+class TurboNativeOutdatedError(Exception):
+    """The compiled Turbo core is older than this source (rebuild it).
+
+    Raised, never turned into a decode failure: an old build would decode
+    every burst with the wrong arguments, or not at all, and look like a
+    bad channel.  ``rsync -a`` keeps the old build's newer time stamp, so
+    ``build_ext`` may skip it: force the rebuild with ``build_ext --force``.
+    """
+
+
+def validate_extrinsic_scale(scale: object) -> float:
+    if isinstance(scale, bool) or not isinstance(scale, (int, float)):
+        raise ValueError("extrinsic_scale must be a number in (0, 1]")
+    value = float(scale)
+    if not 0.0 < value <= 1.0:
+        raise ValueError("extrinsic_scale must be in (0, 1]")
+    return value
+
+
 class NativeTurboFecAdapter:
     """Whole-frame adapter around the private compiled Max-Log-MAP core."""
 
-    def __init__(self, *, max_information_bits: int, max_iterations: int = 8) -> None:
+    def __init__(
+        self,
+        *,
+        max_information_bits: int,
+        max_iterations: int = 8,
+        extrinsic_scale: float = DEFAULT_EXTRINSIC_SCALE,
+    ) -> None:
         if type(max_iterations) is not int or max_iterations not in {2, 4, 6, 8}:
             raise ValueError("max_iterations must be one of 2, 4, 6, or 8")
+        self._extrinsic_scale = validate_extrinsic_scale(extrinsic_scale)
         self._profile = FecProfile(
             name="lte-derived-turbo-r1/3",
             decision_mode="turbo",
@@ -165,6 +200,10 @@ class NativeTurboFecAdapter:
     @property
     def max_iterations(self) -> int:
         return self._max_iterations
+
+    @property
+    def extrinsic_scale(self) -> float:
+        return self._extrinsic_scale
 
     @property
     def last_decode_report(self) -> TurboDecodeReport | None:
@@ -254,6 +293,7 @@ class NativeTurboFecAdapter:
                 plan.filler_bit_count,
                 _qpp_for_plan(plan),
                 self.max_iterations,
+                self._extrinsic_scale,
             )
             if native_backend.requested("turbo") == "python":
                 # The original double-precision kernel: the reference.
@@ -328,6 +368,30 @@ def hopeless_block_give_up() -> int:
     return _GIVE_UP["after"]
 
 
+def require_current_native_turbo() -> None:
+    """Fail now, with the fix in the message, if the built Turbo core is stale.
+
+    A missing build is not an error here (wire v1 runs without it); an
+    outdated one is.
+    """
+
+    try:
+        from . import _turbo_native
+    except ImportError:
+        return
+    _check_native_api(_turbo_native)
+
+
+def _check_native_api(module) -> None:
+    found = getattr(module, "api_version", 1)
+    if found != NATIVE_API_VERSION:
+        raise TurboNativeOutdatedError(
+            f"the built Turbo core ({module.__file__}) has call signature version {found}, "
+            f"this source needs {NATIVE_API_VERSION}: rebuild it with "
+            "`python setup.py build_ext --inplace --force` from the repository root"
+        )
+
+
 def _native_module():
     """Import the private extension only when the Turbo adapter is used."""
 
@@ -339,7 +403,7 @@ def _native_module():
             "with `python -m pip install -e .` from the repository root, or select "
             "wire v1 with the convolutional_hard profile"
         ) from error
-
+    _check_native_api(_turbo_native)
     return _turbo_native
 
 

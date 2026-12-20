@@ -601,3 +601,189 @@ def test_common_phase_only_equalization_removes_one_phase_and_reports_no_slope()
     assert np.allclose(batch.data_symbols.reshape(-1), symbols, atol=1e-4)
     with pytest.raises(ChannelEstimationError):
         equalize_with_pilots(received, estimate, numerology, common_phase_only=1)  # type: ignore[arg-type]
+
+
+def _burst_model_case(rng, symbols, noise_std, steps_samples=None):
+    numerology = OfdmNumerology()
+    payload = np.exp(2j * np.pi * rng.integers(0, 4, symbols * 48) / 4).astype(np.complex64)
+    waveform = modulate_ofdm(payload, numerology, first_symbol_index=3)
+    line = -2.0 * np.pi * np.linspace(0.2, 1.4, symbols) / 64
+    steps = (
+        np.zeros(symbols)
+        if steps_samples is None
+        else 2.0 * np.pi * np.asarray(steps_samples, dtype=float) / 64
+    )
+    cpe = np.cumsum(rng.normal(0.0, 0.05, symbols)) + 0.4  # phase noise: new every symbol
+    channel = (
+        np.linspace(0.5, 1.4, 52) * np.exp(1j * np.linspace(-1.0, 2.0, 52))
+    ).astype(np.complex64)
+    received = _apply_frequency_response_and_phase(
+        waveform.samples, numerology, channel, cpe, line + steps
+    )
+    received = received + noise_std * (
+        rng.standard_normal(received.size) + 1j * rng.standard_normal(received.size)
+    ) / np.sqrt(2)
+    estimate = ChannelEstimate(channel, numerology.active_carriers)
+    return received, estimate, numerology, payload, line + steps, cpe
+
+
+def test_burst_pilot_model_fits_one_slope_line_and_a_common_phase_per_symbol() -> None:
+    rng = np.random.default_rng(5)
+    shifts = np.repeat([0, 1, 2], 40)
+    received, estimate, numerology, payload, slope, cpe = _burst_model_case(
+        rng, 120, 0.0, shifts
+    )
+
+    result = equalize_with_pilots(
+        received, estimate, numerology, first_symbol_index=3, track_slope_in_time=True,
+        burst_pilot_model=True, slope_steps_rad_per_carrier=2 * np.pi * shifts / 64,
+    )
+
+    np.testing.assert_allclose(result.phase_slope_rad_per_carrier, slope, atol=1e-5)
+    np.testing.assert_allclose(result.common_phase_rad, np.angle(np.exp(1j * cpe)), atol=1e-4)
+    np.testing.assert_allclose(result.data_symbols.reshape(-1), payload, atol=1e-3)
+
+
+@pytest.mark.parametrize("magnitude", [False, True])
+def test_burst_pilot_model_leaves_less_pilot_noise_on_the_data(magnitude: bool) -> None:
+    # Four pilots per symbol: a per-symbol slope (and magnitude) fit adds
+    # their noise to every carrier; the burst model averages it away and
+    # still follows a common phase that changes every symbol.
+    rng = np.random.default_rng(11)
+    received, estimate, numerology, payload, _, _ = _burst_model_case(rng, 200, 0.3)
+    errors = {}
+    for burst in (False, True):
+        result = equalize_with_pilots(
+            received, estimate, numerology, first_symbol_index=3, track_slope_in_time=True,
+            burst_pilot_model=burst, correct_pilot_magnitude=magnitude,
+        )
+        errors[burst] = np.mean(np.abs(result.data_symbols.reshape(-1) - payload) ** 2)
+    ratio_db = 10 * np.log10(errors[False] / errors[True])
+    assert ratio_db > (1.0 if magnitude else 0.4)
+
+
+@pytest.mark.parametrize("noise_std", [0.05, 0.3])
+def test_burst_pilot_model_follows_a_channel_that_changes_within_the_burst(noise_std) -> None:
+    # A flat fade of +-2 dB that rises and falls once, and a delay that
+    # wanders by +-0.25 sample, within 300 symbols: the per-symbol fit
+    # follows both by construction; the burst model must not do worse.
+    # (Its first version had one magnitude drift line per burst and lost
+    # 8 dB here, review 2026-12-18.)
+    rng = np.random.default_rng(23)
+    symbols = 300
+    numerology = OfdmNumerology()
+    payload = np.exp(2j * np.pi * rng.integers(0, 4, symbols * 48) / 4).astype(np.complex64)
+    waveform = modulate_ofdm(payload, numerology, first_symbol_index=3)
+    time = np.arange(symbols)
+    slope = -2.0 * np.pi * (0.3 + 0.25 * np.sin(2 * np.pi * time / symbols)) / 64
+    cpe = np.cumsum(rng.normal(0.0, 0.05, symbols))
+    channel = (np.linspace(0.6, 1.3, 52) * np.exp(1j * np.linspace(-1.0, 2.0, 52))).astype(
+        np.complex64
+    )
+    received = _apply_frequency_response_and_phase(
+        waveform.samples, numerology, channel, cpe, slope
+    ).reshape(symbols, -1)
+    received *= 10 ** (2.0 * np.sin(2 * np.pi * time / symbols + 0.7) / 20)[:, None]
+    received = received.reshape(-1) + noise_std * (
+        rng.standard_normal(received.size) + 1j * rng.standard_normal(received.size)
+    ) / np.sqrt(2)
+    estimate = ChannelEstimate(channel, numerology.active_carriers)
+    errors = {}
+    for burst in (False, True):
+        result = equalize_with_pilots(
+            received, estimate, numerology, first_symbol_index=3, track_slope_in_time=True,
+            burst_pilot_model=burst, correct_pilot_magnitude=True,
+        )
+        errors[burst] = np.mean(np.abs(result.data_symbols.reshape(-1) - payload) ** 2)
+    # Measured margins 1.6 dB (noise 0.05) and 2.1 dB (noise 0.3).
+    assert 10 * np.log10(errors[False] / errors[True]) > (0.5 if noise_std < 0.1 else 1.0)
+
+
+def test_burst_pilot_model_takes_a_gain_step_from_the_symbols_own_pilots(monkeypatch) -> None:
+    # 2.5 dB down for four symbols: averaged over the 33-symbol window it all
+    # but vanishes, so those symbols would keep a 25 % amplitude error.
+    rng = np.random.default_rng(37)
+    received, estimate, numerology, payload, _, _ = _burst_model_case(rng, 120, 0.05)
+    fallen = received.reshape(120, -1).copy()
+    fallen[60:64] *= 10 ** (-2.5 / 20)
+    errors = {}
+    for name, samples in (("steady", received), ("fallen", fallen.reshape(-1))):
+        result = equalize_with_pilots(
+            samples, estimate, numerology, first_symbol_index=3, track_slope_in_time=True,
+            burst_pilot_model=True, correct_pilot_magnitude=True,
+        )
+        error = np.abs(result.data_symbols - payload.reshape(120, 48)) ** 2
+        errors[name] = error.mean(axis=1)
+    noise = errors["steady"].mean()
+    assert errors["fallen"][60:64].mean() < 3 * noise  # the noise itself rises by 2.5 dB
+    np.testing.assert_allclose(
+        np.delete(errors["fallen"], np.s_[60:64]).mean(), noise, rtol=0.15
+    )
+
+    # A steady channel keeps the window's average: next to no pilot noise added.
+    monkeypatch.setattr("ofdm_link.phy.channel._GAIN_STEP_SIGMAS", np.inf)
+    window_only = equalize_with_pilots(
+        received, estimate, numerology, first_symbol_index=3, track_slope_in_time=True,
+        burst_pilot_model=True, correct_pilot_magnitude=True,
+    )
+    error = np.abs(window_only.data_symbols - payload.reshape(120, 48)) ** 2
+    assert noise < 1.02 * error.mean()
+
+
+def test_burst_pilot_model_needs_the_time_tracked_slope() -> None:
+    received, estimate, numerology = _equalizable_batch()
+    with pytest.raises(ChannelEstimationError):
+        equalize_with_pilots(received, estimate, numerology, burst_pilot_model=True)
+    with pytest.raises(ChannelEstimationError):
+        equalize_with_pilots(
+            received, estimate, numerology, track_slope_in_time=True,
+            slope_steps_rad_per_carrier=np.zeros(4),
+        )
+    with pytest.raises(ChannelEstimationError):
+        equalize_with_pilots(
+            received, estimate, numerology, track_slope_in_time=True, burst_pilot_model=True,
+            slope_steps_rad_per_carrier=np.zeros(3),
+        )
+
+
+def _ls_with_taps(rng, taps, lags, noise_variance):
+    from ofdm_link.phy.channel import ChannelEstimate
+
+    numerology = OfdmNumerology()
+    carriers = np.asarray(numerology.active_carriers)
+    truth = np.exp(-2j * np.pi * np.outer(carriers, np.asarray(lags)) / 64) @ np.asarray(taps)
+    noise = rng.standard_normal(carriers.size) + 1j * rng.standard_normal(carriers.size)
+    measured = truth + np.sqrt(noise_variance / 2) * noise
+    return truth, ChannelEstimate(measured.astype(np.complex64), numerology.active_carriers)
+
+
+def test_delay_window_selection_shortens_a_short_channel_and_cuts_its_error() -> None:
+    from ofdm_link.phy.channel import refine_channel_estimate
+
+    rng = np.random.default_rng(3)
+    errors = {False: [], True: []}
+    for _ in range(200):
+        truth, ls = _ls_with_taps(rng, [0.9, 0.3 - 0.2j, 0.1j], [0, 1, 2], 0.02)
+        for select in errors:
+            fitted = refine_channel_estimate(
+                ls, preamble_noise_variance=0.02, preamble_degrees_of_freedom=52,
+                select_delay_window=select,
+            ).estimate.coefficients
+            errors[select].append(np.mean(np.abs(fitted - truth) ** 2))
+    # 8 taps instead of 20: about 10 log10(20 / 8) = 4 dB less estimation noise.
+    assert 10 * np.log10(np.mean(errors[False]) / np.mean(errors[True])) > 3.0
+
+
+def test_delay_window_selection_keeps_a_real_late_path() -> None:
+    from ofdm_link.phy.channel import refine_channel_estimate
+
+    rng = np.random.default_rng(4)
+    for _ in range(100):
+        # A path at 1.4 us, 20 dB below the first, with the estimate 30 dB clean:
+        # far above the noise the short windows would remove, so it must stay.
+        truth, ls = _ls_with_taps(rng, [1.0, 0.1], [0, 14], 0.001)
+        fitted = refine_channel_estimate(
+            ls, preamble_noise_variance=0.001, preamble_degrees_of_freedom=52,
+            select_delay_window=True,
+        ).estimate.coefficients
+        assert np.mean(np.abs(fitted - truth) ** 2) < 0.002

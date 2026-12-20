@@ -147,11 +147,15 @@
 | `acquisition_prefilter` | `false` | 實驗。acquisition 前先低通到資料頻帶（兩種都用） |
 | `ltf_average` | `true` | 實驗。`false` 只用第一個 LTF symbol 估 channel |
 | `channel_smoothing` | `true` | 實驗。`false` 用沒有平滑的 LS estimate |
-| `llr_noise_source` | `max` | 實驗。`max`、`header`（SIG 量的）或 `ltf`。三者實測結果相同 |
+| `llr_noise_source` | `max` | 實驗。`max`、`header`（SIG 量的）或 `ltf`。`pilot_tracking: burst`（預設）時，`max` 還會逐 symbol 和 payload 自己的判決誤差（同一個 symbol 的 48 個載波平均）取較大值，burst 內通道或增益會變時才有作用；通道不變時三者實測結果相同 |
 | `max_psdu_bytes` | 16384 | SIG 可以宣告的最大 PSDU（19–65535） |
 | `turbo_max_iterations` | 8 | Turbo iteration 上限（2、4、6、8） |
 | `fft_backoff_samples` | 3 | 每個 v5 FFT window 提早進入 cyclic prefix 幾個 sample（0–8） |
 | `snr_fft_advance_samples` | 0 | 量測選項（v2.1.1 起）：preamble SNR 估計的兩個 LTF FFT window 提早幾個 sample（0–8）。只改 SNR 的讀值（`link_snr`、`--events` 的 `snr_db`、給 link adaptation 的 feedback），不改解碼。0 是 v2.1.0 的估計；`node_app --snr-fft-advance` 可以覆寫 |
+| `pilot_tracking` | `burst` | v3 起，`burst` 或 `symbol`。`burst` 用整個 burst 的 pilot 估相位斜率與振幅，少把 pilot 的雜訊加到資料上；`symbol` 是 v2.x 的做法，每個 symbol 只用自己的四個 pilot |
+| `sig_channel_training` | `true` | v3 起，`true` 或 `false`。`true` 把 CRC 通過的 SIG 當成另外三個訓練符號，重估 payload 的通道；`false` 是 v2.x |
+| `delay_window` | `auto` | v3 起，`auto` 或 `fixed`。`auto` 每個 burst 選最短、又不丟掉真實路徑的延遲窗（8、12、16 或 20 taps）來平滑通道；`fixed` 固定 20，是 v2.x |
+| `turbo_extrinsic_scale` | 0.75 | v3 起，0.05–1.0。Turbo 兩個 constituent decoder 交換的 extrinsic LLR 乘的倍率，用來補償 max-log 的高估；1.0 是 v2.x。把 `pilot_tracking` 改回 `symbol` 時建議也設 1.0 |
 
 `duplex`（只有 `node_app` 讀；`tx_app` 與 `rx_app` 忽略它）：
 

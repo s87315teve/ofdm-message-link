@@ -1189,18 +1189,31 @@ def _realigned_symbols(
 
     block_length = config.numerology.fft_size + config.numerology.cp_length
     symbol_starts = np.arange(0, payload_sample_count, block_length)
-    centres = (
-        payload_start_from_preamble
-        + symbol_starts
-        + config.numerology.cp_length
-        + config.numerology.fft_size // 2
+    shifts = realignment_shifts(
+        payload_start_from_preamble, payload_sample_count, applied_ppm, config.numerology
     )
-    shifts = np.rint(centres * applied_ppm * 1e-6).astype(np.int64)
     first = payload_start_in_source + symbol_starts + shifts
     if first.min() < 0 or first.max() + block_length > source.size:
         raise BurstDecodeError("timing correction requires unavailable payload samples")
     rows = first[:, np.newaxis] + np.arange(block_length)[np.newaxis, :]
     return source[rows].reshape(-1).astype(np.complex64, copy=False)
+
+
+def realignment_shifts(
+    payload_start_from_preamble: int,
+    payload_sample_count: int,
+    applied_ppm: float,
+    numerology: OfdmNumerology,
+) -> NDArray[np.int64]:
+    """Whole samples each payload symbol is read late by :func:`_realigned_symbols`.
+
+    The timing correction at the symbol's FFT-window centre, rounded.
+    """
+
+    block_length = numerology.fft_size + numerology.cp_length
+    symbol_starts = np.arange(0, payload_sample_count, block_length)
+    centres = payload_start_from_preamble + symbol_starts + numerology.cp_length + numerology.fft_size // 2
+    return np.rint(centres * applied_ppm * 1e-6).astype(np.int64)
 
 
 def _linear_interpolate(

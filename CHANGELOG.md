@@ -2,7 +2,7 @@
 
 新到舊。哪些硬體在哪一版實測過，見 [docs/08 8.11](docs/08-measurements.md#811-v230-實測pc-與-jetson-xavier-nx)。
 
-## 下一版（分支 `v3`，W2 延遲，還沒打 tag）
+## 下一版（分支 `v3`，W2 延遲與 W3 接收端，還沒打 tag）
 
 **預設行為相對 v2.4.0 的改變：**
 
@@ -23,6 +23,19 @@
 **介面：** `UhdSampleSink` 的 `last_send_device_time`、`last_clock_pair` 換成 `take_on_air()` 與 `clock_pair`，`send(samples, ticket=None)`。**相容：** 空中格式、設定檔不變，命令列只多了選項，可以和 v2.4.0 的 node 互通。
 
 量測（GB10 上 B210 自發自收）：lead 5 ms 乾淨；補 sample 之後 1500/s 的 underflow 消失；lead 3 ms 仍偶有 late，留給 C++ 發射端或自動 lead。細節在 PRISM repo 的 `results/lotus_pond/2026-12-18_v2_upgrade/w2_latency/SLOT_B1_summary.md` 與 `SLOT_B2_summary.md`。
+
+### v5 接收端（W3，分支 `v3-rx`）
+
+空中格式與發射端不變。四項都預設開，`phy.rx` 可以各自關掉（[7.2 節](docs/07-reference.md#72-設定檔)），四項全關時和 v2.4.0 的接收端逐筆相同：
+
+- `pilot_tracking: burst`：相位斜率與振幅用整個 burst 的 pilot 估，共同相位仍逐 symbol；接收增益突然變化的 symbol 改用自己的 pilot。payload 的 LLR 雜訊逐 symbol 跟著 payload 自己的判決誤差調高，所以 burst 中途通道或增益改變時，壞掉的那幾個 symbol 不會再帶著飽和的錯誤 LLR 進 Turbo。
+- `sig_channel_training: true`：解出的 SIG 當訓練符號，重估 payload 的通道。
+- `delay_window: auto`：每個 burst 自己選通道平滑的延遲窗。
+- `turbo_extrinsic_scale: 0.75`：Turbo 的 extrinsic 乘 0.75。把 `pilot_tracking` 改回 `symbol` 時，這一項也改回 `1.0`：LLR 沒有跟著調整時，0.75 在 burst 內會變的通道上丟得比 1.0 多。
+
+**EVM 與 `effective_snr_db` 的刻度變了，新舊紀錄不能直接比：** 同一批 burst，新接收端讀到的 EVM 比 v2.4.0 好約 0.8 dB（MCS 8、10）到 1.8–2 dB（MCS 12–17），訊號本身沒有變。preamble SNR（`link_snr`、`--events` 的 `snr_db`）不受影響。
+
+量測（離線，用錄音與模擬，同一批樣本逐筆比）：10% 丟包需要的 SNR，固定通道的模擬少 1.6–2.9 dB，兩台對錄的錄音加雜訊少 1.4–2.1 dB；時速 20／40 km/h 的模擬沒有找到比 v2.4.0 差的情況，但 MCS 12–17 的長 burst（8 ms）兩版大多解不出來；下行 TX 80 的 4781 個 burst，v2.4.0 丟 100、新版丟 63（這批錄音也用來調過參數）。細節在 PRISM repo 的 `results/lotus_pond/2026-12-18_v2_rx/offline_ab/summary.md`。
 
 ## v2.4.0
 

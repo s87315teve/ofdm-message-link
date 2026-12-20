@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import zlib
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -25,6 +26,7 @@ from ofdm_link.phy import (
     v5_entries,
     v5_payload_geometry,
 )
+from ofdm_link.phy import burst_v5
 from ofdm_link.phy.burst import _decode_burst_with_acquisition, _header_candidates
 from ofdm_link.phy.burst_header import (
     _CRC,
@@ -292,6 +294,171 @@ def test_sample_clock_correction_keeps_the_payload_evm_flat(ppm: float) -> None:
     assert np.max(eighths) < -26.0
 
 
+@pytest.mark.parametrize(("mcs_index", "gain_db"), [(8, 0.2), (15, 0.8)])
+def test_burst_pilot_model_cuts_the_payload_error_under_phase_noise_and_drift(
+    mcs_index: int, gain_db: float
+) -> None:
+    # Per-symbol fits of four pilots added their noise to every carrier
+    # (phy audit 3.2; measured here about 0.35 dB for QPSK, 1.2 dB for 64QAM
+    # at 22 dB, more at lower SNR).  The burst
+    # model must keep less error and still follow phase noise that moves
+    # the common phase from one symbol to the next.
+    entry = mcs_entry(mcs_index)
+    body = _body(6000, mcs_index)
+    burst = encode_burst_v5(body, entry, scrambler_seed=3)
+    reference = map_symbols(
+        scramble_bits(RateMatchedTurboCodec().encode(body, burst.geometry), 3), entry.modulation
+    )
+    received, _ = apply_simulation_channel(
+        _framed(burst.samples, before=200, after=400),
+        SimulationChannelConfig(
+            sample_rate_offset_ppm=20.0, cfo_subcarriers=0.05, snr_db=22.0, seed=4,
+            phase_noise_rms_radians=0.05, phase_noise_corner_cycles_per_sample=0.001,
+        ),
+    )
+    error = {}
+    for tracking in ("symbol", "burst"):
+        decoded = decode_burst(
+            received.astype(np.complex64), BurstConfig(v5=V5RxConfig(pilot_tracking=tracking))
+        )
+        assert decoded.fcs_ok
+        error[tracking] = np.mean(np.abs(decoded.payload_symbols - reference) ** 2)
+    assert 10 * np.log10(error["symbol"] / error["burst"]) > gain_db
+
+
+def test_a_channel_that_moves_within_the_burst_does_not_lose_more_than_the_v2_receiver() -> None:
+    # 40 km/h at 5.8 GHz, 16QAM, 36 dB (experiments/rx_ab, tv40_m12_short):
+    # by the tail the channel has moved far from its estimate, and LLRs scaled
+    # by the preamble's noise were all at the clip, wrong ones included.  The
+    # v2 receiver loses a fifth of these bursts, the v3 one lost more until its
+    # LLRs took the error the payload itself shows.
+    entry = mcs_entry(12)
+    taps = np.exp(-np.arange(10) / 1.5)
+    taps = np.sqrt(taps / taps.sum() / (1 + 10**0.6))
+    taps[0] = np.sqrt(taps[0] ** 2 + 10**0.6 / (1 + 10**0.6))
+    configs = {
+        "v2": V5RxConfig(pilot_tracking="symbol", sig_channel_training=False,
+                         delay_window="fixed", turbo_extrinsic_scale=1.0),
+        "v3": V5RxConfig(),
+        "v3, preamble noise only": V5RxConfig(llr_noise_source="header"),
+    }
+    lost = dict.fromkeys(configs, 0)
+    for seed in range(80):
+        body = _body(943, seed)
+        received, _ = apply_simulation_channel(
+            _framed(encode_burst_v5(body, entry, scrambler_seed=5).samples, before=200, after=200),
+            SimulationChannelConfig(
+                taps=tuple(complex(tap) for tap in taps), snr_db=36.0, seed=seed,
+                fading_doppler_cycles_per_sample=215e-7, fading_rician_k_db=9.0,
+            ),
+        )
+        for name, rx in configs.items():
+            decoded = decode_burst(received.astype(np.complex64), BurstConfig(v5=rx))
+            lost[name] += not (decoded.fcs_ok and decoded.body == body)
+    assert lost["v2"] >= 8
+    assert lost["v3, preamble noise only"] >= 8
+    assert lost["v3"] <= 3
+
+
+def test_a_receive_gain_that_falls_for_a_few_symbols_loses_no_more_than_the_v2_receiver() -> None:
+    # The GB10's B210 loses 2-3 dB of receive gain for about 35 us whenever its
+    # Wi-Fi transmits (two-host recordings 2026-12-19): MCS 17 bursts hit by it
+    # were lost 37 times in 70 by the burst pilot model, 19 times by the v2
+    # receiver, because a magnitude averaged over 33 symbols misses a step of four.
+    entry = mcs_entry(17)
+    configs = {
+        "v2": V5RxConfig(pilot_tracking="symbol", sig_channel_training=False,
+                         delay_window="fixed", turbo_extrinsic_scale=1.0),
+        "v3": V5RxConfig(),
+    }
+    lost = dict.fromkeys(configs, 0)
+    for seed in range(60):
+        rng = np.random.default_rng([17, seed])
+        body = _body(943, seed)
+        samples = _framed(encode_burst_v5(body, entry, scrambler_seed=5).samples)
+        fall = int(rng.integers(900, samples.size - 600))
+        samples[fall : fall + 350] *= 10 ** (-2.5 / 20)
+        received = _awgn(samples, 24.0, rng, float(np.mean(np.abs(samples) ** 2)))
+        for name, rx in configs.items():
+            decoded = decode_burst(received, BurstConfig(v5=rx))
+            lost[name] += not (decoded.fcs_ok and decoded.body == body)
+    assert lost["v3"] <= lost["v2"]
+    assert lost["v3"] <= 3
+
+
+@pytest.mark.parametrize("mcs_index", [8, 12, 15])
+@pytest.mark.parametrize("snr_db", [2.0, 25.0])
+def test_decision_noise_follows_the_error_and_never_exceeds_static_noise(
+    mcs_index: int, snr_db: float
+) -> None:
+    modulation = mcs_entry(mcs_index).modulation
+    bits_per_symbol = {MCS.QPSK: 2, MCS.QAM16: 4, MCS.QAM64: 6}[modulation]
+    rng = np.random.default_rng(mcs_index)
+    symbols = 200
+    points = map_symbols(
+        rng.integers(0, 2, symbols * 48 * bits_per_symbol, dtype=np.uint8), modulation
+    ).reshape(symbols, 48)
+    noise = (rng.standard_normal((symbols, 48)) + 1j * rng.standard_normal((symbols, 48))) / 2**0.5
+    enhancement = np.broadcast_to(np.linspace(0.5, 3.0, 48), noise.shape)
+    variance = 10 ** (-snr_db / 10)
+    received = points + noise * np.sqrt(variance * enhancement)
+
+    def measure(data):
+        return burst_v5._decision_noise_variance(
+            SimpleNamespace(data_symbols=data, noise_enhancement=enhancement), modulation
+        )
+
+    static = measure(received)
+    assert static.shape == (symbols,)
+    assert np.mean(static) < 1.03 * variance
+    assert np.all(static < 1.8 * variance)  # 48 carriers: 14 % rms
+    if snr_db == 25.0 and modulation is not MCS.QAM64:
+        assert np.mean(static) > 0.9 * variance  # decisions right: the noise itself
+    # A tail whose channel has turned by 0.3 rad: far more error than noise.
+    moved = received.copy()
+    moved[150:] *= np.exp(0.3j)
+    if snr_db == 25.0:
+        assert np.mean(measure(moved)[150:]) > 1.7 * variance
+        np.testing.assert_allclose(measure(moved)[:150], static[:150])
+
+
+def test_pilot_tracking_is_validated() -> None:
+    with pytest.raises(Exception, match="pilot_tracking"):
+        V5RxConfig(pilot_tracking="frame")  # type: ignore[arg-type]
+    with pytest.raises(Exception, match="sig_channel_training"):
+        V5RxConfig(sig_channel_training=1)  # type: ignore[arg-type]
+    with pytest.raises(Exception, match="delay_window"):
+        V5RxConfig(delay_window="short")  # type: ignore[arg-type]
+
+
+def test_sig_training_and_delay_window_cut_the_payload_error() -> None:
+    # The SIG is known once its CRC passes: five training symbols instead of
+    # two (phy audit 3.3, about 0.45 dB), and a short channel needs fewer
+    # than the 20 taps the fixed window keeps.
+    entry = mcs_entry(8)
+    rng = np.random.default_rng(12)
+    errors = {"fixed": [], "sig": [], "sig+window": []}
+    configs = {
+        "fixed": V5RxConfig(sig_channel_training=False, delay_window="fixed"),
+        "sig": V5RxConfig(sig_channel_training=True, delay_window="fixed"),
+        "sig+window": V5RxConfig(sig_channel_training=True, delay_window="auto"),
+    }
+    for trial in range(8):
+        body = _body(900, trial)
+        burst = encode_burst_v5(body, entry, scrambler_seed=5)
+        reference = map_symbols(
+            scramble_bits(RateMatchedTurboCodec().encode(body, burst.geometry), 5),
+            entry.modulation,
+        )
+        received = _awgn(_framed(burst.samples, before=100), 4.0, rng, 0.8)
+        for name, rx in configs.items():
+            decoded = decode_burst(received, BurstConfig(v5=rx))
+            errors[name].append(np.mean(np.abs(decoded.payload_symbols - reference) ** 2))
+    gain = {name: 10 * np.log10(np.mean(errors["fixed"]) / np.mean(e)) for name, e in errors.items()}
+    assert gain["sig"] > 0.2
+    assert gain["sig+window"] > gain["sig"] + 0.2
+
+
 def test_truncated_burst_asks_for_the_signalled_length() -> None:
     entry = mcs_entry(9)
     burst = encode_burst_v5(_body(900, 1), entry, scrambler_seed=5)
@@ -365,6 +532,10 @@ def test_scrambler_whitens_a_constant_payload() -> None:
         V5RxConfig(llr_noise_source="ltf"),
         V5RxConfig(turbo_max_iterations=4),
         V5RxConfig(legacy_acquisition=False),
+        V5RxConfig(pilot_tracking="symbol"),
+        V5RxConfig(sig_channel_training=False),
+        V5RxConfig(delay_window="fixed"),
+        V5RxConfig(channel_smoothing=False, sig_channel_training=True),
     ],
 )
 def test_receiver_ablation_switches_still_decode(rx: V5RxConfig) -> None:
