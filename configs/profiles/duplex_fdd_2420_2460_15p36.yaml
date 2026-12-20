@@ -15,7 +15,7 @@
 #
 # The aggregate airtime cap is 5 ms: the receiver's timing correction covers
 # 80 000 samples at 50 ppm, 5.21 ms at 15.36 MS/s (configuration validation
-# refuses the 8 ms default here).
+# refuses 8 ms here).
 #
 # NOT measured with node_app: 15.36 MS/s has only been run one-way (tx_app ->
 # rx_app, 2026-11-11, NI USRP-2901 <-> B210, docs/08-measurements.md 8.10).

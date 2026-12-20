@@ -116,7 +116,7 @@ PSDU = │ delimiter │ frame 1 │ pad │ delimiter │ frame 2 │ pad │ �
 ```
 
 - TX 的 radio 可以接下一個 burst 時，把 queue 裡的 datagram 依序放進去，最多 32 個、16384 bytes、
-  8 ms airtime（`configs/default.yaml` 的 `mac.aggregation`）。Queue 只有一個 datagram 時不會等，直接送；
+  4 ms airtime（`configs/default.yaml` 的 `mac.aggregation`）。Queue 只有一個 datagram 時不會等，直接送；
   只有前一個 burst 開始還不到 4 ms（`min_burst_interval_ms`）時才會等到 4 ms，等的期間繼續裝進 datagram。
 - 每個 frame 保留自己的 sequence number 與 CRC-32，所以 RX 仍然以 datagram 計算遺失。
 - 整個 burst 的 FCS 失敗時，CRC-32 正確的 frame **照樣交付**；一個壞掉的 frame 只損失它自己。

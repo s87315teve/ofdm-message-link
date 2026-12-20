@@ -485,7 +485,7 @@ def test_aggregation_options_default_to_opportunistic_without_waiting():
     limits = options.resolve(_tx_args([])).aggregation
     assert limits.enabled is True
     assert limits.max_wait_s == 0.0
-    assert (limits.max_subframes, limits.max_burst_airtime_s) == (32, 0.008)
+    assert (limits.max_subframes, limits.max_burst_airtime_s) == (32, 0.004)
     assert limits.max_psdu_bytes == 16384
 
 
@@ -600,12 +600,12 @@ def test_the_evidence_banner_never_claims_acceptance():
 # not transmit and are not RF evidence.
 
 
-def _handoff_queue(capacity=8, lead=0.004, device_at=12.0):
+def _handoff_queue(capacity=8, lead=0.004, device_at=12.0, keyed_runs=False):
     """A hand-over queue whose device clock reads ``device_at`` now."""
 
     from ofdm_message_link.tx_timing import AutoLead, ClockRead, HandoffQueue, TxTiming
 
-    timing = TxTiming(5_000_000.0, AutoLead(lead), gap_s=20e-6)
+    timing = TxTiming(5_000_000.0, AutoLead(lead), gap_s=20e-6, keyed_runs=keyed_runs)
     now = time.monotonic()
     timing.observe_read(ClockRead(now, device_at, now))
     return HandoffQueue(capacity, timing)
@@ -623,58 +623,64 @@ def _tx_source(queue, gr, *, buffer=None, min_items=None):
 
 
 @pytest.mark.gnuradio
-def test_tx_source_block_emits_one_length_and_time_tagged_run_per_burst():
+@pytest.mark.parametrize("keyed", [False, True])
+def test_tx_source_block_tags_the_start_time_and_end_of_each_run(keyed):
     gr = pytest.importorskip("gnuradio.gr")
     blocks = pytest.importorskip("gnuradio.blocks")
     pmt = pytest.importorskip("pmt")
 
-    from ofdm_link.radio.uhd import TX_LENGTH_TAG, TX_TIME_TAG
-
-    queue = _handoff_queue()
+    queue = _handoff_queue(keyed_runs=keyed)
     # As UhdSampleSink.start builds it: room for the longest burst in one call.
-    source = _tx_source(queue, gr, buffer=1 << 18, min_items=83_840)
+    source = _tx_source(queue, gr, buffer=1 << 19, min_items=83_840)
     first = np.exp(1j * np.linspace(0, 6.0, 80_000)).astype(np.complex64)
     second = np.exp(1j * np.linspace(0, 3.0, 150)).astype(np.complex64)
     sent_at = time.monotonic()
     assert queue.enqueue(first, "a") is True
     assert queue.enqueue(second, "b") is True
+    total = first.size + second.size + keyed  # a keyed run ends with its closing sample
 
     collected = blocks.vector_sink_c()
     top = gr.top_block("tx_source_block_test")
     top.connect(source, collected)
     top.start()
     deadline = time.monotonic() + 2.0
-    while len(collected.data()) < first.size + second.size and time.monotonic() < deadline:
+    while len(collected.data()) < total and time.monotonic() < deadline:
         time.sleep(0.005)
     queue.shutdown()
     top.stop()
     top.wait()
 
     emitted = np.asarray(collected.data(), dtype=np.complex64)
-    assert emitted.size == first.size + second.size
-    np.testing.assert_allclose(emitted[: first.size], first, rtol=1e-5, atol=1e-6)
-    np.testing.assert_allclose(emitted[first.size :], second, rtol=1e-5, atol=1e-6)
+    assert emitted.size == total
+    both = np.concatenate((first, second, np.zeros(int(keyed))))
+    np.testing.assert_allclose(emitted, both, rtol=1e-5, atol=1e-6)
     tags = {(int(tag.offset), pmt.symbol_to_string(tag.key)): tag.value
             for tag in collected.tags()}
-    assert set(tags) == {(0, TX_LENGTH_TAG), (0, TX_TIME_TAG),
-                         (first.size, TX_LENGTH_TAG), (first.size, TX_TIME_TAG)}
-    assert pmt.to_long(tags[(0, TX_LENGTH_TAG)]) == first.size
-    assert pmt.to_long(tags[(first.size, TX_LENGTH_TAG)]) == second.size
+    # The appended burst has no tag at all: gr-uhd counts the run's time on.
+    runs = {(0, "tx_sob"), (0, "tx_time"), (total - 1, "tx_eob")}
+    if keyed:
+        runs |= {(total - 1, "tx_sob")}
+    else:
+        runs |= {(first.size - 1, "tx_eob"), (first.size, "tx_sob"), (first.size, "tx_time")}
+    assert set(tags) == runs
 
     def seconds(value):
         return pmt.to_uint64(pmt.tuple_ref(value, 0)) + pmt.to_double(pmt.tuple_ref(value, 1))
 
     stamped = queue.take_stamped()
     assert [ticket for ticket, *_ in stamped] == ["a", "b"]
-    t_first, t_second = seconds(tags[(0, TX_TIME_TAG)]), seconds(tags[(first.size, TX_TIME_TAG)])
-    assert (t_first, t_second) == (pytest.approx(stamped[0][1], abs=1e-9),
-                                   pytest.approx(stamped[1][1], abs=1e-9))
-    # The device clock read 12.0; the stamp is that clock at the hand-over plus
-    # the 4 ms lead; the second follows the first by its length and the gap.
+    t_first, t_second = stamped[0][1], stamped[1][1]
+    assert seconds(tags[(0, "tx_time")]) == pytest.approx(t_first, abs=1e-9)
+    if not keyed:
+        assert seconds(tags[(first.size, "tx_time")]) == pytest.approx(t_second, abs=1e-9)
+    # The device clock read 12.0; the stamp is that clock at the hand-over plus the
+    # 4 ms lead; the second follows the first by its length, and without keyed runs
+    # by the gap.
     at, read_at = stamped[0][3], queue.timing.clock.read.middle
     assert at > sent_at
     assert t_first == pytest.approx(12.0 + (at - read_at) + 0.004, abs=1e-9)
-    assert t_second == pytest.approx(t_first + first.size / 5e6 + 20e-6, abs=1e-9)
+    gap = 0.0 if keyed else 20e-6
+    assert t_second == pytest.approx(t_first + first.size / 5e6 + gap, abs=1e-9)
     assert queue.snapshot()["bursts_emitted"] == 2
 
 
@@ -687,7 +693,7 @@ def test_tx_source_block_emits_a_short_burst_promptly_after_idle():
     blocks = pytest.importorskip("gnuradio.blocks")
 
     queue = _handoff_queue()
-    source = _tx_source(queue, gr, buffer=1 << 18, min_items=83_840)
+    source = _tx_source(queue, gr, buffer=1 << 19, min_items=83_840)
     collected = blocks.vector_sink_c()
     top = gr.top_block("tx_source_idle_test")
     top.connect(source, collected)
@@ -2387,18 +2393,19 @@ def test_rx_time_gap_counter_ignores_sub_sample_tag_jitter() -> None:
     assert counter.samples_lost == 0
 
 
-def test_uhd_sink_never_schedules_timed_bursts_back_to_back():
-    """A timed burst abutting the previous one reaches the B210 late ('L').
+def test_uhd_sink_never_schedules_timed_runs_back_to_back():
+    """A timed run abutting the previous one's EOB reaches the B210 late ('L').
 
     OTA, a video I-frame queued 30 bursts at once: with zero spacing 1122 of
-    1470 bursts were late, with 20 us spacing none were.
+    1470 bursts were late, with 20 us spacing none were.  (Bursts of one keyed
+    run abut without an EOB or a time between them: test_tx_runs.py.)
     """
 
     import tx_stand_in
 
     rate = 5_000_000.0
     limits = transport.UhdSinkLimits()
-    sink = tx_stand_in.sink(rate)
+    sink = tx_stand_in.sink(rate, keyed_runs=False)
     device = tx_stand_in.start(sink)
     radio = tx_stand_in.Radio(sink._queue, device)
     radio.pause_s = 0.02  # all three are queued before the first is handed over

@@ -5,8 +5,9 @@ Run from the repository root (no radio needed):
     python -m experiments.ota_udp_throughput.airtime [SIZE]
 
 The service-rate columns add the 250 us settle guard and the 20 us gap that
-``UhdSampleSink`` puts around every burst (``transport.UhdSinkLimits``); that
-is the ceiling a saturated transmitter actually reaches.
+``UhdSampleSink`` puts around every burst without keyed runs
+(``transport.UhdSinkLimits``); that is the ceiling a saturated transmitter then
+reaches.  With keyed runs (the default) it is the burst airtime itself.
 """
 
 from __future__ import annotations

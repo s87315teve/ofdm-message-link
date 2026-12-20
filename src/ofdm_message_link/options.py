@@ -474,7 +474,7 @@ def add_aggregation_arguments(parser: argparse.ArgumentParser) -> None:
         "airtime (timing drift, decode latency) and the latency a datagram can "
         "wait for company. Each option overrides mac.aggregation in the "
         "configuration (defaults: on, 32 subframes in up to 16384 bytes, 0 ms wait, "
-        "8 ms airtime, 4 ms burst interval).",
+        "4 ms airtime, 4 ms burst interval).",
     )
     group.add_argument(
         "--aggregation",

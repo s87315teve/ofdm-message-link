@@ -515,10 +515,13 @@ class UhdSinkLimits:
     # Items in the TX source's output buffer.  GNU Radio hands a source's work()
     # at most half its buffer, and while the sink drains it only what is free
     # (about 1k items measured); the block therefore also asks for at least the
-    # longest burst per call (set_min_noutput_items).  2**18 makes half of it
-    # 131072 items, more than the longest burst (80 000 samples,
-    # V5_MAX_TRACKED_BURST_SAMPLES, plus the settle guard: 3840 at 15.36 MS/s).
-    source_buffer_samples: int = 1 << 18
+    # longest burst per call (set_min_noutput_items): 80 000 samples
+    # (V5_MAX_TRACKED_BURST_SAMPLES) plus the settle guard, 3840 at 15.36 MS/s.
+    # That much must be free while the lead (and up to MAX_AHEAD_S more) waits in
+    # here, or the next burst comes too late to be appended to the run: 2**19 does
+    # for a lead of 20 ms at 15.36 MS/s.  How far ahead bursts are handed over,
+    # and so the air after a stop, is tx_timing's business, not this size's.
+    source_buffer_samples: int = 1 << 19
     # node_app --tx-auto-lead: lengthen the lead after UHD reports a late burst
     # (or an underflow), up to tx_auto_lead_max_seconds, and back toward
     # tx_lead_seconds after a clean spell (tx_timing.AutoLead).
@@ -532,6 +535,10 @@ class UhdSinkLimits:
     # node_app --tx-usb-tail-pad: append one zero sample to a burst whose last
     # USB packet would be a whole number of USB packets long (usb_tail_pad).
     usb_tail_pad: bool = True
+    # node_app --tx-keyed-runs: a burst that can go right behind the one before
+    # is appended to it, without the guard and the gap, the transmitter keyed
+    # all along (tx_timing).  Off: every burst keys the transmitter for itself.
+    keyed_runs: bool = True
 
     def __post_init__(self) -> None:
         check_lead(self.tx_lead_seconds)
@@ -561,7 +568,9 @@ _RUNNING_SINKS: weakref.WeakSet[UhdSampleSink] = weakref.WeakSet()
 # gap before the next burst the radio runs dry there ('U'; GB10 B1 at 1500/s,
 # lead 2 ms: 100 underflows, 97 of the 117 bursts with that tail lost their
 # last subframe, about 0.1% of the others).  One more zero sample moves the
-# end off the boundary.
+# end off the boundary.  Inside a keyed run nothing has to: the next burst, or
+# the closing sample a lead before the run's end, is the next transfer; the pad
+# is for the closing sample that comes late.
 _B200_SEND_FRAME_BYTES = 8176
 _B200_PACKET_HEADER_BYTES = 16
 _SC16_BYTES = 4
@@ -597,10 +606,11 @@ class UhdSampleSink:
     project's RF capability gate applies unchanged: without a valid
     :class:`~ofdm_link.radio.RFEnableToken` no sink is constructed at all.
 
-    Each burst is emitted as one length-tagged run, which is what makes UHD
-    key the transmitter for exactly that burst and stop between them.  Each
-    run also carries a ``tx_time`` a lead past the device clock and a short gap
-    past the end of the previous burst, decided in the source block's
+    Bursts are emitted in runs: ``tx_sob`` on the first sample, ``tx_eob`` on the
+    last, so UHD keys the transmitter for exactly that and stops between them.  A
+    run is one burst, or with ``keyed_runs`` as many as follow each other without
+    a pause.  Each run also carries a ``tx_time`` a lead past the device clock and
+    a short gap past the end of the previous run, decided in the source block's
     ``work()`` right after the samples are copied out (:mod:`.tx_timing`): a
     host stall before that delays the burst instead of making it late.  The
     device clock is read in :meth:`send`, before the enqueue, at most about once
@@ -608,7 +618,8 @@ class UhdSampleSink:
 
     ``send(samples, ticket)`` queues a burst; :meth:`take_on_air` later gives
     ``(ticket, device seconds)`` for each burst handed to UHD, the time its
-    first given sample goes on the air (``tx_time`` plus the settle guard).
+    first given sample goes on the air (the run's ``tx_time`` plus the samples
+    of the run before it).
     A burst dropped by :meth:`stop` before it was handed over never appears.
     """
 
@@ -642,8 +653,7 @@ class UhdSampleSink:
         rate = float(settings.sample_rate)
         self._guard = int(round(self._limits.tx_settle_guard_seconds * rate))
         self._spp = b200_samples_per_packet(getattr(settings, "device_args", ""))
-        self._tail_padded = 0
-        self._timing = TxTiming(rate, self._auto, gap_s=self._limits.tx_burst_gap_seconds)
+        self._timing = self._new_timing()
         # Kept after stop: take_on_air still gives what was handed over before it.
         self._queue: HandoffQueue | None = None
         self._waits = WaitHistogram()
@@ -676,7 +686,7 @@ class UhdSampleSink:
         self._source_block = _build_tx_source_block(self._queue)()
         self._async_block = _build_uhd_async_sink_block(
             "ofdm_message_link_tx_async",
-            self._fault_collector,
+            _TxFaults(self._fault_collector, self._queue),
         )()
         # One work() call can then hand UHD a whole burst: GNU Radio gives a
         # source at most half its buffer, and without a minimum it calls work()
@@ -685,6 +695,12 @@ class UhdSampleSink:
         # one underflowed mid-burst on air.
         self._source_block.set_min_output_buffer(self._limits.source_buffer_samples)
         self._source_block.set_min_noutput_items(self._min_noutput_items())
+        # usrp_sink sends all it is given before any of it is free again, and the
+        # bursts of a keyed run have no tag between them to end a call: without a
+        # limit it took the whole buffer, and the source got room for the next
+        # burst when it was too late to append it.  Whole packets, so that the
+        # packets of a burst are the same as in one send.
+        self._sink_block.set_max_noutput_items(8 * self._spp)
         self._top = gr.top_block("ofdm_message_link_tx")
         self._top.connect(self._source_block, self._sink_block)
         self._top.msg_connect(
@@ -703,16 +719,26 @@ class UhdSampleSink:
         return min(self._limits.source_buffer_samples // 2,
                    V5_MAX_TRACKED_BURST_SAMPLES + self._guard + 1)  # + usb_tail_pad
 
+    def _new_timing(self) -> TxTiming:
+        return TxTiming(float(self._settings.sample_rate), self._auto,
+                        gap_s=self._limits.tx_burst_gap_seconds,
+                        keyed_runs=self._limits.keyed_runs)
+
     def _start_queue(self) -> None:
         """A fresh queue and schedule for this start (the stand-ins in tests call it too)."""
 
-        self._timing = TxTiming(float(self._settings.sample_rate), self._auto,
-                                gap_s=self._limits.tx_burst_gap_seconds)
+        self._timing = self._new_timing()
         self._queue = HandoffQueue(
             self._limits.queue_capacity,
             self._timing,
             max_scheduled_s=self._limits.max_scheduled_seconds,
             idle_wait_s=_TX_IDLE_WAIT_S,
+            guard=self._guard,
+            tail_pad=(lambda total: usb_tail_pad(total, self._spp))
+            if self._limits.usb_tail_pad else None,
+            # UHD drops the EOB of the first send after the start when that send is
+            # one packet (it applies the empty start of burst gr-uhd sent at start()).
+            first_samples=self._spp + 1,
         )
 
     def _read_clock(self) -> str:
@@ -731,6 +757,8 @@ class UhdSampleSink:
 
     def _clock_hold(self) -> None:
         self._timing.hold()
+        if self._queue is not None:
+            self._queue.wake()  # an open run is closed now
 
     def _clock_release(self) -> None:
         """The receiver has started: read again now; on failure the next send or poll does."""
@@ -751,15 +779,6 @@ class UhdSampleSink:
         if self._source_block is None or queue is None or queue.stopping:
             raise TransportError("sink is not started")
         scaled = scale_to_peak(samples, self._peak_amplitude)
-        pad = (usb_tail_pad(self._guard + len(scaled), self._spp)
-               if self._limits.usb_tail_pad else 0)
-        if self._guard or pad:
-            parts = [scaled]
-            if self._guard:
-                parts.insert(0, np.zeros(self._guard, dtype=np.complex64))
-            if pad:
-                parts.append(np.zeros(pad, dtype=np.complex64))
-            scaled = np.concatenate(parts)
         host = time.monotonic()
         if self._timing.needs_read_after_hold or self._timing.clock.age(host) >= REFRESH_S:
             self._read_clock()
@@ -768,7 +787,6 @@ class UhdSampleSink:
             self._rejected_full += 1
             return False
         self._bursts_sent += 1
-        self._tail_padded += bool(pad)
         return True
 
     def take_on_air(self) -> list[tuple[object, float]]:
@@ -783,7 +801,6 @@ class UhdSampleSink:
         if queue is None:
             return []
         stamped = queue.take_stamped()
-        guard_s = self._guard / self._timing.rate
         for _ticket, _start, enqueued, at in stamped:
             self._waits.add(at - enqueued)
         if self._top is not None:
@@ -794,7 +811,7 @@ class UhdSampleSink:
                 except Exception:
                     pass  # counted; the next send raises it
             self._check_faults(host)
-        return [(ticket, start + guard_s) for ticket, start, _e, _a in stamped]
+        return [(ticket, on_air) for ticket, on_air, _e, _a in stamped]
 
     @property
     def clock_pair(self) -> tuple[float, float, float] | None:
@@ -830,9 +847,10 @@ class UhdSampleSink:
         """Change the TX lead setting while bursts keep flowing; returns the setting.
 
         Bursts stamped from now on use it (stamped in ``work()``, so also those
-        already queued); a stamp is still no earlier than ``tx_burst_gap_seconds``
-        past the end of the one before it, so a shorter lead never moves a burst
-        before, or onto, one already handed over; a longer one leaves a gap.  With
+        already queued); a burst still starts no earlier than the end of the one
+        before it (a new run ``tx_burst_gap_seconds`` later), so a shorter lead never
+        moves a burst before, or onto, one already handed over; a longer one leaves a
+        gap, closing an open run.  With
         the auto lead it is the floor, and the lead in use moves to it at once if
         it was below, else steps down to it.  A lead that is not a finite positive
         number raises ValueError (the rule of ``--tx-lead-ms``) and changes nothing.
@@ -852,7 +870,7 @@ class UhdSampleSink:
         while time.monotonic() < deadline:
             source = self._queue.snapshot()
             consumed = _block_item_count(self._sink_block, "nitems_read")
-            if source["depth"] == 0 and consumed >= source["samples_enqueued"]:
+            if source["depth"] == 0 and consumed >= source["samples_emitted"]:
                 return True
             time.sleep(0.002)
         return False
@@ -908,9 +926,10 @@ class UhdSampleSink:
             "bursts_sent": self._bursts_sent,
             "bursts_rejected_queue_full": self._rejected_full,
             "usb_tail_pad": self._limits.usb_tail_pad,
-            "bursts_usb_tail_padded": self._tail_padded,
+            "bursts_usb_tail_padded": 0 if self._queue is None else self._queue.bursts_tail_padded,
             "max_scheduled_s": self._limits.max_scheduled_seconds,
             "tx_source": source,
+            "tx_runs": timing.runs_snapshot(),
             "tx_clock": {
                 **timing.clock.snapshot(),
                 "read_failures": self._read_failures,
@@ -926,6 +945,27 @@ class UhdSampleSink:
             "uhd_faults": faults,
             "readback": self._readback,
         }
+
+
+class _TxFaults:
+    """UHD's reports on the way to the collector, without the harmless underflows.
+
+    A run whose closing sample came late runs dry right after its last sample: all
+    of it was sent.  Counted as such (``tx_runs.underflows_at_run_end``), not in
+    ``uhd_faults``, so neither the auto lead nor the health counters take it for a
+    burst cut short.  Any other underflow goes to both, and ends the run it was in.
+    """
+
+    def __init__(self, collector: Any, queue: HandoffQueue) -> None:
+        self._collector = collector
+        self._queue = queue
+
+    def record(self, code: str, *, time_spec: tuple[int, float] | None = None,
+               **details: Any) -> None:
+        if (code == "underflow" and time_spec is not None
+                and self._queue.underflow(sum(time_spec))):
+            return
+        self._collector.record(code, time_spec=time_spec, **details)
 
 
 def _hold_running_sinks() -> list[UhdSampleSink]:
@@ -1325,7 +1365,7 @@ def _device_time_now(sink_block: Any) -> float:
 
 
 def _build_tx_source_block(queue: HandoffQueue) -> type:
-    """Build the length-tagged, timed TX source block around ``queue``.
+    """Build the TX source block around ``queue``: runs tagged SOB, time and EOB.
 
     Defined lazily so importing this module never imports GNU Radio, which
     keeps the UDP transport usable where GNU Radio is not installed.  All the
@@ -1335,9 +1375,10 @@ def _build_tx_source_block(queue: HandoffQueue) -> type:
     import pmt
     from gnuradio import gr
 
-    from ofdm_link.radio.uhd import TX_LENGTH_TAG, TX_TIME_TAG
+    from ofdm_link.radio.uhd import TX_TIME_TAG
 
-    length_key = pmt.intern(TX_LENGTH_TAG)
+    # gr-uhd reads these on a sink without a length tag.
+    start_key, end_key = pmt.intern("tx_sob"), pmt.intern("tx_eob")
     time_key = pmt.intern(TX_TIME_TAG)
 
     class TxBurstSource(gr.sync_block):  # type: ignore[misc]
@@ -1352,18 +1393,26 @@ def _build_tx_source_block(queue: HandoffQueue) -> type:
         def work(self, input_items: object, output_items: list[np.ndarray]) -> int:
             del input_items
             offset = self.nitems_written(0)
-            count, start, size = queue.fill(output_items[0])
+            count, start, opens, ends = queue.fill(output_items[0])
+            # The time was taken after the copy; from here to the return only
+            # the tags.  A burst appended to a run gets none: gr-uhd counts the
+            # run's time on, and a tag (seconds as a float) may be a tick off.
+            # The start on a closing sample makes gr-uhd send it by itself (joined
+            # to the burst before, it could end on a USB packet boundary) and
+            # without the run's time, which would be past when it is late.  On the
+            # wire there is only the EOB.
+            if opens:
+                self.add_item_tag(0, offset, start_key, pmt.PMT_T)
             if start is not None:
-                # The time was taken after the copy; from here to the return
-                # only the two tags.
                 seconds = math.floor(start)
-                self.add_item_tag(0, offset, length_key, pmt.from_long(size))
                 self.add_item_tag(
                     0,
                     offset,
                     time_key,
                     pmt.make_tuple(pmt.from_uint64(int(seconds)), pmt.from_double(start - seconds)),
                 )
+            if ends:
+                self.add_item_tag(0, offset + count - 1, end_key, pmt.PMT_T)
             return count
 
     return TxBurstSource

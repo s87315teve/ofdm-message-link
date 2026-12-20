@@ -30,4 +30,4 @@ def test_the_packet_lab_uses_5_ms_at_15_36_msps():
     by_rate = {r["sampleRate"]: r for r in _guide_data()["rates"]}
     assert by_rate[15_360_000.0]["maxBurstAirtimeMs"] == 5.0
     assert by_rate[15_360_000.0]["profile"] == "configs/profiles/b210_2p45ghz_15p36msps.yaml"
-    assert by_rate[5_000_000.0]["isDefault"] and by_rate[5_000_000.0]["maxBurstAirtimeMs"] == 8.0
+    assert by_rate[5_000_000.0]["isDefault"] and by_rate[5_000_000.0]["maxBurstAirtimeMs"] == 4.0

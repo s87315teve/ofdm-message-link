@@ -83,9 +83,10 @@ def sink(rate: float = 5_000_000.0, **limits) -> transport.UhdSampleSink:
 
 @dataclass
 class Handed:
-    start: float | None  # tx_time of a burst's first piece; None for a later piece
-    size: int  # the burst's length (ofdm_tx_len)
+    start: float | None  # tx_time of the run this call opened; None for anything else
     count: int  # items this call handed over
+    sob: bool
+    eob: bool
     samples: np.ndarray
     device_at: float  # the device time right after the call
 
@@ -108,9 +109,9 @@ class Radio(threading.Thread):
             if self.pause_s:
                 pause, self.pause_s = self.pause_s, 0.0
                 time.sleep(pause)
-            count, start, size = self.queue.fill(output)
+            count, start, sob, eob = self.queue.fill(output)
             if count:
-                self.handed.append(Handed(start, size, count, output[:count].copy(),
+                self.handed.append(Handed(start, count, sob, eob, output[:count].copy(),
                                           self.device.now()))
             elif self.queue.stopping:
                 time.sleep(0.001)
@@ -120,7 +121,9 @@ class Radio(threading.Thread):
         self.join(timeout=2.0)
 
     def starts(self) -> list[tuple[float, int]]:
-        return [(h.start, h.size) for h in self.handed if h.start is not None]
+        """(tx_time, samples) of each run's first hand-over: every burst, without keyed runs."""
+
+        return [(h.start, h.count) for h in self.handed if h.start is not None]
 
 
 def wait_for(predicate, timeout: float = 5.0) -> bool:

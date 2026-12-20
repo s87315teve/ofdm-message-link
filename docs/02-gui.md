@@ -93,7 +93,7 @@ TX 不知道 RX 有沒有收到（單向），所以不顯示遺失或 SNR。
 | `TX` | 燈號，旁邊是 `RF ON`（真的 radio）或 `SIMULATED`（udp） |
 
 `Send` tab 的 MCS 說明列出 spectral efficiency、一個完整 frame 的 burst 長度，以及 aggregation 的上限
-（例如 `up to 32 datagrams share a burst of at most 8 ms`）。`Hardware` tab 的 `subframes/burst` 是
+（例如 `up to 32 datagrams share a burst of at most 4 ms`）。`Hardware` tab 的 `subframes/burst` 是
 平均每個 burst 帶幾個 datagram，後面括號是目前的上限與 `max_wait`。負載低時接近 1；送得越快，
 queue 越長，這個數字越大（見[參考資料 7.2](07-reference.md#72-設定檔)的 `mac.aggregation`）。
 

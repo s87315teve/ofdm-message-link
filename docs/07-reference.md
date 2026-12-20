@@ -41,7 +41,7 @@
 | `--aggregation-max-subframes N` | 一個 burst 最多幾個 datagram，1–64，預設取設定檔（32） |
 | `--aggregation-max-wait-ms MS` | 還有空間的 burst 最多等 MS 毫秒（從最早的 message 到達算起），讓更多 datagram 一起走。0–1000，預設 0：不等，負載低時不增加延遲 |
 | `--min-burst-interval-ms MS` | 待送資料裝得進一個 burst 時，下一個 burst 等到上一個開始交給 radio 之後 MS 毫秒才送（start 到 start：比間隔長的 burst 後面不會多等），0–50，預設取設定檔（4 ms）；等的時候繼續收 datagram，讓這個 burst 帶比較多。待送資料超過一個 burst 時立刻送出、不等，所以這不是 burst rate 的上限。閒置之後的第一個 burst 不多等，滿的 burst 不會被留。0 關閉。實際等待是它與 `--aggregation-max-wait-ms` 較大的那個。PC 送往 Jetson 時用 25（[`tx_to_jetson.yaml`](../configs/profiles/tx_to_jetson.yaml)，7.10 節） |
-| `--max-burst-airtime-ms MS` | 聚合後的 burst 最長多久（含 guard），大於 0、最大 100，預設取設定檔（8 ms）。不論設多少，聚合也會在 80 000 samples 停止；超過上限的單一 datagram 仍然單獨送出 |
+| `--max-burst-airtime-ms MS` | 聚合後的 burst 最長多久（含 guard），大於 0、最大 100，預設取設定檔（4 ms）。不論設多少，聚合也會在 80 000 samples 停止；超過上限的單一 datagram 仍然單獨送出 |
 | `--enable-rf` / `--acknowledgement` | RF 發射授權，`--transport uhd` 與 `--transport pluto` 必要。Acknowledgement 的文字是 `I acknowledge that this process will transmit RF`，必須一字不差 |
 
 ### 只有接收端
@@ -67,7 +67,7 @@
 | `queue_bursts` | Radio sink 裡等著送的 burst 數（UHD） |
 | `ingress_dropped_queue_full` | UDP ingress 收到、但發送 queue 滿了被拒絕的 datagram（以前 `tx_app` 默默丟掉） |
 | `bursts_rejected_queue_full` | Radio sink 的 burst queue 滿了而拒絕的 burst |
-| `tx_underflow`、`tx_underflow_in_packet` | UHD 在 burst 之前／之中沒有 sample 可送 |
+| `tx_underflow`、`tx_underflow_in_packet` | UHD 在 burst 之前／之中沒有 sample 可送。`--tx-keyed-runs on` 時，一串已經送完、只是收尾晚到的那種不算在內（見下表 `tx_runs`） |
 | `tx_late` | UHD 的 `tx_time_error`：burst 到 radio 時已經過了它的開始時間 |
 | `dropped_encode_failed` | 因為 encode 丟出例外而丟掉的 datagram（程式錯誤；同樣的輸入重試也會一樣失敗，所以不重試） |
 | `send_failures` | Transport 的 send 丟出例外的次數（之後保留重送或丟掉都算）。udp 與 UHD 的 sink（`retry_failed_send`：丟出例外時沒有送出接收端會收下的東西）會保留那個 burst（原本的 sequence number 與 MCS），每 50 ms 重送，成功後才送下一個；同一個 burst 在同一個 sink 上失敗超過 2 s 就丟掉，之後每個 burst 只試一次，直到有一次成功。Pluto 照舊直接丟掉（push 逾時時可能已經送出，重送會重複）。udp 重送前送出的部分 fragment 會在接收端算成一次 `bursts_incomplete` |
@@ -80,14 +80,15 @@
 |---|---|
 | `tx_lead_s`、`tx_lead_setting_s`、`tx_auto_lead` | 現在用的 lead、設定的 lead、自動 lead 的狀態（`--tx-auto-lead-ms`） |
 | `max_scheduled_s` | `--tx-max-scheduled-ms` 的值（秒），沒有時 `null` |
-| `tx_source` | sink 的 queue：`capacity`、`depth`（等著的加上正在交出的）、`bursts_enqueued`／`bursts_emitted`、`samples_enqueued`／`samples_emitted`、`bursts_rejected_scheduled`、`bursts_dropped_at_stop`（停止時還沒交出、被丟掉的）、`stamped_overflow`（還沒取走的 on-air 紀錄太多而丟掉的） |
+| `tx_source` | sink 的 queue：`capacity`、`depth`（等著的加上正在交出的）、`bursts_enqueued`／`bursts_emitted`、`samples_enqueued`（只算 burst 本身）／`samples_emitted`（含前面的零、補的零與收尾樣本）、`bursts_rejected_scheduled`、`bursts_dropped_at_stop`（停止時還沒交出、被丟掉的）、`stamped_overflow`（還沒取走的 on-air 紀錄太多而丟掉的） |
+| `tx_runs` | 發射機開一次到關一次叫一串（run）。`keyed_runs`：`--tx-keyed-runs` 的值；`runs`：開過幾串；`bursts_appended`：直接接在前一個後面的 burst 數（占 `bursts_emitted` 的比例就是省下保護段的比例）；`runs_cut`：收尾晚了、交出時那一串已經播完的次數；`underflows_at_run_end`：因此在串尾發生的 underflow，樣本都已送完，不算在 `uhd_faults`，也不會拉長自動 lead；`runs_broken`：UHD 回報串中間 underflow（有掉樣本，也算在 `uhd_faults.tx_underflow`）之後提早收掉的串 |
 | `tx_clock` | 推算裝置時間用的讀數：`reads`、`slow_rejected`（來回太久而不用的讀數）、`jumps`（裝置時間和推算差太多、重新對齊）、`read_half_us`（用的那次讀數來回的一半）、`read_failures`、`stale_stamps`（讀數超過 2 s 還在用、加了漂移餘量的 burst）、`schedule_restarts`、`holds`／`held`（接收端啟動時暫停排時間，等啟動後的新讀數） |
 | `tx_handoff_wait` | 主機時間從 `send()` 收下到 `work()` 排好時間：`count`、`p50_ms_at_most`、`max_ms`、`edges_ms` 與 `counts`（直方圖）。接近 lead 表示交出太慢，容易 late |
 | `usb_tail_pad`、`bursts_usb_tail_padded` | `--tx-usb-tail-pad` 的值與補過的 burst 數 |
 
 **裝置時間的回報時機。** BurstPolicy 的 `on_air`（reporter 的 `on_transmitted` 由它而來）在 TX source 的 `work()`
 排好那個 burst 的 `tx_time` 之後才呼叫，由 transmit thread 定時取走（`UhdSampleSink.take_on_air()`），不是在 `send()`
-收下時；每個回報都配到它自己的 burst（ticket），順序和交出的順序相同。給的仍是排定的時間（`tx_time` 加上前面的零），
+收下時；每個回報都配到它自己的 burst（ticket），順序和交出的順序相同。給的仍是排定的時間（那一串的 `tx_time` 加上這個 burst 之前的樣本數），
 不是量到的。停止時還沒交出的 burst 不會有回報。
 
 ## 7.2 設定檔
@@ -200,7 +201,7 @@ acceleration:
 | `min_burst_interval_ms` | 4.0 | 待送資料裝得進一個 burst 時，這個 burst 要等到上一個 burst 開始之後多久才送（start 到 start，0–50，0 關閉）。這不是硬性的速率上限：queue 裡超過一個 burst 的資料時，下一個 burst 立刻送。短 datagram 時避免每個 datagram 一個 burst：Pluto 推送一次要 0.413 ms + 0.194 µs/sample，RX 每個 burst 也有成本。`AggregationLimits` 本身的預設是 0，直接呼叫的程式碼行為不變。PC 送往 Jetson 時用 25（[`tx_to_jetson.yaml`](../configs/profiles/tx_to_jetson.yaml)） |
 | `max_subframes` | 32（v2.0 起；之前 16） | 一個 burst 最多幾個 datagram |
 | `max_psdu_bytes` | 16384（v2.0 起；之前 8192） | 一個 burst 的 PSDU 最多幾個 byte；不能超過 `phy.rx.max_psdu_bytes`（16384），否則設定檔會被拒絕。B210 的最大吞吐測試（2026-11-11）在 10 MS/s MCS 17 用 16384／32 撐住 24.0 Mb/s，8192 時是 20.7 Mb/s |
-| `max_burst_airtime_ms` | 8.0 | 聚合後的 burst 最長多久。換算成 sample 不能超過 80 000（5 MS/s 是 16 ms、10 MS/s 是 8 ms、15.36 MS/s 是 5.21 ms、20 MS/s 是 4 ms），否則設定檔會被拒絕 |
+| `max_burst_airtime_ms` | 4.0 | 聚合後的 burst 最長多久。v3 起預設 4（之前 8）：10 MS/s、MCS 17、`--tx-keyed-runs on` 時，B210 自發自收的延遲比 8 ms 低、丟包與吞吐差不多；2 與 1 ms 的 burst 太密，一台 GB10 同時收發跟不上。其他 sample rate 沒有量過。換算成 sample 不能超過 80 000（5 MS/s 是 16 ms、10 MS/s 是 8 ms、15.36 MS/s 是 5.21 ms、20 MS/s 是 4 ms），否則設定檔會被拒絕 |
 
 為什麼是 80 000 samples：兩個 ±25 ppm 的 crystal 最多差 50 ppm，RX 的 timing 修正最多 4 個 sample，
 4 ÷ 50 ppm = 80 000。
@@ -287,7 +288,7 @@ UHD 把 master clock 設成 30.72 MHz（`ofdm_link.radio.uhd.MASTER_CLOCK_RATES`
 只能跑 5 MS/s。用 profile
 [`duplex_fdd_2420_2460_15p36.yaml`](../configs/profiles/duplex_fdd_2420_2460_15p36.yaml)（`node_app`）或
 [`b210_2p45ghz_15p36msps.yaml`](../configs/profiles/b210_2p45ghz_15p36msps.yaml)（`tx_app`／`rx_app`）。這個速率下：
-aggregate 的 airtime 上限要 ≤ 5.21 ms（80 000 samples），profile 設 5 ms，沿用 8 ms 預設值的設定檔會被拒絕；RX 的 UHD
+aggregate 的 airtime 上限要 ≤ 5.21 ms（80 000 samples），profile 設 5 ms，設成 8 ms 的設定檔會被拒絕；RX 的 UHD
 receive frames 與 chunk 依 sample rate 放大到 1024 個 frame 與 4 × 65536 samples；`node_app` 的 TX analog filter 預設是
 35 MHz（見 7.9 節的 `--tx-analog-bw`）。
 
@@ -532,12 +533,13 @@ process 默默分流。
 | `--serial` / `--auto-start` | `pluto`／`uhd`：選哪一台 Pluto 或 USRP；`--headless` 必須給 `--serial`，而且隱含 `--auto-start` |
 | `--channel` / `--antenna` | `uhd`：RX 的前端（0 = RF A，1 = RF B，預設 1；TX 用另一個）與 RX port（`TX/RX` 預設，或 `RX2`）；TX 一律 `TX/RX` |
 | `--tx-lo-offset HZ` / `--tx-analog-bw HZ` | `uhd`：TX LO 離載波的距離（預設 8e6，`tune_request`；0 = 不偏移）與 TX analog filter。沒有偏移時 TX 的 LO 洩漏落在對方 RX 中心約 2.4 kHz，淹沒 acquisition。其他 transport 給這兩個會被拒絕。TX filter 的預設值依 sample rate 與 LO offset 計算（見下表）；給 `--tx-analog-bw 25e6` 就是 v2.0 以前的設定 |
-| `--tx-guard-us US` | `uhd`（v2.1.1 起）：每個 burst 前送的零值保護段，讓前端 key-up 後穩定，單位 µs（0–20000）。**不給時是 sink 自己的 250 µs，和 v2.1.0 完全相同。** 每個 burst 會多佔這段 air time（1000 µs 比 250 µs 多 0.75 ms）。桌上兩台 B210（2026-11-12）：一台閒置後第一個 burst 有 key-up 暫態，1000 µs 讓那個方向的 preamble SNR 中位數高約 12 dB，1300/s 時 air time 約從 77 % 升到 88 %。是否改成預設還沒決定。其他 transport 給這個會被拒絕 |
+| `--tx-guard-us US` | `uhd`（v2.1.1 起）：每個 burst 前送的零值保護段，讓前端 key-up 後穩定，單位 µs（0–20000）。**不給時是 sink 自己的 250 µs，和 v2.1.0 完全相同。** 每個 burst 會多佔這段 air time（`--tx-keyed-runs on` 時每串只有一次；1000 µs 比 250 µs 多 0.75 ms）。桌上兩台 B210（2026-11-12）：一台閒置後第一個 burst 有 key-up 暫態，1000 µs 讓那個方向的 preamble SNR 中位數高約 12 dB，1300/s 時 air time 約從 77 % 升到 88 %。是否改成預設還沒決定。其他 transport 給這個會被拒絕 |
 | `--tx-lead-ms MS` | `uhd`（v2.4.0 起）：每個 burst 的 `tx_time` 排在裝置時間之後多少，單位 ms，任何有限的正數（沒有下限）。`tx_time` 在 TX source 的 `work()` 把 burst 複製給 `usrp_sink` 之後才決定（`tx_timing.py`），用的裝置時間是由約每秒讀一次的 `get_time_now` 加上主機 monotonic 時間推算的，不是 `send()` 那一刻讀的。**不給時是 sink 自己的 50 ms，和之前完全相同。** queue 空的時候，這段就是一個 burst 被 sink 接受到上空中的主要等待：桌上兩台 B210 的單向延遲 54–60 ms 裡約 50 ms 是它。每個 burst 前的零值保護段（`--tx-guard-us`）在 `tx_time` 之後送，所以 preamble 在 lead 加上保護段之後上天線；queue 裡已有 burst 時，下一個排在前一個結束後 20 µs，和 lead 無關。太短時第一批 sample 到 radio 已經過了 `tx_time`（UHD 回報 late，`tx_late`，那個 burst 被丟掉），或 burst 開始後其餘的 sample 跟不上（underflow，`tx_underflow`）；多短還安全要在桌上量（看 `uhd_faults`）。其他 transport 給這個會被拒絕；不能從 profile／overlay 設。`--events` 的 `start` 行記下用的值（`tx_lead_s`）。執行中可以用 control socket 的 `set_tx_lead` 改（見下面 Control socket） |
 | `--tx-auto-lead-ms MS` | `uhd`：UHD 回報 late 或 underflow 後自動拉長 lead，最多到 MS；每次新的回報把超出 `--tx-lead-ms` 的部分加倍（至少多 1 ms），連續 5 s 沒有新的回報就把超出的部分乘 0.8，退回 `--tx-lead-ms` 為止。**不給時關閉，lead 固定是 `--tx-lead-ms`。** stats log 的 `tx.transport.tx_lead_s` 是現在用的值，`tx_lead_setting_s` 是設定值（`--tx-lead-ms` 或 `set_tx_lead`），`tx_auto_lead` 有 `enabled`、`max_s`、`raises`、`relaxes`。其他 transport 給這個會被拒絕 |
 | `--tx-max-scheduled-ms MS` | `uhd`：已排定還沒播完的空中時間（從現在到最後一個已交給 radio 的 burst 結束，含 lead）加上 sink queue 裡還沒交出的 burst，再加上這個新 burst 自己的長度，超過 MS 時 sink 拒收它（`send` 回 False，transmit worker 稍後再試）；沒有任何已排定或等待中的 burst 時，再長的 burst 也收，計在 `tx.transport.tx_source.bursts_rejected_scheduled`。**不給時關閉**，只有 sink 的 16 個 burst queue 限制。其他 transport 給這個會被拒絕 |
 | `--tx-queue-max-wait-ms MS` | 所有 transport：transmit queue 裡最舊的 datagram 已經等超過 MS 時，拒收新的 datagram，計在 `tx.ingress_dropped_queue_full`（`TransmitWorker.rejected_queue_wait` 另外記這一種）。**不給時關閉**，只有 256 個 datagram 的 queue 限制 |
-| `--tx-usb-tail-pad {on,off}` | `uhd`，**預設 `on`**：burst 最後一個 USB 封包的長度剛好是 512 bytes 的整數倍時，在 burst 尾端多補 1 個零 sample（`transport.usb_tail_pad`），stats log 的 `tx.transport.bursts_usb_tail_padded` 計數，`usb_tail_pad` 是開關的值。原因是推論的：UHD 把 B2xx 的每個 TX 封包當成一筆 libusb bulk transfer 送出，不加 zero-length packet，長度是整數個 USB 封包的最後一筆沒有短封包收尾，B210 會等到下一筆傳輸才把它交給 radio；下一個 burst 之前有空檔時，burst 在最後一個封包前 underflow，最後一個 subframe 壞掉。封包大小由 device args 的 `send_frame_size` 算（沒給時是 UHD 的 8176 bytes，16 bytes header、sc16，每包 2040 samples）。前提是 `usrp_sink` 用一次 `send()` 送完整個 burst：TX source 每次 `work()` 至少拿到最長的 burst 那麼多空間，所以一次交出整個 burst；比 TX source buffer 的一半（131072 samples）長的 burst 會分兩次交出、封包切法不同，可能漏補。`off` 回到 v2.4.0 的行為。其他 transport 給這個會被拒絕 |
+| `--tx-usb-tail-pad {on,off}` | `uhd`，**預設 `on`**：burst 最後一個 USB 封包的長度剛好是 512 bytes 的整數倍時，在 burst 尾端多補 1 個零 sample（`transport.usb_tail_pad`），stats log 的 `tx.transport.bursts_usb_tail_padded` 計數，`usb_tail_pad` 是開關的值。原因是推論的：UHD 把 B2xx 的每個 TX 封包當成一筆 libusb bulk transfer 送出，不加 zero-length packet，長度是整數個 USB 封包的最後一筆沒有短封包收尾，B210 會等到下一筆傳輸才把它交給 radio；下一個 burst 之前有空檔時，burst 在最後一個封包前 underflow，最後一個 subframe 壞掉。封包大小由 device args 的 `send_frame_size` 算（沒給時是 UHD 的 8176 bytes，16 bytes header、sc16，每包 2040 samples）。前提是 burst 裡除了最後一個以外都是滿的封包：`usrp_sink` 每次 `work()` 最多拿 8 個滿封包（`set_max_noutput_items`），而 TX source 每次 `work()` 至少拿到最長的 burst 那麼多空間，所以一次交出整個 burst；比 TX source buffer 的一半（262144 samples）長的 burst 會分兩次交出、封包切法不同，可能漏補。`off` 回到 v2.4.0 的行為。其他 transport 給這個會被拒絕 |
+| `--tx-keyed-runs {on,off}` | `uhd`，**預設 `on`**（`tx_app` 用同一個 sink，也是 `on`，沒有選項可關）。`on`：下一個 burst 趕得上排在前一個正後面時（前一個結束前至少還有一個 lead），直接接著送，不關發射機，也不加 `--tx-guard-us` 的零與 20 µs 間隔；到了來不及接的時刻還沒有下一個，就送 1 個帶 EOB 的零樣本關掉發射機。沒有東西要送時發射機是關的，和 `off` 一樣。`off`：每個 burst 開一次、關一次（v2.4.0 的行為）。每個 burst 最多提前 lead 加 10 ms 交出，兩種都一樣。計數在 stats log 的 `tx.transport.tx_runs`，`--events` 的 `start` 行記 `tx_keyed_runs`。空中格式不變，對端不用改。其他 transport 給這個會被拒絕 |
 | `--tx-freq` / `--rx-freq` | 覆寫 profile 的頻率；信號邊緣離開 2400–2483.5 MHz 時警告 |
 | `--tx-gain` / `--rx-gain` | Pluto／udp：TX −89.75–0 dB（衰減），預設 −89.75 / 15 dB。B210（`uhd`）：TX 0–89.75 dB、RX 0–76 dB，預設 0 / 30 dB；兩種尺度不能互用。`--gain` 會被拒絕（node 有兩個 gain） |
 | `--rx-analog-bw HZ` | AD9361 RX analog filter，預設 = sample rate |
@@ -851,7 +853,7 @@ listener callback（見 `node_engine.ProcessNodeWorker`），或在自己的程�
 
 | `k` | 什麼時候 | 欄位 |
 |---|---|---|
-| `start` | 開檔時 | `version`、`sample_rate`、`burst_fields`、`package_version`、`argv`、`peer_id`、`transport`、`serial`、`tx_freq_hz`、`rx_freq_hz`、`tx_gain_db`、`rx_gain_db`、`tx_lo_offset_hz`、`tx_bandwidth_hz`、`mcs_index`、`link_adaptation`、`lock_timeout_s`、`clipping_level`；v2.1.1 起加 `snr_fft_advance_samples`（`snr_db` 用的 FFT window 提早量，0 = v2.1.0 的估計；v2.1.0 的檔案沒有這個欄位，當時一律是 0）與 `tx_settle_guard_s`（B210 每個 burst 前的零值保護段，秒；預設 0.00025，其他 transport 是 `null`。v2.1.0 的檔案沒有這個欄位，當時一律 250 µs）；v2.3.0 之後加 `fft_backoff_samples`（decoder 的 FFT window 提早量，`nv_dec` 用的就是它，預設 3）；v2.4.0 之後加 `tx_lead_s`（B210 每個 burst 的 `tx_time` 排在裝置時間之後多少，秒；預設 0.05，`--tx-lead-ms`；其他 transport 是 `null`。沒有這個欄位的檔一律是 0.05。加入時沒有升版本號，`package_version` 仍是 2.4.0，要看 `start` 行有沒有這個 key） |
+| `start` | 開檔時 | `version`、`sample_rate`、`burst_fields`、`package_version`、`argv`、`peer_id`、`transport`、`serial`、`tx_freq_hz`、`rx_freq_hz`、`tx_gain_db`、`rx_gain_db`、`tx_lo_offset_hz`、`tx_bandwidth_hz`、`mcs_index`、`link_adaptation`、`lock_timeout_s`、`clipping_level`；v2.1.1 起加 `snr_fft_advance_samples`（`snr_db` 用的 FFT window 提早量，0 = v2.1.0 的估計；v2.1.0 的檔案沒有這個欄位，當時一律是 0）與 `tx_settle_guard_s`（B210 每個 burst 前的零值保護段，秒；預設 0.00025，其他 transport 是 `null`。v2.1.0 的檔案沒有這個欄位，當時一律 250 µs）；v2.3.0 之後加 `fft_backoff_samples`（decoder 的 FFT window 提早量，`nv_dec` 用的就是它，預設 3）；v2.4.0 之後加 `tx_lead_s`（B210 每個 burst 的 `tx_time` 排在裝置時間之後多少，秒；預設 0.05，`--tx-lead-ms`；其他 transport 是 `null`。沒有這個欄位的檔一律是 0.05。加入時沒有升版本號，`package_version` 仍是 2.4.0，要看 `start` 行有沒有這個 key）；`tx_keyed_runs`（`--tx-keyed-runs`，`true`／`false`，其他 transport 是 `null`；沒有這個 key 的檔一律是 `false`） |
 | `burst` | 每個 preamble 一行（下表） | |
 | `lock` | 失鎖與重新鎖定 | `state`（`acquired`／`lost`）、`off`、`stream_t`（= `off / sample_rate`）、`dev_t`（v2.1.1 起：轉換時的裝置時間，沒有 `rx_time` 的 transport 是 `null`；v2.1.0 的檔案沒有這個欄位） |
 | `rx_time` | UHD 的 `rx_time` tag（開始時一個，每次 overflow 或 retune 一個） | `off`、`dev_t`：這個 sample 的裝置時間 |

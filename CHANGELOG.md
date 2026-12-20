@@ -2,13 +2,13 @@
 
 新到舊。哪些硬體在哪一版實測過，見 [docs/08 8.11](docs/08-measurements.md#811-v230-實測pc-與-jetson-xavier-nx)。
 
-## 下一版（分支 `v3`，W2 延遲與 W3 接收端，還沒打 tag）
+## 下一版（分支 `v3`，W2 延遲、W3 接收端與 W4 連續發射，還沒打 tag）
 
 **預設行為相對 v2.4.0 的改變：**
 
 - B210 TX：burst 的 `tx_time` 在 GNU Radio TX source 的 `work()` 把它交給 `usrp_sink` 時才決定（推算的裝置時間加上 lead，不早於前一個 burst 結束後 20 µs），不再在 `send()` 時讀 `get_time_now`；裝置時間約每秒讀一次，中間用主機時間推算（`tx_timing.py`）。`--tx-lead-ms` 的預設仍是 50 ms。
 - B210 TX：`work()` 最多提前 lead 加 10 ms 交出 burst，其餘留在 sink 的 queue；停止時 queue 裡還沒交出的 burst 直接丟掉（`tx_source.bursts_dropped_at_stop`）。
-- B210 TX：TX source 的 buffer（`UhdSinkLimits.source_buffer_samples`）預設從 65536 改成 262144 samples，並設 `set_min_noutput_items`，讓一個 burst 在一次 `work()` 交完。
+- B210 TX：TX source 的 buffer（`UhdSinkLimits.source_buffer_samples`）預設從 65536 改成 524288 samples，並設 `set_min_noutput_items`，讓一個 burst 在一次 `work()` 交完；`usrp_sink` 一次最多拿 8 個滿封包（`set_max_noutput_items`，16320 samples），送完就釋放空間。lead 20 ms 飽和時 TX source 才來得及排下一個 burst（兩種 `--tx-keyed-runs` 都是）。
 - 有 burst 在途、policy 又有 `on_air` 時，transmit worker 每 3 ms 醒一次去取 on_air 回報。
 - B210 TX：接收端啟動時暫停排時間，等到啟動後的一次裝置時間讀數才繼續。
 - B210 TX：BurstPolicy 的 `on_air`（reporter 的 `on_transmitted`）在 `work()` 排好時間之後才回報，比以前晚；每個回報配到它自己的 burst。給的仍是排定的時間。
@@ -18,9 +18,15 @@
 - `node_app`：engine 子 process 啟動完成後 `gc.freeze()`，GC 門檻改成 `(50000, 20, 100)`。
 - stats log 的 `tx.transport` 多了 `tx_lead_setting_s`、`tx_auto_lead`、`max_scheduled_s`、`tx_source`、`tx_clock`、`tx_handoff_wait`、`usb_tail_pad`、`bursts_usb_tail_padded`；`rx.decode_pool` 多了 `inline_decoded`（[7.1 節](docs/07-reference.md#71-命令列參數)、[7.9 節](docs/07-reference.md#79-node_app雙向-node-的命令列)）。
 
+**連續發射（W4），預設改變：** B210 TX 的 `--tx-keyed-runs on|off`（`node_app`）預設 **`on`**：排在前一個正後面的 burst 直接接著送，不關發射機、不加 250 µs 保護段；空下來就用 1 個帶 EOB 的零樣本關掉。`off` 是 v2.4.0 的行為。`tx_app` 用同一個 sink，也是 `on`，沒有選項可關。
+`mac.aggregation.max_burst_airtime_ms` 預設 8 → **4 ms**（所有 sample rate、`tx_app` 與 `node_app`）；`min_burst_interval_ms` 不變（4 ms）。要舊的行為用 `--max-burst-airtime-ms 8`。
+兩種都改用 `tx_sob`／`tx_eob` tag，B210 sink 不再有 length tag；啟動後的第一個 burst 短於 2041 samples 時尾端補零到 2041（否則 UHD 會漏掉它的 EOB）。空中格式不變。
+stats log 的 `tx.transport` 多 `tx_runs`，`samples_enqueued` 改成不含保護段，`--events` 的 `start` 行多 `tx_keyed_runs`（[7.1 節](docs/07-reference.md#71-命令列參數)、[7.9 節](docs/07-reference.md#79-node_app雙向-node-的命令列)）。
+量測（GB10 的 B210 自發自收，10 MS/s、MCS 17）：`on` 的飽和送達比 `off` 多 5.9 %；4 ms 對 8 ms，2800/s 的延遲中位數 31.2 對 35.9 ms，丟包與吞吐差不多，沒有晚送、underflow 或接收溢位。兩台對測還沒做。
+
 **新增、預設關閉的選項（`node_app`）：** `--tx-auto-lead-ms`（late 或 underflow 後自動拉長 lead）、`--tx-max-scheduled-ms`（已排定的空中時間上限）、`--tx-queue-max-wait-ms`（最舊的 message 等太久就拒收新的）。
 
-**介面：** `UhdSampleSink` 的 `last_send_device_time`、`last_clock_pair` 換成 `take_on_air()` 與 `clock_pair`，`send(samples, ticket=None)`。**相容：** 空中格式、設定檔不變，命令列只多了選項，可以和 v2.4.0 的 node 互通。
+**介面：** `UhdSampleSink` 的 `last_send_device_time`、`last_clock_pair` 換成 `take_on_air()` 與 `clock_pair`，`send(samples, ticket=None)`。**相容：** 空中格式、設定檔格式不變，命令列只多了選項，可以和 v2.4.0 的 node 互通。
 
 量測（GB10 上 B210 自發自收）：lead 5 ms 乾淨；補 sample 之後 1500/s 的 underflow 消失；lead 3 ms 仍偶有 late，留給 C++ 發射端或自動 lead。細節在 PRISM repo 的 `results/lotus_pond/2026-12-18_v2_upgrade/w2_latency/SLOT_B1_summary.md` 與 `SLOT_B2_summary.md`。
 

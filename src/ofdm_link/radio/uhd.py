@@ -392,7 +392,7 @@ def create_b210_sink(
     return _create_b210_sink(
         settings,
         rf_enable,
-        length_tag_name=TX_LENGTH_TAG,
+        length_tag_name="",  # bursts are marked with tx_sob and tx_eob
         uhd_api=uhd_api,
     )
 
@@ -403,12 +403,7 @@ def create_b210_untagged_diagnostic_sink(
     *,
     uhd_api: Any | None = None,
 ) -> Any:
-    """Construct a gated untagged sink solely for bounded RF-path diagnosis.
-
-    Production OFDM bursts use :func:`create_b210_sink`.  This control path
-    distinguishes UHD length-tag handling from antenna/front-end failures and
-    is not acceptance evidence.
-    """
+    """The sink of :func:`create_b210_sink` under the name the bench probes use."""
 
     return _create_b210_sink(
         settings,

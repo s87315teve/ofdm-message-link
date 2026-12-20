@@ -55,7 +55,7 @@ class StandInUhdSink(UhdSampleSink):
 
     def snapshot(self):
         snapshot = super().snapshot()
-        snapshot["timed"] = [(h.device_at, h.start, h.start + h.size / RATE)
+        snapshot["timed"] = [(h.device_at, h.start, h.start + h.count / RATE)
                              for h in list(self._radio.handed) if h.start is not None]
         return snapshot
 

@@ -617,6 +617,8 @@ def uhd_factory(args, setup: node_options.NodeSetup, *, serial: str, tx_gain_db:
                             else args.tx_max_scheduled_ms / 1e3),
         tx_usb_tail_pad=(None if getattr(args, "tx_usb_tail_pad", None) is None
                          else args.tx_usb_tail_pad == "on"),
+        tx_keyed_runs=(None if getattr(args, "tx_keyed_runs", None) is None
+                       else args.tx_keyed_runs == "on"),
     )
     factory.settings()  # every B210 setting checked here (ValueError), before a child exists
     return factory
@@ -720,6 +722,7 @@ def open_events(args, setup: node_options.NodeSetup, spec: NodeSpec, factory):
         "clipping_level": CLIPPING_LEVEL,
         "tx_settle_guard_s": tx_settle_guard_s(factory),
         "tx_lead_s": tx_lead_s(factory),
+        "tx_keyed_runs": tx_keyed_runs(factory),
         "snr_fft_advance_samples": setup.resolved.profile.config.phy.rx.snr_fft_advance_samples,
         "fft_backoff_samples": setup.resolved.profile.config.phy.rx.fft_backoff_samples,
     })
@@ -748,6 +751,16 @@ def tx_lead_s(factory) -> float | None:
     from .transport import UhdSinkLimits
 
     return float(UhdSinkLimits().tx_lead_seconds)
+
+
+def tx_keyed_runs(factory) -> bool | None:
+    """Does the B210 sink append bursts to a keyed run; None on other transports."""
+
+    if not isinstance(factory, UhdDuplexFactory):
+        return None
+    from .transport import UhdSinkLimits
+
+    return (factory.sink_limits() or UhdSinkLimits()).keyed_runs
 
 
 def run_headless(args, setup: node_options.NodeSetup, spec: NodeSpec) -> int:

@@ -20,6 +20,7 @@ from ofdm_message_link import transport
 from ofdm_message_link.tx_timing import (
     AUTO_LEAD_RELAX_S,
     DRIFT_BOUND,
+    OPEN,
     AutoLead,
     ClockRead,
     DeviceClock,
@@ -32,8 +33,18 @@ GAP = 20e-6
 GUARD = 1250  # the default 250 us settle guard at 5 MS/s
 
 
+NOTHING = (0, None, False, False)
+
+
 def _burst(n=1000):
     return np.ones(n, dtype=np.complex64)
+
+
+def _stamp(timing, host, samples):
+    """The tx_time of a burst handed over at ``host``, its own run."""
+
+    assert timing.step(host, True) == OPEN
+    return timing.place(OPEN, samples)
 
 
 # -- the clock --------------------------------------------------------------------------
@@ -63,10 +74,10 @@ def test_a_device_time_set_again_is_taken_at_once_as_a_new_clock():
 def test_starts_never_go_back_nor_overlap_when_the_estimate_steps_back():
     timing = TxTiming(RATE, AutoLead(0.005), gap_s=GAP)
     timing.observe_read(ClockRead(100.0, 10.0, 100.0002))
-    first = timing.stamp(100.001, 50_000)  # 10 ms of air
+    first = _stamp(timing, 100.001, 50_000)  # 10 ms of air
     # A new read puts "now" 0.5 ms earlier (within the drift bound: the same clock).
     timing.observe_read(ClockRead(100.0019, 10.0013, 100.0021))
-    second = timing.stamp(100.002, 1000)
+    second = _stamp(timing, 100.002, 1000)
     assert first == pytest.approx(10.0009 + 0.005, abs=1e-9)  # read at its middle
     assert second == pytest.approx(first + 0.01 + GAP, abs=1e-9)
 
@@ -74,9 +85,9 @@ def test_starts_never_go_back_nor_overlap_when_the_estimate_steps_back():
 def test_a_stamp_from_an_old_read_adds_the_drift_bound_and_is_counted():
     timing = TxTiming(RATE, AutoLead(0.005), gap_s=GAP)
     timing.observe_read(ClockRead(100.0, 10.0, 100.0))
-    assert timing.stamp(101.5, 100) == pytest.approx(11.505, abs=1e-9)
+    assert _stamp(timing, 101.5, 100) == pytest.approx(11.505, abs=1e-9)
     assert timing.stale_stamps == 0
-    late = timing.stamp(104.0, 100)
+    late = _stamp(timing, 104.0, 100)
     assert late == pytest.approx(14.005 + DRIFT_BOUND * 4.0, abs=1e-9)
     assert timing.stale_stamps == 1
 
@@ -123,8 +134,8 @@ def test_a_50_ms_stall_before_work_sends_the_burst_later_with_its_full_lead(runn
     assert waits["count"] == 1 and 45.0 <= waits["max_ms"] < 200.0  # the pause began just before
 
 
-def test_back_to_back_bursts_follow_each_other_by_the_gap(running):
-    sink, device, radio = running(radio_paused_s=0.03, tx_lead_seconds=0.004)
+def test_without_keyed_runs_back_to_back_bursts_follow_each_other_by_the_gap(running):
+    sink, device, radio = running(radio_paused_s=0.03, tx_lead_seconds=0.004, keyed_runs=False)
     sizes = [1000, 30_000, 5000, 80_000, 2000]
     for k, size in enumerate(sizes):
         assert sink.send(_burst(size), ticket=k)
@@ -133,14 +144,14 @@ def test_back_to_back_bursts_follow_each_other_by_the_gap(running):
     assert [size for _, size in starts] == [size + GUARD for size in sizes]
     for (start, size), (later, _) in zip(starts, starts[1:], strict=False):
         assert later == pytest.approx(start + size / RATE + GAP, abs=1e-9)
-    # Each call handed a whole burst (the radio has room for the longest).
-    assert all(h.start is not None and h.count == h.size for h in radio.handed)
+    # Each call handed a whole burst (the radio has room for the longest), as a run.
+    assert all(h.start is not None and h.sob and h.eob for h in radio.handed)
     # The guard's zeros lead every burst.
     assert not np.any(radio.handed[0].samples[:GUARD]) and radio.handed[0].samples[GUARD] != 0
 
 
 def test_the_clock_is_read_about_once_a_second_not_per_burst(running):
-    sink, device, radio = running(tx_lead_seconds=0.004)
+    sink, device, radio = running(tx_lead_seconds=0.004, keyed_runs=False)
     reads = device.reads
     for k in range(12):  # within the 16-burst queue
         assert sink.send(_burst(), ticket=k)
@@ -245,9 +256,9 @@ def test_a_stop_wakes_a_waiting_work_at_once_and_hands_nothing_more():
     queue.shutdown()
     worker.join(1.0)
     assert time.monotonic() - started < 0.02
-    assert results == [(0, None, 0)]
+    assert results == [NOTHING]
     assert not queue.enqueue(_burst())
-    assert queue.fill(output) == (0, None, 0)
+    assert queue.fill(output) == NOTHING
 
 
 def test_a_stop_drops_every_queued_burst():
@@ -257,7 +268,7 @@ def test_a_stop_drops_every_queued_burst():
     output = np.zeros(10_000, dtype=np.complex64)
     assert queue.fill(output)[0] == 1000
     queue.shutdown()
-    assert queue.fill(output) == (0, None, 0)
+    assert queue.fill(output) == NOTHING
     assert len(queue.take_stamped()) == 1
     assert queue.snapshot()["bursts_dropped_at_stop"] == 4
 
@@ -278,7 +289,7 @@ def test_a_burst_being_copied_when_the_stop_comes_is_not_handed_over():
     assert queue.enqueue(_burst())
     _StopWhileCopying.queue = queue
     output = np.zeros(10_000, dtype=np.complex64).view(_StopWhileCopying)
-    assert queue.fill(output) == (0, None, 0)
+    assert queue.fill(output) == NOTHING
     assert queue.take_stamped() == []
     assert queue.snapshot()["bursts_emitted"] == 0
 
@@ -296,11 +307,11 @@ def test_a_stop_wakes_a_work_held_back_by_the_ahead_limit():
     started = time.monotonic()
     queue.shutdown()
     worker.join(1.0)
-    assert results == [(0, None, 0)] and time.monotonic() - started < 0.02
+    assert results == [NOTHING] and time.monotonic() - started < 0.02
 
 
 def test_work_hands_a_burst_over_only_up_to_the_ahead_limit(running):
-    sink, device, radio = running(tx_lead_seconds=0.004)
+    sink, device, radio = running(tx_lead_seconds=0.004, keyed_runs=False)
     for k in range(6):
         assert sink.send(_burst(100_000), ticket=k)  # 20 ms each, 120 ms in all
     time.sleep(0.03)
@@ -431,9 +442,9 @@ def test_a_stamp_reads_the_clock_once_so_a_jump_cannot_mix_two_clocks():
     timing = TxTiming(RATE, AutoLead(0.004), gap_s=GAP, clock=clock)
     timing.scheduler.next_free = 500.001  # a burst just stamped on the old clock
     # On one clock: the old one, so the start follows the old schedule ...
-    assert timing.stamp(100.0, 100) == pytest.approx(500.004, abs=1e-9)
+    assert _stamp(timing, 100.0, 100) == pytest.approx(500.004, abs=1e-9)
     # ... and the next stamp starts over on the new clock, never 500 s ahead of it.
-    assert timing.stamp(100.0, 100) == pytest.approx(0.304, abs=1e-9)
+    assert _stamp(timing, 100.0, 100) == pytest.approx(0.304, abs=1e-9)
 
 
 def test_the_lead_in_use_never_drops_below_a_setting_raised_meanwhile():
