@@ -42,7 +42,7 @@ class AggregationLimits:
     max_wait_s: float = 0.0
     max_subframes: int = 32
     max_psdu_bytes: int = 16384
-    max_burst_airtime_s: float = 0.008
+    max_burst_airtime_s: float = 0.004
     min_burst_interval_s: float = 0.0
 
     def __post_init__(self) -> None:

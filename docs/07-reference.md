@@ -41,7 +41,7 @@
 | `--aggregation-max-subframes N` | 一個 burst 最多幾個 datagram，1–64，預設取設定檔（32） |
 | `--aggregation-max-wait-ms MS` | 還有空間的 burst 最多等 MS 毫秒（從最早的 message 到達算起），讓更多 datagram 一起走。0–1000，預設 0：不等，負載低時不增加延遲 |
 | `--min-burst-interval-ms MS` | 待送資料裝得進一個 burst 時，下一個 burst 等到上一個開始交給 radio 之後 MS 毫秒才送（start 到 start：比間隔長的 burst 後面不會多等），0–50，預設取設定檔（4 ms）；等的時候繼續收 datagram，讓這個 burst 帶比較多。待送資料超過一個 burst 時立刻送出、不等，所以這不是 burst rate 的上限。閒置之後的第一個 burst 不多等，滿的 burst 不會被留。0 關閉。實際等待是它與 `--aggregation-max-wait-ms` 較大的那個。PC 送往 Jetson 時用 25（[`tx_to_jetson.yaml`](../configs/profiles/tx_to_jetson.yaml)，7.10 節） |
-| `--max-burst-airtime-ms MS` | 聚合後的 burst 最長多久（含 guard），大於 0、最大 100，預設取設定檔（8 ms）。不論設多少，聚合也會在 80 000 samples 停止；超過上限的單一 datagram 仍然單獨送出 |
+| `--max-burst-airtime-ms MS` | 聚合後的 burst 最長多久（含 guard），大於 0、最大 100，預設取設定檔（4 ms）。不論設多少，聚合也會在 80 000 samples 停止；超過上限的單一 datagram 仍然單獨送出 |
 | `--enable-rf` / `--acknowledgement` | RF 發射授權，`--transport uhd` 與 `--transport pluto` 必要。Acknowledgement 的文字是 `I acknowledge that this process will transmit RF`，必須一字不差 |
 
 ### 只有接收端
@@ -197,7 +197,7 @@ acceleration:
 | `min_burst_interval_ms` | 4.0 | 待送資料裝得進一個 burst 時，這個 burst 要等到上一個 burst 開始之後多久才送（start 到 start，0–50，0 關閉）。這不是硬性的速率上限：queue 裡超過一個 burst 的資料時，下一個 burst 立刻送。短 datagram 時避免每個 datagram 一個 burst：Pluto 推送一次要 0.413 ms + 0.194 µs/sample，RX 每個 burst 也有成本。`AggregationLimits` 本身的預設是 0，直接呼叫的程式碼行為不變。PC 送往 Jetson 時用 25（[`tx_to_jetson.yaml`](../configs/profiles/tx_to_jetson.yaml)） |
 | `max_subframes` | 32（v2.0 起；之前 16） | 一個 burst 最多幾個 datagram |
 | `max_psdu_bytes` | 16384（v2.0 起；之前 8192） | 一個 burst 的 PSDU 最多幾個 byte；不能超過 `phy.rx.max_psdu_bytes`（16384），否則設定檔會被拒絕。B210 的最大吞吐測試（2026-11-11）在 10 MS/s MCS 17 用 16384／32 撐住 24.0 Mb/s，8192 時是 20.7 Mb/s |
-| `max_burst_airtime_ms` | 8.0 | 聚合後的 burst 最長多久。換算成 sample 不能超過 80 000（5 MS/s 是 16 ms、10 MS/s 是 8 ms、15.36 MS/s 是 5.21 ms、20 MS/s 是 4 ms），否則設定檔會被拒絕 |
+| `max_burst_airtime_ms` | 4.0 | 聚合後的 burst 最長多久。v3 起預設 4（之前 8）：10 MS/s、MCS 17、`--tx-keyed-runs on` 時，B210 自發自收的延遲比 8 ms 低、丟包與吞吐差不多；2 與 1 ms 的 burst 太密，一台 GB10 同時收發跟不上。其他 sample rate 沒有量過。換算成 sample 不能超過 80 000（5 MS/s 是 16 ms、10 MS/s 是 8 ms、15.36 MS/s 是 5.21 ms、20 MS/s 是 4 ms），否則設定檔會被拒絕 |
 
 為什麼是 80 000 samples：兩個 ±25 ppm 的 crystal 最多差 50 ppm，RX 的 timing 修正最多 4 個 sample，
 4 ÷ 50 ppm = 80 000。
@@ -284,7 +284,7 @@ UHD 把 master clock 設成 30.72 MHz（`ofdm_link.radio.uhd.MASTER_CLOCK_RATES`
 只能跑 5 MS/s。用 profile
 [`duplex_fdd_2420_2460_15p36.yaml`](../configs/profiles/duplex_fdd_2420_2460_15p36.yaml)（`node_app`）或
 [`b210_2p45ghz_15p36msps.yaml`](../configs/profiles/b210_2p45ghz_15p36msps.yaml)（`tx_app`／`rx_app`）。這個速率下：
-aggregate 的 airtime 上限要 ≤ 5.21 ms（80 000 samples），profile 設 5 ms，沿用 8 ms 預設值的設定檔會被拒絕；RX 的 UHD
+aggregate 的 airtime 上限要 ≤ 5.21 ms（80 000 samples），profile 設 5 ms，設成 8 ms 的設定檔會被拒絕；RX 的 UHD
 receive frames 與 chunk 依 sample rate 放大到 1024 個 frame 與 4 × 65536 samples；`node_app` 的 TX analog filter 預設是
 35 MHz（見 7.9 節的 `--tx-analog-bw`）。
 
@@ -535,7 +535,7 @@ process 默默分流。
 | `--tx-max-scheduled-ms MS` | `uhd`：已排定還沒播完的空中時間（從現在到最後一個已交給 radio 的 burst 結束，含 lead）加上 sink queue 裡還沒交出的 burst，再加上這個新 burst 自己的長度，超過 MS 時 sink 拒收它（`send` 回 False，transmit worker 稍後再試）；沒有任何已排定或等待中的 burst 時，再長的 burst 也收，計在 `tx.transport.tx_source.bursts_rejected_scheduled`。**不給時關閉**，只有 sink 的 16 個 burst queue 限制。其他 transport 給這個會被拒絕 |
 | `--tx-queue-max-wait-ms MS` | 所有 transport：transmit queue 裡最舊的 datagram 已經等超過 MS 時，拒收新的 datagram，計在 `tx.ingress_dropped_queue_full`（`TransmitWorker.rejected_queue_wait` 另外記這一種）。**不給時關閉**，只有 256 個 datagram 的 queue 限制 |
 | `--tx-usb-tail-pad {on,off}` | `uhd`，**預設 `on`**：burst 最後一個 USB 封包的長度剛好是 512 bytes 的整數倍時，在 burst 尾端多補 1 個零 sample（`transport.usb_tail_pad`），stats log 的 `tx.transport.bursts_usb_tail_padded` 計數，`usb_tail_pad` 是開關的值。原因是推論的：UHD 把 B2xx 的每個 TX 封包當成一筆 libusb bulk transfer 送出，不加 zero-length packet，長度是整數個 USB 封包的最後一筆沒有短封包收尾，B210 會等到下一筆傳輸才把它交給 radio；下一個 burst 之前有空檔時，burst 在最後一個封包前 underflow，最後一個 subframe 壞掉。封包大小由 device args 的 `send_frame_size` 算（沒給時是 UHD 的 8176 bytes，16 bytes header、sc16，每包 2040 samples）。前提是 burst 裡除了最後一個以外都是滿的封包：`usrp_sink` 每次 `work()` 最多拿 8 個滿封包（`set_max_noutput_items`），而 TX source 每次 `work()` 至少拿到最長的 burst 那麼多空間，所以一次交出整個 burst；比 TX source buffer 的一半（262144 samples）長的 burst 會分兩次交出、封包切法不同，可能漏補。`off` 回到 v2.4.0 的行為。其他 transport 給這個會被拒絕 |
-| `--tx-keyed-runs {on,off}` | `uhd`，**預設 `off`**。`on`：下一個 burst 趕得上排在前一個正後面時（前一個結束前至少還有一個 lead），直接接著送，不關發射機，也不加 `--tx-guard-us` 的零與 20 µs 間隔；到了來不及接的時刻還沒有下一個，就送 1 個帶 EOB 的零樣本關掉發射機。沒有東西要送時發射機是關的，和 `off` 一樣。`off`：每個 burst 開一次、關一次。每個 burst 最多提前 lead 加 10 ms 交出，兩種都一樣。計數在 stats log 的 `tx.transport.tx_runs`，`--events` 的 `start` 行記 `tx_keyed_runs`。空中格式不變，對端不用改。其他 transport 給這個會被拒絕 |
+| `--tx-keyed-runs {on,off}` | `uhd`，**預設 `on`**（`tx_app` 用同一個 sink，也是 `on`，沒有選項可關）。`on`：下一個 burst 趕得上排在前一個正後面時（前一個結束前至少還有一個 lead），直接接著送，不關發射機，也不加 `--tx-guard-us` 的零與 20 µs 間隔；到了來不及接的時刻還沒有下一個，就送 1 個帶 EOB 的零樣本關掉發射機。沒有東西要送時發射機是關的，和 `off` 一樣。`off`：每個 burst 開一次、關一次（v2.4.0 的行為）。每個 burst 最多提前 lead 加 10 ms 交出，兩種都一樣。計數在 stats log 的 `tx.transport.tx_runs`，`--events` 的 `start` 行記 `tx_keyed_runs`。空中格式不變，對端不用改。其他 transport 給這個會被拒絕 |
 | `--tx-freq` / `--rx-freq` | 覆寫 profile 的頻率；信號邊緣離開 2400–2483.5 MHz 時警告 |
 | `--tx-gain` / `--rx-gain` | Pluto／udp：TX −89.75–0 dB（衰減），預設 −89.75 / 15 dB。B210（`uhd`）：TX 0–89.75 dB、RX 0–76 dB，預設 0 / 30 dB；兩種尺度不能互用。`--gain` 會被拒絕（node 有兩個 gain） |
 | `--rx-analog-bw HZ` | AD9361 RX analog filter，預設 = sample rate |

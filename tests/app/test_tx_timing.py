@@ -135,7 +135,7 @@ def test_a_50_ms_stall_before_work_sends_the_burst_later_with_its_full_lead(runn
 
 
 def test_without_keyed_runs_back_to_back_bursts_follow_each_other_by_the_gap(running):
-    sink, device, radio = running(radio_paused_s=0.03, tx_lead_seconds=0.004)
+    sink, device, radio = running(radio_paused_s=0.03, tx_lead_seconds=0.004, keyed_runs=False)
     sizes = [1000, 30_000, 5000, 80_000, 2000]
     for k, size in enumerate(sizes):
         assert sink.send(_burst(size), ticket=k)
@@ -151,7 +151,7 @@ def test_without_keyed_runs_back_to_back_bursts_follow_each_other_by_the_gap(run
 
 
 def test_the_clock_is_read_about_once_a_second_not_per_burst(running):
-    sink, device, radio = running(tx_lead_seconds=0.004)
+    sink, device, radio = running(tx_lead_seconds=0.004, keyed_runs=False)
     reads = device.reads
     for k in range(12):  # within the 16-burst queue
         assert sink.send(_burst(), ticket=k)
@@ -311,7 +311,7 @@ def test_a_stop_wakes_a_work_held_back_by_the_ahead_limit():
 
 
 def test_work_hands_a_burst_over_only_up_to_the_ahead_limit(running):
-    sink, device, radio = running(tx_lead_seconds=0.004)
+    sink, device, radio = running(tx_lead_seconds=0.004, keyed_runs=False)
     for k in range(6):
         assert sink.send(_burst(100_000), ticket=k)  # 20 ms each, 120 ms in all
     time.sleep(0.03)

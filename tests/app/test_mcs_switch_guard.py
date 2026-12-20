@@ -35,7 +35,7 @@ import os
 import random
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import pytest
@@ -104,7 +104,7 @@ def node_profile():
 
 @pytest.fixture(scope="module")
 def configured_limits():
-    """The configuration's caps (32 subframes, 16384 B, 8 ms, 4 ms burst interval)."""
+    """The configuration's caps (32 subframes, 16384 B, 4 ms, 4 ms burst interval)."""
 
     return options.aggregation_limits(argparse.Namespace(), load_link_config(CONFIG))
 
@@ -523,6 +523,8 @@ def test_sparse_traffic_switching_before_every_message(path, tx_profile, node_pr
                                                         configured_limits):
     """Every ordered MCS pair, with the queue empty when each switch happens."""
 
+    # 8 ms, so a fragmented message still goes out as one burst at MCS 8 and 5 MS/s.
+    configured_limits = replace(configured_limits, max_burst_airtime_s=0.008)
     rng = random.Random(1)
     if path == "tx_app":
         profile, indices = tx_profile, TX_MCS

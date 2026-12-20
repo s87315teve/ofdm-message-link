@@ -291,7 +291,7 @@ class UhdDuplexFactory:
     tx_max_scheduled_s: float | None = None
     # --tx-usb-tail-pad on|off (None: the sink's default, on).
     tx_usb_tail_pad: bool | None = None
-    # --tx-keyed-runs on|off (None: the sink's default, off).
+    # --tx-keyed-runs on|off (None: the sink's default, on).
     tx_keyed_runs: bool | None = None
 
     def sink_limits(self):

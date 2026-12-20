@@ -485,7 +485,7 @@ def test_aggregation_options_default_to_opportunistic_without_waiting():
     limits = options.resolve(_tx_args([])).aggregation
     assert limits.enabled is True
     assert limits.max_wait_s == 0.0
-    assert (limits.max_subframes, limits.max_burst_airtime_s) == (32, 0.008)
+    assert (limits.max_subframes, limits.max_burst_airtime_s) == (32, 0.004)
     assert limits.max_psdu_bytes == 16384
 
 
@@ -2405,7 +2405,7 @@ def test_uhd_sink_never_schedules_timed_runs_back_to_back():
 
     rate = 5_000_000.0
     limits = transport.UhdSinkLimits()
-    sink = tx_stand_in.sink(rate)
+    sink = tx_stand_in.sink(rate, keyed_runs=False)
     device = tx_stand_in.start(sink)
     radio = tx_stand_in.Radio(sink._queue, device)
     radio.pause_s = 0.02  # all three are queued before the first is handed over

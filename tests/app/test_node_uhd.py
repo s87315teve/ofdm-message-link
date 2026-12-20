@@ -529,7 +529,7 @@ def test_the_sink_times_each_burst_with_the_lead_it_was_given(stand_in, lead, gu
         given["tx_lead_seconds"] = lead
     if guard is not None:
         given["tx_settle_guard_seconds"] = guard
-    limits = transport.UhdSinkLimits(**given) if given else None
+    limits = transport.UhdSinkLimits(keyed_runs=False, **given)
     sent_at = 10.0
     sink, radio = stand_in(limits, pause_s=0.02)  # both are queued before work() takes one
     rate = 5_000_000.0
@@ -638,7 +638,7 @@ def test_a_new_lead_times_the_bursts_stamped_after_it(stand_in):
     from ofdm_message_link import transport
 
     rate, gap = 5_000_000.0, 20e-6
-    sink, radio = stand_in(transport.UhdSinkLimits(tx_lead_seconds=0.02))
+    sink, radio = stand_in(transport.UhdSinkLimits(tx_lead_seconds=0.02, keyed_runs=False))
     first, sent_at = _timed(sink, radio, 50_000)  # 10 ms of air
     assert first == pytest.approx(sent_at + 0.02, abs=_slack(sink))
     assert sink.set_tx_lead(0.005) == 0.005 and sink.tx_lead_seconds == 0.005
@@ -807,7 +807,7 @@ def test_a_last_packet_on_a_usb_packet_boundary_gets_one_more_sample():
 def test_the_sink_pads_only_a_burst_ending_on_the_boundary(stand_in, pad):
     from ofdm_message_link import transport
 
-    sink, radio = stand_in(transport.UhdSinkLimits(usb_tail_pad=pad))
+    sink, radio = stand_in(transport.UhdSinkLimits(usb_tail_pad=pad, keyed_runs=False))
     guard = 1250  # 250 us at 5 MS/s
     assert sink.send(np.ones(2040 + 1020 - guard, dtype=np.complex64))
     assert sink.send(np.ones(2040 + 1000 - guard, dtype=np.complex64))
@@ -840,7 +840,7 @@ def test_the_usb_tail_pad_option_reaches_the_sink():
 
 
 @pytest.mark.parametrize(("extra", "given", "used"), [
-    ((), None, False), (("--tx-keyed-runs", "on"), True, True),
+    ((), None, True), (("--tx-keyed-runs", "on"), True, True),
     (("--tx-keyed-runs", "off"), False, False)])
 def test_the_keyed_runs_option_reaches_the_sink_and_the_events_start_line(
         tmp_path, extra, given, used):

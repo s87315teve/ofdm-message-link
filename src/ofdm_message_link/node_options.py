@@ -335,8 +335,8 @@ def build_parser() -> argparse.ArgumentParser:
     node.add_argument("--tx-keyed-runs", choices=("on", "off"), default=None,
                       help=("uhd: on = a burst that can start right where the one before ends is "
                             "sent on without switching the transmitter off, so without the guard "
-                            "zeros; with nothing to send it is switched off as before "
-                            "(default: off)"))
+                            "zeros; with nothing to send it is switched off; off = every "
+                            "burst switches it on and off (default: on)"))
     node.add_argument("--tx-queue-max-wait-ms", type=_tx_lead_ms, default=None, metavar="MS",
                       help=("refuse a new message (counted as ingress_dropped_queue_full) while "
                             "the oldest one in the transmit queue has waited longer than MS "

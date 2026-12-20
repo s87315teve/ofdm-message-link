@@ -780,6 +780,8 @@ def test_a_saturated_run_stays_open_at_a_lead_of_20_ms(monkeypatch):
     assert runs["runs"] <= 2 and runs["bursts_appended"] > 250  # 0.6 s are 300 bursts
 
 
-def test_keyed_runs_are_off_unless_asked_for():
-    assert UhdSinkLimits().keyed_runs is False
-    assert tx_stand_in.sink(RATE).snapshot()["tx_runs"]["keyed_runs"] is False
+def test_keyed_runs_are_on_unless_switched_off():
+    assert UhdSinkLimits().keyed_runs is True
+    assert tx_stand_in.sink(RATE).snapshot()["tx_runs"]["keyed_runs"] is True
+    off = tx_stand_in.sink(RATE, keyed_runs=False)
+    assert off.snapshot()["tx_runs"]["keyed_runs"] is False

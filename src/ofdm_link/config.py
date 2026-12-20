@@ -151,9 +151,11 @@ class AggregationConfigSection:
     next burst goes into it, up to the caps, with no added wait.  The airtime
     cap bounds sample-clock drift, peak-normalization loss and decode latency
     per burst; ``enabled: false`` sends one datagram per burst (experiment).
-    The 8 ms default keeps a burst at 10 MS/s within the 80 000 samples the
-    receiver's timing correction covers at 50 ppm (4 samples), and
-    validation refuses a cap beyond that at the configured sample rate.
+    The 4 ms default had a lower latency than 8 ms at the same loss and
+    throughput (one B210 at 10 MS/s, MCS 17, keyed runs on); at 2 and 1 ms
+    that host, running both ends, did not keep up with the bursts.  Validation refuses a cap
+    beyond the 80 000 samples the receiver's timing correction covers at
+    50 ppm (4 samples): 8 ms at 10 MS/s.
     ``min_burst_interval_ms`` holds a burst back until that long after the
     previous one started (start to start), filling it meanwhile, but only
     while the pending data fits in one burst: a larger backlog goes out at
@@ -166,7 +168,7 @@ class AggregationConfigSection:
     max_wait_ms: float = 0.0
     max_subframes: int = 32
     max_psdu_bytes: int = 16384
-    max_burst_airtime_ms: float = 8.0
+    max_burst_airtime_ms: float = 4.0
     min_burst_interval_ms: float = 4.0
 
 

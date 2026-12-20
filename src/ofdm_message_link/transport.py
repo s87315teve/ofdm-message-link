@@ -538,7 +538,7 @@ class UhdSinkLimits:
     # node_app --tx-keyed-runs: a burst that can go right behind the one before
     # is appended to it, without the guard and the gap, the transmitter keyed
     # all along (tx_timing).  Off: every burst keys the transmitter for itself.
-    keyed_runs: bool = False
+    keyed_runs: bool = True
 
     def __post_init__(self) -> None:
         check_lead(self.tx_lead_seconds)

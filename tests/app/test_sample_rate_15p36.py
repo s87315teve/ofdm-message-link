@@ -92,10 +92,11 @@ def test_the_profiles_load_and_keep_bursts_inside_the_timing_correction(profile)
     assert build_phy_profile(config).sample_rate == RATE
 
 
-def test_the_8_ms_default_airtime_cap_is_refused_at_15_36(tmp_path):
+def test_an_8_ms_airtime_cap_is_refused_at_15_36(tmp_path):
     overlay = tmp_path / "rate.yaml"
     overlay.write_text(
-        "phy:\n  sample_rate: 15360000\nradio:\n  adapter: uhd\n  bandwidth: 15360000\n",
+        "phy:\n  sample_rate: 15360000\nmac:\n  aggregation:\n    max_burst_airtime_ms: 8.0\n"
+        "radio:\n  adapter: uhd\n  bandwidth: 15360000\n",
         encoding="utf-8",
     )
     with pytest.raises(ConfigError, match="max_burst_airtime_ms|80 000|samples"):
