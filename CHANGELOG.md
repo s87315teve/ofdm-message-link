@@ -2,7 +2,7 @@
 
 新到舊。哪些硬體在哪一版實測過，見 [docs/08 8.11](docs/08-measurements.md#811-v230-實測pc-與-jetson-xavier-nx)。
 
-## 下一版（分支 `v3`，W2 延遲、W3 接收端與 W4 連續發射，還沒打 tag）
+## 下一版（在 `main`，W2 延遲、W3 接收端與 W4 連續發射，還沒打 tag）
 
 **預設行為相對 v2.4.0 的改變：**
 
@@ -45,7 +45,7 @@ stats log 的 `tx.transport` 多 `tx_runs`，`samples_enqueued` 改成不含保�
 
 ## v2.4.0
 
-在哪裡：tag `v2.4.0`（`5c2b4ee`）。`main` 停在 `15d164d`，少了 `--tx-lead-ms` 與 `set_tx_lead` 兩個 commit。
+在哪裡：tag `v2.4.0`（`5c2b4ee`）。
 
 Plug-in 拿得到 B210 的裝置時間（給雙向對時用；上游只交出時間，不做對時）：reporter 可選的 `on_transmitted(report_seq, device_time_s)`（帶這份 report 的 burst 的 preamble 第一個 sample 上天線的裝置時間）與 `on_clock_pair(host_before_s, device_s, host_after_s)`（每秒最多一次，夾住發送端每個 burst 本來就讀的 `get_time_now`），`FeedbackReport.received_device_time_s`（帶這份 report 的 burst 的 preamble 起點，接收端的裝置時間；不需要 `--events`）。只有 UHD 有；udp、Pluto 不呼叫這兩個 hook，`received_device_time_s` 是 `None`。`UhdSampleSink` 多 `last_send_device_time`、`last_clock_pair`，BurstPolicy 多一個可選的 `on_air`，`ControlContext` 多 `device_time_s`，`MessageReceiver` 多 `set_device_clock`，`UhdSampleSource` 多 `device_time_at`（[3 章〈自訂 reporter〉](docs/03-your-own-app.md#自訂-reporter)）。也包含 v2.3.0 之後的 `--events` `nv_sig`／`nv_dec`。**相容：** 空中格式、設定檔、命令列都不變，可以和 v2.3.0 的 node 互通；沒有這些 hook 的 plug-in 行為不變。打 tag 前另加：`node_app --tx-lead-ms`（B210 sink 每個 burst 的 `tx_time` 排在裝置時間之後多少，預設仍是 50 ms）與 control socket 的 `set_tx_lead`（執行中改 TX lead），只有 `uhd`（[7.9 節](docs/07-reference.md#79-node_app雙向-node-的命令列)）。
 

@@ -5,7 +5,8 @@ OFDM 無線 link 的教學範例與 PRISM 用的鏈路：單向 `tx_app`／`rx_a
 ## 版本與分支
 
 - 穩定版是 tag `v2.4.0`（`5c2b4ee`），PRISM v1.0.0 用的就是它。不動它。
-- 新工作在分支 `v3`；每一項開 `v3-<項目>` 分支與自己的 worktree。只有總指揮合併進 `v3`；合併進 `main` 由使用者決定。
+- **統一在 `main` 開發**（使用者 2026-12-21），在資料夾 `../ofdm-message-link-main` 改。幾件事同時做才從 `main` 開短期分支與 worktree，做完併回。打 tag 由使用者決定。
+- 資料夾 `ofdm-message-link-v3`（PC 與 GB10 各一份）是 PRISM 開機服務正在用的副本，不在裡面改檔、切分支或重編；要換版時兩台一起換到同一個 commit，再各自重編。
 
 ## 測試
 
