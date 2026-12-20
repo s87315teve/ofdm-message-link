@@ -25,6 +25,7 @@ from ofdm_message_link.link import (
 CONFIG = "configs/default.yaml"
 PROFILE = "configs/profiles/duplex_fdd_2420_2460.yaml"
 MEASUREMENT = "configs/profiles/b210_measurement.yaml"
+ORIGIN = 0xE68DEA9BDC07E4D0  # the one test_v5_rx_golden's numbers were taken with
 
 
 def profile(*overlays: str):
@@ -48,10 +49,14 @@ def v5_stream(
     rng = np.random.default_rng(seed)
     pieces: list[np.ndarray] = [np.zeros(int(rng.integers(*gap_samples)), dtype=np.complex64)]
     payloads: list[bytes] = []
-    # Each datagram header carries its send time; a fixed clock makes the
-    # waveform, not only the payloads, a function of the seed.
+    # Each datagram header carries its send time and its host's id (hostname and
+    # boot id); both fixed make the waveform, not only the payloads, a function
+    # of the seed, on every machine and after a reboot.
     clock = itertools.count(1_000_000_000, 1_000_000)
-    with mock.patch.object(datagram.time, "monotonic_ns", lambda: next(clock)):
+    with (
+        mock.patch.object(datagram.time, "monotonic_ns", lambda: next(clock)),
+        mock.patch.object(datagram, "local_origin", lambda: ORIGIN),
+    ):
         for index in range(bursts):
             entry = mcs_entry(mcs_indices[index % len(mcs_indices)])
             transmitter = MessageTransmitter(profile, mcs_entry=entry)
