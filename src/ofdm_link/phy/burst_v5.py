@@ -60,7 +60,6 @@ from .channel import (
     RefinedChannel,
     _numerology_indices,
     _smoothing_projection,
-    _window_sum,
     equalize_with_pilots,
     refine_channel_estimate,
 )
@@ -680,32 +679,24 @@ def _with_sig_training(
     )
 
 
-# Half-width, in OFDM symbols, of the window the payload's own error is averaged
-# over: 33 symbols = 264 us at 10 MS/s, the window over which the burst pilot
-# model follows the channel.
-_DECISION_NOISE_HALF_WINDOW = 16
-
-
 def _decision_noise_variance(
     equalized: EqualizedBatch, modulation: MCS
 ) -> NDArray[np.float64]:
     """Pre-equalization error variance of each payload symbol, from its own decisions.
 
-    The mean squared distance of the equalized data to the nearest
-    constellation point over a sliding window.  When the channel moves within
-    a burst, the tail's error is the channel estimate's, hundreds of times the
-    noise measured on the preamble; LLRs scaled by the latter are nearly all
-    at the clip, the wrong ones too, and the Turbo decoder cannot overrule
-    them, least of all with scaled extrinsics.  Wrong decisions only make
-    this estimate too small, so on a channel that stands still it stays
-    around or below the noise and changes next to nothing.
+    The mean squared distance of the symbol's equalized data to the nearest
+    constellation point.  When the channel moves within a burst, the tail's
+    error is the channel estimate's, hundreds of times the noise measured on
+    the preamble (and a gain that falls for a few symbols spoils just those);
+    LLRs scaled by the preamble's noise are then nearly all at the clip, the
+    wrong ones too, and the Turbo decoder cannot overrule them, least of all
+    with scaled extrinsics.  Wrong decisions only make this estimate too
+    small, so on a channel that stands still it stays around or below the
+    noise and changes next to nothing.
     """
 
     error = decision_error_power(equalized.data_symbols, modulation)
-    per_symbol = np.mean(error / equalized.noise_enhancement, axis=1)
-    half = _DECISION_NOISE_HALF_WINDOW
-    count = _window_sum(np.ones(per_symbol.size), half)
-    return _window_sum(per_symbol, half) / count
+    return np.mean(error / equalized.noise_enhancement, axis=1)
 
 
 def _diagnostic_variance(value: float) -> float | None:

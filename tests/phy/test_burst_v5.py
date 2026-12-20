@@ -360,6 +360,32 @@ def test_a_channel_that_moves_within_the_burst_does_not_lose_more_than_the_v2_re
     assert lost["v3"] <= 3
 
 
+def test_a_receive_gain_that_falls_for_a_few_symbols_loses_no_more_than_the_v2_receiver() -> None:
+    # The GB10's B210 loses 2-3 dB of receive gain for about 35 us whenever its
+    # Wi-Fi transmits (two-host recordings 2026-12-19): MCS 17 bursts hit by it
+    # were lost 37 times in 70 by the burst pilot model, 19 times by the v2
+    # receiver, because a magnitude averaged over 33 symbols misses a step of four.
+    entry = mcs_entry(17)
+    configs = {
+        "v2": V5RxConfig(pilot_tracking="symbol", sig_channel_training=False,
+                         delay_window="fixed", turbo_extrinsic_scale=1.0),
+        "v3": V5RxConfig(),
+    }
+    lost = dict.fromkeys(configs, 0)
+    for seed in range(60):
+        rng = np.random.default_rng([17, seed])
+        body = _body(943, seed)
+        samples = _framed(encode_burst_v5(body, entry, scrambler_seed=5).samples)
+        fall = int(rng.integers(900, samples.size - 600))
+        samples[fall : fall + 350] *= 10 ** (-2.5 / 20)
+        received = _awgn(samples, 24.0, rng, float(np.mean(np.abs(samples) ** 2)))
+        for name, rx in configs.items():
+            decoded = decode_burst(received, BurstConfig(v5=rx))
+            lost[name] += not (decoded.fcs_ok and decoded.body == body)
+    assert lost["v3"] <= lost["v2"]
+    assert lost["v3"] <= 3
+
+
 @pytest.mark.parametrize("mcs_index", [8, 12, 15])
 @pytest.mark.parametrize("snr_db", [2.0, 25.0])
 def test_decision_noise_follows_the_error_and_never_exceeds_static_noise(
@@ -384,15 +410,16 @@ def test_decision_noise_follows_the_error_and_never_exceeds_static_noise(
 
     static = measure(received)
     assert static.shape == (symbols,)
-    assert np.all(static < 1.2 * variance)
+    assert np.mean(static) < 1.03 * variance
+    assert np.all(static < 1.8 * variance)  # 48 carriers: 14 % rms
     if snr_db == 25.0 and modulation is not MCS.QAM64:
         assert np.mean(static) > 0.9 * variance  # decisions right: the noise itself
     # A tail whose channel has turned by 0.3 rad: far more error than noise.
     moved = received.copy()
     moved[150:] *= np.exp(0.3j)
     if snr_db == 25.0:
-        assert np.all(measure(moved)[170:] > 1.7 * variance)
-        np.testing.assert_allclose(measure(moved)[:130], static[:130])
+        assert np.mean(measure(moved)[150:]) > 1.7 * variance
+        np.testing.assert_allclose(measure(moved)[:150], static[:150])
 
 
 def test_pilot_tracking_is_validated() -> None:

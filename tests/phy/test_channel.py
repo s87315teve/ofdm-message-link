@@ -699,6 +699,37 @@ def test_burst_pilot_model_follows_a_channel_that_changes_within_the_burst(noise
     assert 10 * np.log10(errors[False] / errors[True]) > (0.5 if noise_std < 0.1 else 1.0)
 
 
+def test_burst_pilot_model_takes_a_gain_step_from_the_symbols_own_pilots(monkeypatch) -> None:
+    # 2.5 dB down for four symbols: averaged over the 33-symbol window it all
+    # but vanishes, so those symbols would keep a 25 % amplitude error.
+    rng = np.random.default_rng(37)
+    received, estimate, numerology, payload, _, _ = _burst_model_case(rng, 120, 0.05)
+    fallen = received.reshape(120, -1).copy()
+    fallen[60:64] *= 10 ** (-2.5 / 20)
+    errors = {}
+    for name, samples in (("steady", received), ("fallen", fallen.reshape(-1))):
+        result = equalize_with_pilots(
+            samples, estimate, numerology, first_symbol_index=3, track_slope_in_time=True,
+            burst_pilot_model=True, correct_pilot_magnitude=True,
+        )
+        error = np.abs(result.data_symbols - payload.reshape(120, 48)) ** 2
+        errors[name] = error.mean(axis=1)
+    noise = errors["steady"].mean()
+    assert errors["fallen"][60:64].mean() < 3 * noise  # the noise itself rises by 2.5 dB
+    np.testing.assert_allclose(
+        np.delete(errors["fallen"], np.s_[60:64]).mean(), noise, rtol=0.15
+    )
+
+    # A steady channel keeps the window's average: next to no pilot noise added.
+    monkeypatch.setattr("ofdm_link.phy.channel._GAIN_STEP_SIGMAS", np.inf)
+    window_only = equalize_with_pilots(
+        received, estimate, numerology, first_symbol_index=3, track_slope_in_time=True,
+        burst_pilot_model=True, correct_pilot_magnitude=True,
+    )
+    error = np.abs(window_only.data_symbols - payload.reshape(120, 48)) ** 2
+    assert noise < 1.02 * error.mean()
+
+
 def test_burst_pilot_model_needs_the_time_tracked_slope() -> None:
     received, estimate, numerology = _equalizable_batch()
     with pytest.raises(ChannelEstimationError):

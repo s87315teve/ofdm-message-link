@@ -786,6 +786,10 @@ _BURST_MODEL_REFINEMENTS = 2
 # 10 MS/s, 6 % of a fading cycle at 215 Hz Doppler (40 km/h at 5.8 GHz),
 # while averaging 33 x 4 pilots leaves little of their noise on the data.
 _BURST_MODEL_HALF_WINDOW = 16
+# A symbol whose pilots' common gain is this many standard deviations away
+# from the sliding window's fit has its own gain: far enough out that noise
+# alone (1 symbol in 16 000) adds next to nothing on a steady channel.
+_GAIN_STEP_SIGMAS = 4.0
 
 
 def _line_fit(time_index: NDArray[np.float64], values: NDArray[np.float64]) -> tuple[float, float]:
@@ -876,9 +880,14 @@ def _burst_magnitude_model(
     of the symbols within :data:`_BURST_MODEL_HALF_WINDOW` of it (weighted by
     their channel power at that symbol, as the phase model), so the gain
     follows a fade that rises and falls within the burst while the fit still
-    averages 33 symbols' pilots.  Pilots below ``fit_minimum`` are left out
-    (a deep fade, not a gain change); a symbol whose window holds fewer than
-    three usable pilot carriers falls back to unit gain.
+    averages 33 symbols' pilots.  A gain that steps within the window (the
+    GB10's B210 loses 2-3 dB for some 35 us whenever its Wi-Fi transmits;
+    two-host recordings, 2026-12-19) is taken from the symbol's own pilots:
+    the weighted mean of what the window's fit leaves, where that exceeds
+    :data:`_GAIN_STEP_SIGMAS` of its spread over the burst.  Pilots below
+    ``fit_minimum`` are left out (a deep fade, not a gain change); a symbol
+    whose window holds fewer than three usable pilot carriers falls back to
+    unit gain.
     """
 
     symbols = phase_corrected.shape[0]
@@ -899,6 +908,11 @@ def _burst_magnitude_model(
     coefficients = np.zeros((symbols, 3))
     if np.any(fitted):
         coefficients[fitted] = np.linalg.solve(normal[fitted], projected[fitted][:, :, None])[:, :, 0]
+        left = np.sum(weight * (target - coefficients @ basis.T), axis=1)
+        left /= np.maximum(np.sum(weight, axis=1), np.finfo(np.float64).tiny)
+        spread = 1.4826 * float(np.median(np.abs(left[fitted])))
+        stepped = fitted & (np.abs(left) > _GAIN_STEP_SIGMAS * spread)
+        coefficients[stepped, 0] += left[stepped]
     residual = coefficients @ basis.T - target
     residual[~usable | ~fitted[:, None]] = 0.0
     fit_rmse = np.sqrt(np.mean(residual**2, axis=1))
