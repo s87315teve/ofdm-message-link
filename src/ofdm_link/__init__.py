@@ -1,3 +1,3 @@
 """PHY, radio adapters and runtime helpers behind the one-way OFDM message link."""
 
-__version__ = "2.4.0"
+__version__ = "3.0.0"

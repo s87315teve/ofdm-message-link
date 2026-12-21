@@ -20,7 +20,7 @@ TX 和 RX 是**兩個各自啟動的 process**，彼此只透過 sample transpor
 
 ## 版本
 
-目前的穩定版是 **v2.4.0**（tag `v2.4.0`，`5c2b4ee`）。每一版改了什麼、相容性與切換方法見 [CHANGELOG.md](CHANGELOG.md)。
+目前的版本是 **v3.0.0**（tag `v3.0.0`）；舊穩定版是 **v2.4.0**（tag `v2.4.0`，`5c2b4ee`）。每一版改了什麼、相容性與切換方法見 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 這個範例是什麼、不是什麼
 
