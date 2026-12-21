@@ -36,8 +36,9 @@ import numpy as np
 
 from ab_common import RESULTS, VARIANTS, burst_config, outcome, shared_turn
 
-CAPTURES = Path("/home/steve/Desktop/steve/my_github/PRISM/results/lotus_pond/"
-                "2026-12-18_v2_rx/ceiling/gb10_capture_0953")
+# another recording: RX_AB_CAPTURES=<its folder>, --steps <its files>, and its own RX_AB_RESULTS
+CAPTURES = Path(os.environ.get("RX_AB_CAPTURES", "/home/steve/Desktop/steve/my_github/PRISM/results/lotus_pond/"
+                               "2026-12-18_v2_rx/ceiling/gb10_capture_0953"))
 DEFAULT_STEPS = ("step11_C_ofdm_tx80_rx54.npy", "step13_C_ofdm_tx80_rx48.npy",
                  "step10_C_ofdm_tx78_rx54.npy")
 OUT = RESULTS / "gb10"
