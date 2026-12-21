@@ -35,7 +35,7 @@ SPP = 2040  # samples per B2xx TX packet (send_frame_size 8176)
 
 CLOSERS = ("eob", "starve", "starve_eob", "starve_sobeob")
 GUARDS = (0, GUARD)
-REPEATS = 25
+REPEATS = 40
 SOAK_S = 60.0
 KILLS = 5
 # dwell: one run of each closer, then a long silence, for the other radio to integrate over

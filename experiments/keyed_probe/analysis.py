@@ -6,6 +6,7 @@ A capture is ``read(start, n) -> complex64[n] | None`` (None: not recorded, or s
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from math import comb
 
 import numpy as np
 
@@ -21,15 +22,25 @@ CONTROL_DIP_DB = 1.5  # a cold start must show at least this dip, or the method 
 ON_TIME = 10  # samples (1 us) from the controls' delay; one lost packet is 2040
 CLIP = 0.95
 
-# A burst whose first 10 us or own steady part holds this much besides the tone (against the tone) was
-# disturbed from outside; how many of those still allow a verdict.
-DISTURBED_DB = -15.0
-MAX_DISTURBED = {"a": 0.10, "c": 0.20}
+# Was a burst disturbed from outside?  Told only from the 30 us before and the 30 us after its first
+# 10 us and from its steady part, never from those 10 us: power that is not ours, in windows of 10 us,
+# this far above the session's usual.  Fixed on the capture of 2026-12-19 22:46 (run2), then frozen.
+OUTSIDE_DB = 5.0
+OUTSIDE_SHARE = 0.05  # of the steady part's windows
+MIN_UNDISTURBED = {"a": 200, "c": 15}
+P_VALUE = 0.05
 SHARE_OFF = 0.95  # of many short readings
 
 LO_WINDOW = 2 * s.MS
 FIRST = slice(5, 105)  # 10 us from the burst's first sample, its filter edge (0.5 us) left out
+MIDDLE = slice(8005, 8105)  # as long as FIRST, well after any settling and before STEADY
 STEADY = slice(s.MS, s.BURST - 200)
+# What is ours in 10 us: the tone, its image, the LO, DC; and the tone's own slow change of level, or a
+# burst that really starts low and recovers would pass for a disturbed one.
+OURS = np.exp(2j * np.pi / s.FS * np.outer(
+    np.arange(100), [s.TONE_RX_HZ, -s.TONE_RX_HZ, s.LO_RX_HZ, 0.0, s.TONE_RX_HZ, s.TONE_RX_HZ]))
+OURS[:, 4:] *= np.linspace(-1, 1, 100)[:, None] ** [1, 2]
+OURS, _ = np.linalg.qr(OURS)
 
 
 def db(power: float) -> float:
@@ -58,11 +69,18 @@ def carrier_db(x: np.ndarray, hz: float) -> tuple[float, float]:
     return db(abs(value) ** 2), floor
 
 
-def tone_and_rest(x: np.ndarray) -> tuple[float, float]:
-    """(power of our tone in ``x``, power of everything else)."""
+def outside(x: np.ndarray) -> np.ndarray:
+    """Power that is not ours, in each 10 us of ``x``."""
 
-    tone = abs(np.mean(x * np.exp(-2j * np.pi * s.TONE_RX_HZ / s.FS * np.arange(len(x))))) ** 2
-    return float(tone), max(float(np.mean(np.abs(x) ** 2)) - float(tone), 0.0)
+    x = x[: len(x) // 100 * 100].reshape(-1, 100)
+    return (np.abs(x - (x @ OURS.conj()) @ OURS.T) ** 2).mean(axis=1) * 100 / (100 - OURS.shape[1])
+
+
+def fisher(k1: int, n1: int, k2: int, n2: int) -> float:
+    """One-sided: how likely are ``k1`` or more of ``n1`` by chance, next to ``k2`` of ``n2``?"""
+
+    k = k1 + k2
+    return sum(comb(n1, i) * comb(n2, k - i) for i in range(k1, min(k, n1) + 1)) / comb(n1 + n2, k)
 
 
 class Coupling:
@@ -182,27 +200,30 @@ def bench(read: Read, blocks: list[s.Block], idle: tuple[int, int], faults: dict
 
     # power at the start of each burst, against its own steady part
     for r in rows:
-        r["first_db"], r["first_100us_db"], r["profile"], r["parts"] = [], [], [], []
+        r["first_db"], r["first_100us_db"], r["middle_db"], r["profile"], r["outside"] = [], [], [], [], []
         for at in r["block"].bursts:
             x = read(at + delay, s.BURST - 200)
             p = np.abs(x) ** 2 / np.mean(np.abs(x[STEADY]) ** 2)
             r["first_db"].append(db(p[FIRST].mean()))
             r["first_100us_db"].append(db(p[5:1005].mean()))
+            r["middle_db"].append(db(p[MIDDLE].mean()))
             r["profile"].append(p[:3000].reshape(30, 100).mean(axis=1))
-            r["parts"].append((*tone_and_rest(x[FIRST]), *tone_and_rest(x[STEADY])))
-    tone = float(np.median([part[2] for r in rows for part in r["parts"]]))  # the session's steady tone
+            # the 10 us just before the burst hold the edges of the zeros between two bursts
+            r["outside"].append((outside(read(at + delay - 400, 300)), outside(x[FIRST.stop : FIRST.stop + 300]),
+                                 outside(x[STEADY])))
+    usual = float(np.median([w[2] for r in rows for w in r["outside"]]))
     outliers = []
     for n, r in enumerate(rows):
-        r["kind"] = []
-        for i, (first, part) in enumerate(zip(r["first_db"], r["parts"])):
-            rest = db(max(part[1], part[3]) / tone)
-            r["kind"].append("full" if abs(first) <= FULL_DB else "disturbed" if rest > DISTURBED_DB else "low")
-            if i and r["kind"][-1] != "full":
+        r["disturbed"] = []
+        for i, (before, behind, steady) in enumerate(r["outside"]):
+            near = [db(w.max() / usual) for w in (before, behind)]
+            share = float(np.mean(steady > usual * 10 ** (OUTSIDE_DB / 10)))
+            r["disturbed"].append(max(near) > OUTSIDE_DB or share > OUTSIDE_SHARE)
+            if i and abs(r["first_db"][i]) > FULL_DB:
                 outliers.append({
-                    "run": n, "burst": i + 1, "kind": r["kind"][-1], "first_sample": r["block"].bursts[i],
-                    "first_10us_db": round(first, 2), "head_tone_db": round(db(part[0] / tone), 2),
-                    "head_rest_db": round(db(part[1] / tone), 2), "steady_tone_db": round(db(part[2] / tone), 2),
-                    "steady_rest_db": round(db(part[3] / tone), 2)})
+                    "run": n, "burst": i + 1, "disturbed": r["disturbed"][i], "first_sample": r["block"].bursts[i],
+                    "first_10us_db": round(r["first_db"][i], 2), "outside_before_db": round(near[0], 1),
+                    "outside_behind_db": round(near[1], 1), "steady_share_disturbed": round(share, 3)})
     cold = [r for r in rows if not r["guard"] and r["after_closer"] == "eob"]
     chained = [v for r in rows for v in r["first_db"][1:]]
     cold_first = [r["first_db"][0] for r in cold]
@@ -216,17 +237,35 @@ def bench(read: Read, blocks: list[s.Block], idle: tuple[int, int], faults: dict
         "profile_10us_bins_db": {
             "cold": [round(db(v), 2) for v in np.mean([r["profile"][0] for r in cold], axis=0)] if cold else [],
             "chained": [round(db(v), 2) for v in np.mean([p for r in rows for p in r["profile"][1:]], axis=0)]}}
-    kinds = [k for r in rows for k in r["kind"][1:]]
-    low, disturbed = kinds.count("low"), kinds.count("disturbed")
     out["a_outliers"] = outliers
-    if not cold or np.median(cold_first) > -CONTROL_DIP_DB:
-        out["a"] = verdict(None, "分不出來：關掉再開的對照 burst 沒有量到開頭偏低")
+
+    def against_middle(bursts: list[tuple[dict, int]]) -> dict:
+        """Nothing left out: are the first 10 us off more often than 10 us in the middle?"""
+
+        first, middle = (sum(abs(r[key][i]) > FULL_DB for r, i in bursts) for key in ("first_db", "middle_db"))
+        return {"bursts": len(bursts), "first_off": first, "middle_off": middle,
+                "p": round(fisher(first, len(bursts), middle, len(bursts)), 6) if bursts else None}
+
+    every = [(r, i) for r in rows for i in range(1, len(r["first_db"]))]
+    clean = [r["first_db"][i] for r, i in every if not r["disturbed"][i]]
+    clean_cold = [r["first_db"][0] for r in cold if not r["disturbed"][0]]
+    low = sum(abs(v) > FULL_DB for v in clean)
+    test, cold_test = against_middle(every), against_middle([(r, 0) for r in cold])
+    out["a_undisturbed"] = {"chained": {"bursts": len(clean), "off_by_1db": low, "first_10us_db": spread(clean)},
+                            "cold": {"bursts": len(clean_cold), "first_10us_db": spread(clean_cold)}}
+    out["a_first_against_middle"] = {"chained": test, "cold": cold_test}
+    numbers = (f"沒受干擾的緊接 burst {len(clean)}/{len(every)} 個，開頭 10 us 偏離超過 {FULL_DB:g} dB 的 {low} 個；"
+               f"全部都算時，開頭偏離 {test['first_off']}、中段偏離 {test['middle_off']}，p = {test['p']:.2g}"
+               f"（關掉再開的對照：中位數 {np.median(clean_cold) if clean_cold else float('nan'):.2f} dB，"
+               f"開頭 {cold_test['first_off']}、中段 {cold_test['middle_off']}，共 {len(cold)} 個）")
+    if not clean_cold or np.median(clean_cold) > -CONTROL_DIP_DB or cold_test["p"] >= P_VALUE:
+        out["a"] = verdict(None, "分不出來：同一套方法看不出對照的開頭偏低。" + numbers)
+    elif low or test["p"] < P_VALUE:
+        out["a"] = verdict(False, numbers)
+    elif len(clean) < MIN_UNDISTURBED["a"]:
+        out["a"] = verdict(None, f"個數不夠（要 {MIN_UNDISTURBED['a']} 個）。" + numbers)
     else:
-        too_many = disturbed > MAX_DISTURBED["a"] * len(chained)
-        out["a"] = verdict(False if low else None if too_many else True,
-                           f"緊接的 burst {len(chained)} 個，開頭 10 us 和自己的穩定功率差超過 {FULL_DB:g} dB："
-                           f"真的不是滿功率 {low} 個、被外來訊號干擾 {disturbed} 個"
-                           f"（中位數 {np.median(chained):.2f} dB；關掉再開的對照 {np.median(cold_first):.2f} dB）")
+        out["a"] = verdict(True, numbers)
 
     # amplifier on or off, by the LO leakage; on one radio most of it stays in the chip, so the
     # reading with that part taken away decides, and the other radio's view comes first (dwell)
@@ -283,30 +322,37 @@ def bench(read: Read, blocks: list[s.Block], idle: tuple[int, int], faults: dict
             table[f"{closer}/{'guard' if guard else 'no_guard'}"] = {
                 "runs": len(chosen), "no_burst": errors.count(None), "late_samples": spread(errors),
                 "on_time": sum(e is not None and abs(e) <= ON_TIME for e in errors),
-                "full_power": sum(r["kind"][0] == "full" for r in chosen),
-                "disturbed": sum(r["kind"][0] == "disturbed" for r in chosen),
+                "full_power": sum(abs(r["first_db"][0]) <= FULL_DB for r in chosen),
+                "undisturbed": sum(not r["disturbed"][0] for r in chosen),
+                "undisturbed_good": sum(not r["disturbed"][0] and abs(r["first_db"][0]) <= FULL_DB
+                                        and e is not None and abs(e) <= ON_TIME for r, e in zip(chosen, errors)),
                 "first_10us_db": spread([r["first_db"][0] for r in chosen])}
     out["c_numbers"] = table
 
-    def good(closer: str) -> bool:
+    def good(closer: str) -> bool | None:
         t = table[f"{closer}/guard"]
-        return (t["full_power"] > 0 and t["on_time"] == t["full_power"] + t["disturbed"] == t["runs"]
-                and t["disturbed"] <= MAX_DISTURBED["c"] * t["runs"])
+        if t["undisturbed_good"] < t["undisturbed"]:
+            return False
+        return True if t["undisturbed"] >= MIN_UNDISTURBED["c"] else None
 
     lost_head = table["starve/no_guard"]["late_samples"].get("median")
-    note = f"；不先補收尾、也不留空白時，開頭少 {lost_head} 個樣本"
-    closing = [c for c in ("starve_eob", "starve_sobeob") if good(c)]
+    closing = ("starve_eob", "starve_sobeob")
+    note = "；".join(["", *(f"{c} 沒受干擾的 {t['undisturbed']}/{t['runs']} 個，準時又滿功率 {t['undisturbed_good']} 個"
+                           for c in s.CLOSERS for t in [table[f"{c}/guard"]]),
+                     f"不先補收尾、也不留空白時，開頭少 {lost_head} 個樣本"])
     late = faults.get("tx_time_error", 0)
-    if not good("eob"):
-        out["c"] = verdict(None, "分不出來：正常收尾之後的對照 run 就不準時或不是滿功率")
+    if good("eob") is not True:
+        out["c"] = verdict(None, "分不出來：正常收尾之後的對照不夠，或不準時、不是滿功率" + note)
     elif late:
-        out["c"] = verdict(False, f"有 {late} 次 late")
+        out["c"] = verdict(False, f"有 {late} 次 late" + note)
     elif good("starve"):
         out["c"] = verdict(True, "斷糧後下一個 run 準時、開頭滿功率，不必先補收尾" + note)
-    elif closing:
-        out["c"] = verdict(True, f"有條件成立：斷糧後要先補收尾小封包（{'、'.join(closing)}），下一個 run 才準時又滿功率" + note)
+    elif False in map(good, closing):
+        out["c"] = verdict(False, "斷糧後先補收尾，下一個 run 仍不準時或開頭不是滿功率" + note)
+    elif None in map(good, closing):
+        out["c"] = verdict(None, f"個數不夠（每種要 {MIN_UNDISTURBED['c']} 個）" + note)
     else:
-        out["c"] = verdict(False, "斷糧後下一個 run 不準時或開頭不是滿功率，補收尾小封包也沒有用" + note)
+        out["c"] = verdict(True, "有條件成立：斷糧後要先補收尾小封包，下一個 run 才準時又滿功率" + note)
     return out
 
 
