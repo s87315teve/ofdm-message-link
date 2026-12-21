@@ -13,10 +13,10 @@
 錄音格式與 `rx_ceiling/gb10_capture.py` 相同（int16 I/Q、`steps.jsonl`），所以 `rx_ceiling/` 的分析與
 `rx_ab/gb10_ab.py`（設 `RX_AB_CAPTURES`、`RX_AB_RESULTS`）直接讀得到。
 
-GB10 的程式要和這裡同一個 commit（先在這裡 commit）：
+GB10 的程式要和這裡同一個 commit（先在這裡 commit）。放在自己的資料夾，不要用開機服務的 `ofdm-message-link-v3`：
 
 ```bash
-G=steve_gb10@192.168.0.201; D=Desktop/ofdm-message-link-v3-rx-2host
+G=steve_gb10@192.168.0.201; D=Desktop/ofdm-message-link-rx-two-host
 git bundle create - HEAD | ssh $G "cat > /tmp/rx2host.bundle"
 ssh $G "mkdir -p $D && cd $D && git init -q && git fetch -q /tmp/rx2host.bundle HEAD && git checkout -qf FETCH_HEAD && rm /tmp/rx2host.bundle && ~/Desktop/miniforge3/envs/ofdm-message-link/bin/python setup.py build_ext --inplace --force && git rev-parse HEAD"
 ```

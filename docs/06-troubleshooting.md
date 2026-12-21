@@ -19,6 +19,7 @@
 | `TurboNativeUnavailableError`（`the native Turbo core is not built`），或 `RuntimeWarning: native … module … is not built; using the Python implementation` | C++ 模組沒有編譯。Turbo decoder 一定要有；acquisition、header、TX 的模組沒有時改走較慢的 Python 版 | 在環境裡重新 `pip install -e .`，看編譯有沒有錯誤訊息 |
 | 訊息時有時無，或完全沒到新開的 RX | 上一個 RX 還在跑。兩個 process 可以同時 bind 同一個 UDP port，不會報錯 | `pgrep -af ofdm_message_link` 找出舊的 process 並關掉 |
 | TX 送了但 RX 沒反應 | RX 比 TX 晚開，或兩邊的 `--udp-port` 不同 | 先開 RX；兩邊用同一個 port |
+| UDP 模擬時，一次送很多 burst 就有整個 burst 不見（`/proc/net/snmp` 的 `Udp: RcvbufErrors` 增加），或 UDP 的測試在新機器上失敗 | 系統的 `net.core.rmem_max` 太小（預設 212992 B），RX 的 socket buffer 塞滿，後到的封包直接被丟掉。USRP 收發不受影響 | 看 `sysctl net.core.rmem_max`，小於 2097152 就設大：`echo net.core.rmem_max=50000000 \| sudo tee /etc/sysctl.d/99-ofdm-link.conf && sudo sysctl --system`（裝了 `uhd-host` 的 PC 通常已經是 50000000） |
 | 視窗開不起來，訊息提到 `xcb` 或 display | 沒有圖形桌面（例如純 SSH） | 在有桌面的機器上執行，或用 `ssh -X` |
 | `Warning: Ignoring XDG_SESSION_TYPE=wayland` | Qt 在 Wayland 上改用 XWayland | 無害，可忽略 |
 | 打中文或 emoji、或收到含這些字的訊息時，視窗直接消失（`Segmentation fault`） | 家目錄的字型快取 `~/.cache/fontconfig` 裡有壞掉的項目，見 [6.7](#67-打中文視窗就閃退) | 更新到最新版（app 已經會避開）；自己寫的 Qt 程式照 6.7 處理 |

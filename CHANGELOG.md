@@ -2,6 +2,14 @@
 
 新到舊。哪些硬體在哪一版實測過，見 [docs/08 8.11](docs/08-measurements.md#811-v230-實測pc-與-jetson-xavier-nx)。
 
+## main（v3.0.0 之後，還沒有 tag）
+
+收發程式、空中格式與介面都沒變，部署的副本不用換。
+
+- `experiments/keyed_probe/`：接收機被旁邊的 Wi-Fi 壓低時，不再判成發射端偏低。舊的判讀用在 2026-12-19 的錄音上會得到相反的結論。
+- `experiments/rx_two_host/`（新）：PC 與 GB10 互錄 IQ，之後任何版本的接收端都能用同一份錄音比較。沒有自動測試。
+- `docs/06`：UDP 模擬整個 burst 不見時，檢查 `net.core.rmem_max`。
+
 ## v3.0.0
 
 在哪裡：`main`，tag `v3.0.0`（2026-12-21）。內容是 W2 延遲、W3 接收端與 W4 連續發射，PRISM v2.0.0 用的就是它。
