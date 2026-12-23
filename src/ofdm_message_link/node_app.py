@@ -42,6 +42,9 @@ datagram, one answer)::
                     -> {"ok": true, "old_ms": 20.0, "tx_lead_ms": 10.0}
     {"cmd": "set_la", "mode": "auto" | "fixed"}
     {"cmd": "mark", "text": "phase 2"}            copied into the stats and LA logs
+    {"cmd": "iq_start", "path": "/abs/name", "seconds": 60}
+                    records the receive IQ to /abs/name.iq16, its state in /abs/name.json
+    {"cmd": "iq_stop"}
     {"cmd": "stats"}                              the latest stats line
     {"cmd": "stop"}
 
@@ -72,7 +75,7 @@ from typing import Any
 
 from ofdm_link.runtime.segment_decode_pool import DECODING_STOPPED
 
-from . import log_limits, node_options, options
+from . import iq_record, log_limits, node_options, options
 from .dashboard import RxDashboard, TxDashboard
 from .line_writer import BackgroundLineWriter
 from .node_engine import (
@@ -375,6 +378,17 @@ def control_handler(worker, monitor: NodeMonitor, *, log_mark: Callable[[str], N
             text = str(request.get("text", ""))
             worker.mark(text)
             log_mark(text)
+            return {"ok": True}
+        if command == "iq_start":
+            path, seconds = request.get("path"), request.get("seconds")
+            try:
+                worker.iq_start(path, seconds)
+            except Exception as error:
+                iq_record.write_refusal(path, seconds, error)
+                return {"ok": False, "error": str(error)}
+            return {"ok": True}
+        if command == "iq_stop":
+            worker.iq_stop()
             return {"ok": True}
         if command == "stats":
             return {"ok": True, "stats": monitor.last_line}

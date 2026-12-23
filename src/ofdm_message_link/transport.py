@@ -377,6 +377,7 @@ class UdpSampleSource:
         self._datagrams_received = 0
         self._dropped_overflow = 0
         self._reference_power = 1.0
+        self._iq_tap: Any | None = None
 
     @property
     def description(self) -> str:
@@ -459,11 +460,24 @@ class UdpSampleSource:
         except queue.Full:
             self._dropped_overflow += 1
 
+    # What an IQ recording says about a source without a radio (iq_record).
+    rx_gain_db = None
+    center_freq_hz = None
+
+    def set_iq_tap(self, tap: Any | None) -> None:
+        """Hand every chunk :meth:`recv` returns to ``tap.push`` too (iq_record); None: stop."""
+
+        self._iq_tap = tap
+
     def recv(self, timeout: float) -> NDArray[np.complex64] | None:
         try:
-            return self._queue.get(timeout=timeout)
+            samples = self._queue.get(timeout=timeout)
         except queue.Empty:
             return None
+        tap = self._iq_tap
+        if tap is not None:
+            tap.push(samples, 0)
+        return samples
 
     def stop(self) -> None:
         self._stop.set()
@@ -1045,6 +1059,22 @@ class UhdSampleSource:
         self._readback: dict[str, object] | None = None
         # Gain read back after an operator change; None until the first one.
         self._gain_db: float | None = None
+        # IQ recording (iq_record), and the stream offset of the next chunk recv returns.
+        self._iq_tap: Any | None = None
+        self._recv_offset = 0
+        self.actual_sample_rate: float | None = None
+
+    @property
+    def rx_gain_db(self) -> float | None:
+        return (
+            self._gain_db
+            if self._gain_db is not None
+            else getattr(self._settings, "rx_gain", None)
+        )
+
+    @property
+    def center_freq_hz(self) -> float | None:
+        return getattr(self._settings, "center_frequency", None)
 
     @property
     def description(self) -> str:
@@ -1085,6 +1115,8 @@ class UhdSampleSource:
         # queue: chunks left from the previous run would hand recv samples
         # (and tags) from before this start.
         rate = _actual_sample_rate(self._source_block, self._settings.sample_rate)
+        self.actual_sample_rate = rate
+        self._recv_offset = 0
         self._gaps = RxTimeGapCounter(rate)
         self._ingest_multiple = (
             1
@@ -1181,7 +1213,17 @@ class UhdSampleSource:
         # time_anchors (--events device time) never runs ahead of the samples.
         if tags and gaps is not None:
             gaps.publish(tags)
+        offset = self._recv_offset
+        self._recv_offset = offset + int(samples.size)
+        tap = self._iq_tap
+        if tap is not None:
+            tap.push(samples, offset, tags)
         return samples
+
+    def set_iq_tap(self, tap: Any | None) -> None:
+        """Hand every chunk :meth:`recv` returns to ``tap.push`` too (iq_record); None: stop."""
+
+        self._iq_tap = tap
 
     def stop(self) -> None:
         if self._top is None:
@@ -1226,11 +1268,7 @@ class UhdSampleSource:
             "device_args": getattr(self._settings, "device_args", ""),
             "center_frequency_hz": getattr(self._settings, "center_frequency", None),
             "sample_rate_sps": getattr(self._settings, "sample_rate", None),
-            "rx_gain_db": (
-                self._gain_db
-                if self._gain_db is not None
-                else getattr(self._settings, "rx_gain", None)
-            ),
+            "rx_gain_db": self.rx_gain_db,
             "uhd_num_recv_frames": self._recv_frames,
             "chunk_samples": self._chunk_samples,
             "ingest_multiple": self._ingest_multiple,

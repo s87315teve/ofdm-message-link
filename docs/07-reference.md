@@ -593,7 +593,32 @@ process 默默分流。
 | `{"cmd":"set_tx_lead","ms":10,"source":"x"}` | 只有 `uhd`（v2.4.0 起）：執行中改 TX lead（`--tx-lead-ms` 的值），回 `{"ok":true,"old_ms":20.0,"tx_lead_ms":10.0}`。規則與啟動時相同（有限的正數，ms）；不合規則、不是 `uhd`（udp／Pluto 沒有 lead）或 radio 沒在跑時回 `{"ok":false,"error":...}`，什麼都不變、鏈路照常。影響所有還沒交給 `usrp_sink` 的 burst，包括已在 sink queue 裡的（它們的 `tx_time` 在交出時才決定）；已交出的照它原本的 `tx_time`。新的 burst 仍排在前一個結束後 20 µs 以後，所以改短不會插到已排的前面或重疊，改長會留空檔。`source`（選填，最多 64 字）寫進 `tx_lead` 事件。stats log 的 `tx.transport.tx_lead_s` 是現在用的值，每次改動另寫 `tx_lead_changes`（`old_s`、`new_s`、`source`、`t`），`--events` 寫一行 `tx_lead`。node 重啟或 radio 重新 attach 後回到啟動時的值 |
 | `{"cmd":"set_la","mode":"auto"}` | `auto` 或 `fixed`（凍結目前的 MCS） |
 | `{"cmd":"mark","text":"phase 2"}` | 同時寫入 stats log 與 LA log |
+| `{"cmd":"iq_start","path":"/絕對路徑/名稱","seconds":60}` | 開始錄接收 IQ（見下面 IQ 錄製），回 `{"ok":true}`；拒絕時回 `{"ok":false,"error":...}` |
+| `{"cmd":"iq_stop"}` | 提早結束錄製；沒在錄就什麼都不做，都回 `{"ok":true}` |
 | `{"cmd":"stats"}` / `{"cmd":"stop"}` | 最近一行 stats／停止 |
+
+**IQ 錄製**（`iq_record.py`，`uhd` 與 `udp`；Pluto 會被拒絕）：鏈路照常收發，另外把接收 IQ 寫成兩個檔。
+狀態只看 `<path>.json`，它每次都是整份換掉（tmp 加 rename），錄製中約每秒更新。
+
+- `<path>.iq16`：交錯的 int16 I、Q（little-endian），接收取樣率原樣。值除以 `scale`（32767）就是原本的 complex64。
+- `<path>.json`：
+
+| 欄位 | 內容 |
+|---|---|
+| `state` | `recording`、`done`、`error` |
+| `reason` | `duration`、`stopped`、`node_exit`（node 停止或被殺）、`disk`（剩不到 20 GB），或錯誤訊息；錄製中是 `null` |
+| `requested_s`、`recorded_s` | 要求的秒數；檔案內的 samples 除以取樣率 |
+| `samples_written`、`samples_dropped`、`drops` | 寫進檔案的、來不及寫而丟掉的；`drops` 是 `{sample_index, count}`，最多 1000 筆，`sample_index` 是檔案內的位置（缺口在它前面） |
+| `rx_samples_lost`、`rx_gaps` | 接收機自己掉的（UHD overflow，由 `rx_time` 算出），格式同上。要還原時間軸，兩種缺口都要算 |
+| `start_utc_ns`、`end_utc_ns` | 第一個與最後一個 sample 的主機時間，準到收訊佇列的延遲（平常幾 ms，最多約 0.1 s） |
+| `start_device_time_s` | 第一個 sample 的 UHD 裝置時間（`rx_time`）；`udp` 是 `null` |
+| `sample_rate_hz`、`center_freq_hz`、`rx_gain_db_start`、`rx_gain_db_end` | 接收設定；`udp` 沒有頻率與 gain（`null`） |
+| `format`、`scale` | `int16_iq_le`、32767 |
+
+- 同時只錄一份。錄製中再收到 `iq_start`、`.iq16` 或 `.json` 已存在、參數不對、磁碟剩不到 20 GB 都會拒絕；目標 `.json` 不存在時寫一份 `state:"error"`。上層資料夾不存在會建立。
+- 收訊執行緒只把 samples 複製到共享記憶體（4 s，最多 512 MiB，錄製時才配置），由另一個 process 轉檔、寫檔。它跟不上時丟 IQ，收訊不等。
+- `seconds` 含丟掉與掉失的時間。samples 來得比取樣率慢時（`udp`），過了 `seconds` 加 1 s 就結束，`reason` 仍是 `duration`。
+- node 停止時最多等 1 s 讓檔案收好；磁碟更慢時寫檔 process 自己在幾秒內寫完再結束，node 被 SIGKILL 也一樣。
 
 Headless 收到 SIGTERM／SIGINT、`stop` 或 `--duration` 到時：先停 TX（attenuator 回到最小輸出），再停 RX，
 刪除 ready file，exit 0；radio 啟動失敗或 control port 已被佔用時 exit 2，engine 子 process 中途結束、或在停止時當掉時 exit 3，decode worker 死掉、解碼已停止時 exit 4。

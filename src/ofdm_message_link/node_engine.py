@@ -45,11 +45,15 @@ from .engine import (
     _serve,
     _Signal,
 )
+from .iq_record import NODE_EXIT, IqRecorder, IqRefused
 from .transport import ReceiveFeed, TransportError
 from .tx_health import tx_health
 
 SWITCH_INTERVAL_S = 0.002
 _GAIN_TIMEOUT_S = 5.0
+_IQ_START_TIMEOUT_S = 15.0
+# How long a detach may wait, from its start, for a recording's last JSON.
+_IQ_FINISH_S = 1.0
 _SUBMIT_FAILURE_EVERY_S = 1.0
 
 
@@ -534,6 +538,8 @@ class NodeWorker:
         self.endpoint: DuplexEndpoint | None = None
         self.lag_monitor = None
         self._failed = failed or (lambda message: None)
+        # The IQ recording (control socket iq_start); a detach ends it.
+        self.iq: IqRecorder | None = None
         # Called after every detach (node_app --events flushes its last records).
         self.after_detach: Callable[[], None] | None = None
 
@@ -565,11 +571,24 @@ class NodeWorker:
 
         endpoint, self.endpoint = self.endpoint, None
         self.tx.detach()
+        finish_by = time.monotonic() + _IQ_FINISH_S
+        self.recording("stop", NODE_EXIT)  # its writer finishes while the receiver stops
         self.rx.detach()
         if endpoint is not None:
             endpoint.close()
+        self.recording("finish", max(0.0, finish_by - time.monotonic()), leave=True)
         if self.after_detach is not None:
             self.after_detach()
+
+    def recording(self, method: str, *arguments, **options) -> None:
+        """Call the IQ recorder; its failure is shown and never keeps the radio from stopping."""
+
+        if self.iq is None:
+            return
+        try:
+            getattr(self.iq, method)(*arguments, **options)
+        except Exception as error:
+            self._failed(f"IQ recording: {type(error).__name__}: {error}")
 
     def set_gain(self, direction: str, gain_db: float) -> float:
         if direction == "tx":
@@ -692,6 +711,7 @@ def _node_main(profile, spec: NodeSpec, ui_fps, decode_workers, aggregation, cpu
         sink.failed.emit(ingress_error)
     worker = NodeWorker(tx_worker, rx_worker, controller=controller,
                         ingress_error=ingress_error, failed=sink.failed.emit)
+    worker.iq = IqRecorder(profile.sample_rate)
     if tap is not None:
         worker.after_detach = lambda: tap.emit(final=True)
     worker.start()
@@ -736,6 +756,17 @@ def _node_main(profile, spec: NodeSpec, ui_fps, decode_workers, aggregation, cpu
                                          "t": time.monotonic()})
                     sink.flush_events()
                     replies.put(("ok", (before, now)))
+            elif kind == "iq_start":
+                try:
+                    worker.iq.start(command[1], command[2], rx_worker.source)
+                except Exception as error:
+                    reason = error.reason if isinstance(error, IqRefused) else None
+                    replies.put(("error", (str(error) or type(error).__name__, reason)))
+                else:
+                    replies.put(("ok", None))
+            elif kind == "iq_stop":
+                worker.recording("stop")
+                replies.put(("ok", None))
             elif kind == "mcs":
                 controller.set_fixed(command[1])
             elif kind == "la":
@@ -749,6 +780,7 @@ def _node_main(profile, spec: NodeSpec, ui_fps, decode_workers, aggregation, cpu
     started_cpu = os.times()
 
     def tick() -> None:
+        worker.recording("poll")
         tx_sink = tx_worker.sink
         rx_source = rx_worker.source
         endpoint = worker.endpoint
@@ -959,6 +991,24 @@ class ProcessNodeWorker:
             raise TransportError(detail)
         before, now = detail
         return float(before), float(now)
+
+    def iq_start(self, path: str, seconds: float) -> None:
+        """Record the receive IQ to ``<path>.iq16`` and ``.json`` (:mod:`.iq_record`).
+
+        Returns once the recording is being started; :class:`~.iq_record.IqRefused` if it is not.
+        """
+
+        if self._attached is None:
+            raise IqRefused("the radio is not running")
+        status, detail = self._engine.request(("iq_start", path, seconds), _IQ_START_TIMEOUT_S)
+        if status != "ok":
+            raise IqRefused(*detail)
+
+    def iq_stop(self) -> None:
+        """End the IQ recording, if there is one; its writer finishes the files."""
+
+        if self._attached is not None:
+            self._engine.request(("iq_stop",), _IQ_START_TIMEOUT_S)
 
     def _post(self, command: tuple) -> None:
         if not self._engine.post(command):
