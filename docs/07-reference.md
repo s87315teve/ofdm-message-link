@@ -1035,6 +1035,8 @@ symbol。長度由 `phy/burst_plan.py` 從 SIG 的欄位算出，TX、RX 與 air
 （delimiter 同 7.7 節），只裝完整的 MPDU，剩下的用長度 0 的 delimiter 填滿；所以一個 frame 最多 1049 byte。
 塊長在「最大的 MPDU」與「開頭幾個 MPDU 合起來」之間挑 burst 最短的，讓開頭的小 CONTROL frame 不必自己占一塊。
 塊的 CRC 與 MPDU 自己的 CRC-32 都對才交付。
+MCS 20–23 的塊長 479–951 byte 時，一塊切成兩個碼段，兩段的 constellation symbol 輪流放（`phy/segment_order.py`）；這點和 NR 不同，
+NR 是一段接一段。
 
 統計：`rx.decoder` 多 `bursts_v6`、`v6_blocks_ok`、`v6_blocks_failed`；有壞塊的 burst 記在 `crc_failures` 與
 `psdu_fcs_failures`。視窗的 constellation 對新格式的 burst 是等化後 symbol 的抽樣，每個 burst 最多 512 個。

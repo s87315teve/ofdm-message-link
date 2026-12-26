@@ -2,8 +2,10 @@
 
 ::
 
-    blocks -> LDPC -> scramble -> mapper order -> 128-point OFDM -> after the opening
-    samples -> opening -> CFO -> 128-point OFDM -> NR order -> descramble -> LDPC -> blocks
+    blocks -> LDPC -> segment order -> scramble -> mapper order -> 128-point OFDM
+        -> after the opening
+    samples -> opening -> CFO -> 128-point OFDM -> NR order -> descramble -> segment order
+        -> LDPC -> blocks
 
 No algorithm lives here.  A block whose CRC fails is a normal result: it comes
 back as None and the others are delivered.
@@ -32,6 +34,7 @@ from .opening_long import LONG_OPENING, receive_long_sig
 from .payload_layout import KnownCells
 from .payload_ofdm import demodulate, modulate
 from .scrambler import descramble_llrs, scramble_bits
+from .segment_order import to_air_order, to_codec_order
 from .sync_long import LongCandidate
 from .sync_v5 import V5Acquisition, correct_v5_cfo
 
@@ -150,6 +153,7 @@ def encode_burst_v6(
             f"the burst would be {plan.sample_count} samples, over {MAX_BURST_SAMPLES}"
         )
     coded = _codec(settings.v6.fec_max_iterations).encode(blocks, plan.codes)
+    coded = to_air_order(coded, plan.codes)
     bits = nr_to_mapper(scramble_bits(coded, scrambler_seed), entry.bits_per_symbol)
     opening = opening_for(plan.opening).transmit((header.to_body(),), settings)
     samples = np.concatenate((opening, modulate(bits, plan.layout)))
@@ -229,6 +233,7 @@ def decode_v6_payload(
         llrs = descramble_llrs(
             mapper_to_nr(payload.llrs, plan.layout.bits_per_symbol), header.scrambler_seed
         )
+        llrs = to_codec_order(llrs, plan.codes)
         started = time.perf_counter()
         results = _codec(settings.v6.fec_max_iterations).decode(llrs, plan.codes)
         latency = time.perf_counter() - started
