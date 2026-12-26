@@ -9,6 +9,8 @@ from dataclasses import replace
 import numpy as np
 import pytest
 from stream_fixtures import MEASUREMENT, profile
+from test_rx_observer import _Bridge as _RxBridge
+from test_rx_observer import _run, _Source
 
 from ofdm_link.config import ConfigError, RetxConfig, validate_config
 from ofdm_link.phy.ampdu import pack_blocks, subframe_length, unpack_block
@@ -30,6 +32,7 @@ from ofdm_message_link.link import (
     sequence_runs,
 )
 from ofdm_message_link.retx_node import RetxNode, retx_settings
+from ofdm_message_link.rx_app import ReceiveWorker
 from ofdm_message_link.tx_app import TransmitWorker
 
 NEW_FORMAT = "configs/profiles/new_format_tx.yaml"
@@ -350,12 +353,26 @@ def test_a_packet_that_waits_goes_up_without_another_burst(v6) -> None:
     silence = np.zeros(1000, np.complex64)
     assert _payloads(_feed(receiver, bursts[0], bursts[2])) == [b"0"]
     now[0] += 0.149
-    assert receiver.feed(silence) == () == receiver.release()
+    assert receiver.feed(silence) == () == receiver.release_held()
     now[0] += 0.002
     assert _payloads(receiver.feed(silence)) == [b"2"]
     assert _payloads(_feed(receiver, bursts[4])) == []
     now[0] += 0.151
-    assert _payloads(receiver.release()) == [b"4"]  # what the worker calls without samples
+    assert _payloads(receiver.release_held()) == [b"4"]  # what the worker calls without samples
+
+
+def test_the_receive_worker_hands_it_up_when_samples_stop_coming(v6) -> None:
+    transmitter = MessageTransmitter(v6, mcs_entry=mcs_entry(33))
+    receiver = MessageReceiver(
+        v6, retx=RetxNode(SETTINGS, transmitter, node_id=1, peer_id=2))
+    first, _, last = (
+        transmitter.encode_datagrams(_pieces(transmitter, b"%d" % i), reliable={0})
+        for i in range(3))
+    stream = np.concatenate((first.samples, last.samples, np.zeros(1000, np.complex64)))
+    bridge = _RxBridge()
+    _run(ReceiveWorker(receiver, bridge), _Source([stream]),
+         lambda: len(bridge.message.values) == 2)
+    assert _payloads(bridge.message.values) == [b"0", b"2"]
 
 
 def test_a_retransmission_teaches_the_controller_nothing(v6) -> None:

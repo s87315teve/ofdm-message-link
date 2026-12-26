@@ -1373,9 +1373,9 @@ class MessageReceiver:
             samples_consumed=self._stats.samples_consumed + int(np.asarray(samples).size),
         )
         delivered = self._decode(np.asarray(samples), assume_finite)
-        return delivered if self._retx is None else delivered + self.release()
+        return delivered if self._retx is None else delivered + self.release_held()
 
-    def release(self) -> tuple[ReceivedMessage, ...]:
+    def release_held(self) -> tuple[ReceivedMessage, ...]:
         """The messages of packets that no longer wait for an earlier one.
 
         :meth:`feed` does this too; call it when no samples come.
