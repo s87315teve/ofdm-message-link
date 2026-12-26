@@ -291,16 +291,18 @@ def test_a_session_tlv_of_the_wrong_length_stays_an_extra():
     assert decoded.session_id is None and decoded.extras == ((control.TLV_SESSION_ID, b"\x01\x02"),)
 
 
-STATUS = Status(1000, (StatusEntry(7, 2, frozenset({0, 31})), StatusEntry(1023, 0)))
+STATUS = Status(1000, (StatusEntry(7, 2, frozenset({0, 30})), StatusEntry(1023, 0)), 517)
 
 
 def test_the_status_bits_are_where_the_format_says():
     # Written out by hand from the layout, not computed with the code under test.
-    body = bytes.fromhex("03e8 02  0807 80000001  03ff 00000000")
+    body = bytes.fromhex("03e8 03  0807 80000002  03ff 00000000  0e05 00000000")
     assert encode_status(STATUS) == body
     assert decode_status(body) == STATUS
     # Unused bits and a longer body are ignored.
-    assert decode_status(bytes.fromhex("ffe8 02  f807 80000001  f3ff 00000000  99")) == STATUS
+    noisy = "ffe8 03  f807 80000002  f3ff 00000000  fe05 00000000  99"
+    assert decode_status(bytes.fromhex(noisy)) == STATUS
+    assert decode_status(bytes.fromhex("0000 00")) == Status(0)
 
 
 def test_a_status_travels_in_an_lcp_and_a_full_one_fits():
@@ -313,6 +315,8 @@ def test_a_status_travels_in_an_lcp_and_a_full_one_fits():
     assert decode_status_lcp(decode_lcp(link_header(1))) is None
     with pytest.raises(ValueError):
         encode_status(Status(0, full.entries + full.entries[:1]))
+    with pytest.raises(ValueError):
+        encode_status(Status(0, full.entries, unknown_to=5))  # it takes an entry's place
 
 
 def test_a_truncated_or_random_status_never_raises():

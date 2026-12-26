@@ -149,16 +149,19 @@ def test_nothing_goes_out_again_after_its_lifetime() -> None:
     assert sender.wake_at(0.201, FAST) is None
 
 
-def test_a_full_status_says_nothing_about_older_bursts() -> None:
-    def buffered_after(entries: int) -> int:
-        sender = _sender()
-        for burst_id in range(60):
-            sender.on_sent(burst_id, 0.001 * burst_id, _first(0))
-        sender.on_status(Status(59, tuple(_missing(i) for i in range(60 - entries, 60))))
-        return sender.snapshot()["buffered_bursts"]
-
-    assert buffered_after(MAX_STATUS_ENTRIES) == 60
-    assert buffered_after(MAX_STATUS_ENTRIES - 1) == MAX_STATUS_ENTRIES - 1
+def test_what_the_peer_cannot_tell_stays_buffered() -> None:
+    sender = _sender()
+    for burst_id in range(60):
+        sender.on_sent(burst_id, 0.001 * burst_id, _first(0))
+    sender.on_status(Status(59, (_missing(10, 0), _missing(11), _missing(59)), unknown_to=20))
+    # 21-58 are confirmed, and 10, which is listed although it is that old.
+    assert sender.snapshot()["buffered_bursts"] == 21
+    assert sender.next_retransmission(0.06, FAST).original_burst_id == 11
+    # The others are sent again when their time is up, not before.
+    sender.on_sent(60, 0.06, sender.next_retransmission(0.06, FAST))
+    sender.on_sent(61, 0.061, sender.next_retransmission(0.061, FAST))
+    assert sender.next_retransmission(0.069, FAST) is None
+    assert sender.next_retransmission(0.071, FAST).original_burst_id == 0
 
 
 def test_a_status_about_bursts_not_sent_yet_is_ignored() -> None:
@@ -236,7 +239,7 @@ def test_a_block_counts_as_received_only_if_every_packet_checked() -> None:
     falsely_decoded = BlockOutcome(True, False, (Packet(1, 1),))
     assert _take(receiver, 0.0, 9, _good(0), falsely_decoded) == (0,)
     status = receiver.pending_status(0.0)
-    assert status == Status(9, (_missing(9, 0),))
+    assert status == Status(9, (_missing(9, 0),), unknown_to=8)
 
 
 def test_missing_bursts_are_listed_and_later_packets_wait_for_them() -> None:
@@ -244,14 +247,14 @@ def test_missing_bursts_are_listed_and_later_packets_wait_for_them() -> None:
     assert _take(receiver, 0.0, 10, _good(0)) == (0,)
     assert receiver.status_due_at() == pytest.approx(0.002)
     status = receiver.pending_status(0.002)
-    assert status == Status(10)
+    assert status == Status(10, (), unknown_to=9)
     receiver.on_status_sent(status, 0.002)
     assert receiver.status_due_at() is None
 
     assert _take(receiver, 0.010, 13, _good(3)) == ()
     unseen = BurstState.NOT_SEEN
     assert receiver.pending_status(0.012) == Status(
-        13, (_missing(11, state=unseen), _missing(12, state=unseen))
+        13, (_missing(11, state=unseen), _missing(12, state=unseen)), unknown_to=9
     )
     assert _again(receiver, 0.05, 14, 11, (0,), _good(1)) == (1,)
     # Its header was never read, so only the peer knows whether block 0 was all of it.
@@ -265,7 +268,7 @@ def test_a_copy_of_a_block_already_here_is_dropped_but_confirmed() -> None:
     receiver.on_status_sent(receiver.pending_status(0.002), 0.002)
     assert _again(receiver, 0.08, 2, 1, (0, 1), _good(0), _good(1)) == ()
     assert receiver.snapshot()["duplicate_blocks"] == 2
-    assert receiver.pending_status(0.08) == Status(2)
+    assert receiver.pending_status(0.08) == Status(2, (), unknown_to=0)
 
 
 def test_a_packet_waits_no_longer_than_the_hold_and_a_late_one_still_goes_up() -> None:
@@ -328,7 +331,63 @@ def test_a_restarted_peer_is_recognised_and_loses_nothing_new() -> None:
     _take(receiver, 0.0, 2, _good(5000))
     assert _take(receiver, 0.01, 5, _good(3)) == (3,)  # it seems to advance, the packets do not
     assert receiver.snapshot()["restarts"] == 1
-    assert receiver.pending_status(0.01) == Status(5)
+    assert receiver.pending_status(0.01) == Status(5, (), unknown_to=4)
+
+
+def test_a_peer_that_was_down_for_long_is_recognised_at_its_first_burst() -> None:
+    receiver = RetxReceiver(RetxSettings())
+    _take(receiver, 0.0, 300, _good(5000))
+    assert _take(receiver, 5.0, 0, _good(0)) == (0,)
+    assert _take(receiver, 5.01, 1, _good(1)) == (1,)
+    assert receiver.snapshot()["restarts"] == 1
+    # Its first burst is remembered: a copy of it is a copy.
+    assert _again(receiver, 5.08, 2, 0, (0,), _good(0)) == ()
+
+
+@pytest.mark.parametrize("heard_first", [0, 300])
+def test_a_receiver_that_just_started_confirms_only_what_it_saw(heard_first) -> None:
+    sender, receiver = _sender(), RetxReceiver(RetxSettings())
+    for step in range(10):
+        sender.on_sent((heard_first + step - 9) % BURST_ID_MODULUS, 0.001 * step, _first(0))
+    _take(receiver, 0.035, heard_first, _good(9))
+    status = receiver.pending_status(0.037)
+    sender.on_status(decode_status_lcp(decode_lcp(status_lcp(status, src_node=1))))
+    assert sender.snapshot()["buffered_bursts"] == 9
+    again = sender.next_retransmission(0.0701, FAST)
+    assert again.original_burst_id == (heard_first - 9) % BURST_ID_MODULUS
+
+
+def test_a_long_silence_leaves_nothing_confirmed_that_was_not_seen() -> None:
+    receiver = RetxReceiver(RetxSettings())
+    _take(receiver, 0.0, 5, _good(0))
+    receiver.on_status_sent(receiver.pending_status(0.002), 0.002)
+    # Two more bursts, or 1026: this receiver cannot know.
+    assert _take(receiver, 1.0, 8, _good(1)) == (1,)
+    assert receiver.pending_status(1.0) == Status(8, (), unknown_to=7)
+    # Number 5 is another burst now: its blocks are no copies of the old ones.
+    assert _again(receiver, 1.01, 9, 5, (0,), _good(0)) == (0,)
+    assert "duplicate_blocks" not in receiver.snapshot()
+    assert receiver.pending_status(1.02).entries == (_missing(5, 0),)
+    # What was sent before the first burst heard is given up by now.
+    _take(receiver, 1.22, 10, _good(2))
+    assert receiver.pending_status(1.22) == Status(10)
+
+
+@pytest.mark.parametrize("since_contact, room", [(0.01, 41), (0.25, 42)])
+def test_a_status_without_room_lists_the_newest_and_says_so(since_contact, room) -> None:
+    def status_after(missing: int) -> Status:
+        receiver = RetxReceiver(RetxSettings())
+        _take(receiver, 0.0, 0, _good(0))
+        _take(receiver, since_contact, missing + 1, _good(1))
+        return receiver.pending_status(since_contact)
+
+    status = status_after(room)
+    assert [entry.burst_id for entry in status.entries] == list(range(1, room + 1))
+    assert status.unknown_to == (BURST_ID_MODULUS - 1 if room == 41 else None)
+    status = status_after(60)
+    assert [entry.burst_id for entry in status.entries] == list(range(20, 61))
+    assert len(status.entries) == MAX_STATUS_ENTRIES - 1
+    assert status.unknown_to == 19
 
 
 def test_what_the_receiver_keeps_is_bounded() -> None:
@@ -489,6 +548,7 @@ class _Link:
         self.loss = loss
         self.rng = random.Random(seed)
         self.on_air: list[deque] = [deque(), deque()]  # by receiving end
+        self.down: set[int] = set()  # ends that neither hear nor send
         self.now = 0.0
         self.step = 0
 
@@ -500,6 +560,10 @@ class _Link:
             self.now = now = self.step * TICK_S
             for index, end in enumerate(self.ends):
                 arriving = self.on_air[index]
+                if index in self.down:
+                    while arriving and arriving[0][0] <= now:
+                        arriving.popleft()
+                    continue
                 while arriving and arriving[0][0] <= now:
                     _, burst, failed = arriving.popleft()
                     end.take(burst, failed, now)
@@ -543,7 +607,7 @@ class _Link:
             window: deque = deque()
             for at, airtime in end.resent:
                 window.append((at, airtime))
-                while window[0][0] <= at - AIRTIME_WINDOW_S:
+                while window[0][0] + AIRTIME_WINDOW_S <= at + 1e-9:  # one time, two roundings
                     window.popleft()
                 assert sum(used for _, used in window) <= 0.25 * AIRTIME_WINDOW_S + 1e-9
 
@@ -577,14 +641,14 @@ def test_random_losses_are_repaired_across_the_number_wrap(seed) -> None:
     link.finish()
     for index, end in enumerate(link.ends):
         assert end.burst_id > BURST_ID_MODULUS
-        assert link.lost_share(index) < 0.02  # 14.5 % without retransmission
+        assert link.lost_share(index) < 0.01  # 14.5 % without retransmission
 
 
 def test_whole_bursts_lost_are_repaired() -> None:
     link = _Link(_random_loss(0.0, 0.20))
     link.run(4.0)
     link.finish()
-    assert max(link.lost_share(0), link.lost_share(1)) < 0.03
+    assert max(link.lost_share(0), link.lost_share(1)) < 0.02
 
 
 def test_losses_in_a_row_are_repaired() -> None:
@@ -592,7 +656,7 @@ def test_losses_in_a_row_are_repaired() -> None:
     link = _Link(lambda rng, now, index, burst: None if now % 0.2 >= 0.17 else set())
     link.run(3.0)
     link.finish()
-    assert max(link.lost_share(0), link.lost_share(1)) < 0.01
+    assert max(link.lost_share(0), link.lost_share(1)) == 0.0
 
 
 def test_lost_status_cost_copies_but_neither_duplicates_nor_the_share() -> None:
@@ -606,8 +670,8 @@ def test_lost_status_cost_copies_but_neither_duplicates_nor_the_share() -> None:
     link = _Link(loss)
     link.run(3.0)
     link.finish()
-    assert link.lost_share(0) < 0.05
-    assert link.lost_share(1) < 0.02
+    assert link.lost_share(0) < 0.02
+    assert link.lost_share(1) < 0.01
     assert link.ends[1].receiver.snapshot()["duplicate_blocks"] > 100
 
 
@@ -631,16 +695,42 @@ def test_after_a_second_of_silence_new_data_flows_at_once() -> None:
     assert link.lost_share(1, sent_from=2.0) == 0.0
 
 
-def test_one_end_restarts() -> None:
+def test_what_was_sent_before_the_first_contact_is_repaired() -> None:
+    link = _Link(lambda rng, now, index, burst: None if now < 0.05 else set())
+    link.run(1.0)
+    link.finish()
+    assert link.lost_share(0) == link.lost_share(1) == 0.0
+
+
+def test_a_restarted_receiver_confirms_nothing_it_never_saw() -> None:
+    # The last 30 ms before the restart are lost: only the new receiver can tell.
+    link = _Link(lambda rng, now, index, burst: None if 0.97 <= now < 1.0 else set())
+    link.run(0.999)
+    old = link.ends[0]
+    link.ends[0] = new = _End(life=1)
+    link.run(1.0)
+    link.finish()
+    assert set(old.handed_up) | set(new.handed_up) == set(link.ends[1].offered)
+
+
+@pytest.mark.parametrize("down_s", [0.0, 0.3, 1.0])
+def test_one_end_restarts(down_s) -> None:
     link = _Link(_no_loss)
     link.run(1.0)
     old = link.ends[0]
+    link.down.add(0)
+    link.run(down_s)
+    link.down.clear()
     link.ends[0] = new = _End(life=1)
+    restarted_at = link.now
     link.run(1.0)
     link.finish()
     peer = link.ends[1]
     assert peer.receiver.snapshot()["restarts"] == 1
     assert set(old.offered) | set(new.offered) == set(peer.handed_up)
-    # Only a receiver that lost its memory may take a packet a second time.
-    assert set(old.handed_up) | set(new.handed_up) == set(peer.offered)
     assert len(old.handed_up) == len(set(old.handed_up))
+    # What the peer sent while this end was down for long is lost, nothing after that.
+    # (Only a receiver that lost its memory may take a packet a second time.)
+    since = 0.0 if down_s == 0.0 else restarted_at
+    sent = {packet for packet, at in peer.offered.items() if at >= since}
+    assert sent <= set(old.handed_up) | set(new.handed_up)

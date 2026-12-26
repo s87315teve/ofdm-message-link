@@ -32,14 +32,16 @@ peer's link adaptation.  All fields are big-endian::
       0 latest burst number seen u16 (low 10 bits)   2 n_entries u8 (<= 42)
       3 entries: u16 (bits 0-9 burst number, bits 10-11 state) | blocks u32
          (bit 31 - i set: block i is here, the order of the SIG2)
+         state 3, at most once: nothing is said of this number and older ones that
+         are not listed (``Status.unknown_to``), blocks 0
       The unused bits are sent as 0 and ignored.
 
 The receiver of an LCP must never fail on it: :func:`decode_lcp`,
 :func:`decode_feedback` and :func:`decode_status` return None for anything they
-cannot read, and a version other than :data:`LCP_VERSION` is ignored.  A body longer than the
-known layout is accepted and its tail ignored, so a later minor revision can
-append fields.  The counters are cumulative and wrap, so a receiver that
-missed reports differences the ones it got (``la.api.counter_delta``).
+cannot read, and a version other than :data:`LCP_VERSION` is ignored.  A body
+longer than the known layout is accepted and its tail ignored, so a later minor
+revision can append fields.  The counters are cumulative and wrap, so a receiver
+that missed reports differences the ones it got (``la.api.counter_delta``).
 """
 
 from __future__ import annotations
@@ -86,6 +88,7 @@ _STATUS = struct.Struct(">HB")
 _STATUS_ENTRY = struct.Struct(">HI")
 _BURST_ID_MASK = 0x3FF
 _STATUS_BLOCKS = 32
+_STATE_UNKNOWN_TO = 3
 _SNR_NONE = -0x8000
 _U8_NONE = 0xFF
 _SNR_QDB_MAX = 0xFE  # 63.5 dB; 0xFF means "none"
@@ -456,16 +459,17 @@ def decode_feedback_lcp(lcp: Lcp) -> FeedbackReport | None:
 def encode_status(status: Status) -> bytes:
     """Serialize a STATUS body; raises ValueError if it has too many entries."""
 
-    if len(status.entries) > MAX_STATUS_ENTRIES:
-        raise ValueError(
-            f"{len(status.entries)} STATUS entries, the limit is {MAX_STATUS_ENTRIES}"
-        )
-    return _STATUS.pack(status.latest_burst_id & _BURST_ID_MASK, len(status.entries)) + b"".join(
+    entries = status.entries
+    if status.unknown_to is not None:
+        entries += (StatusEntry(status.unknown_to, _STATE_UNKNOWN_TO),)
+    if len(entries) > MAX_STATUS_ENTRIES:
+        raise ValueError(f"{len(entries)} STATUS entries, the limit is {MAX_STATUS_ENTRIES}")
+    return _STATUS.pack(status.latest_burst_id & _BURST_ID_MASK, len(entries)) + b"".join(
         _STATUS_ENTRY.pack(
             (int(entry.state) & 0x3) << 10 | entry.burst_id & _BURST_ID_MASK,
             sum(1 << (_STATUS_BLOCKS - 1 - block) for block in entry.received),
         )
-        for entry in status.entries
+        for entry in entries
     )
 
 
@@ -482,13 +486,18 @@ def decode_status(body: bytes) -> Status | None:
     if len(raw) < _STATUS.size + n_entries * _STATUS_ENTRY.size:
         return None
     entries = []
+    unknown_to = None
     for index in range(n_entries):
         head, blocks = _STATUS_ENTRY.unpack_from(raw, _STATUS.size + index * _STATUS_ENTRY.size)
+        burst_id, state = head & _BURST_ID_MASK, head >> 10 & 0x3
+        if state == _STATE_UNKNOWN_TO:
+            unknown_to = burst_id
+            continue
         received = frozenset(
             block for block in range(_STATUS_BLOCKS) if blocks >> (_STATUS_BLOCKS - 1 - block) & 1
         )
-        entries.append(StatusEntry(head & _BURST_ID_MASK, head >> 10 & 0x3, received))
-    return Status(latest & _BURST_ID_MASK, tuple(entries))
+        entries.append(StatusEntry(burst_id, state, received))
+    return Status(latest & _BURST_ID_MASK, tuple(entries), unknown_to)
 
 
 def status_lcp(status: Status, src_node: int, dst_node: int = 0, flags: int = 0) -> bytes:

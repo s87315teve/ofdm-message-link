@@ -21,9 +21,10 @@ burst at least as new as the block's last transmission (``latest_burst_id``);
 otherwise the news is older than the copy now on its way.  So a STATUS may be
 repeated, late or lost without a block going out twice for one loss.
 
-A burst that is not listed is confirmed, with one exception: a STATUS with all
-:data:`MAX_STATUS_ENTRIES` entries had to leave some out, so it says nothing about
-bursts older than the oldest it lists.  Their timeout still runs.
+A burst that is not listed is confirmed, unless ``Status.unknown_to`` says that the
+receiver cannot tell: it has just started, or heard nothing for so long that the
+numbers may have gone round, or the STATUS had no room for all that is missing.
+Such bursts stay buffered and their timeout runs.
 
 Missing bursts alone do not call for a STATUS, only with reliable traffic in the last
 ``lifetime_s``.  A STATUS whose block failed looks like any other loss, so on a bad
@@ -63,7 +64,7 @@ WINDOW_IDS = BURST_ID_MODULUS // 2
 """A burst this many numbers back is void: further, old and new look alike."""
 MAX_BUFFERED_BURSTS = 256
 MAX_HELD_PACKETS = 2048
-MAX_STATUS_ENTRIES = 42  # what the 255-byte body of a CONTROL PDU holds
+MAX_STATUS_ENTRIES = 42  # what the 255-byte body of a CONTROL PDU holds, ``unknown_to`` too
 MAX_RETRANSMISSIONS = 3  # what the SIG2 can say
 AIRTIME_WINDOW_S = 0.2
 STATUS_WAIT_S = 0.002
@@ -71,6 +72,9 @@ STATUS_WAIT_S = 0.002
 STATUS_INTERVAL_S = 0.010
 STATUS_INTERVAL_LONG_S = 0.030
 STATUS_REPEATS = 3
+SILENCE_LIFETIMES = 2
+"""After this many ``lifetime_s`` without a burst the numbers may have gone round:
+nothing sent before is still repeated, and what its numbers stood for is forgotten."""
 
 
 def _behind(newer: int, older: int) -> int:
@@ -127,10 +131,16 @@ class StatusEntry:
 
 @dataclass(frozen=True, slots=True)
 class Status:
-    """What a receiver tells the transmitter; ``control.py`` knows its bytes."""
+    """What a receiver tells the transmitter; ``control.py`` knows its bytes.
+
+    ``unknown_to``: no statement on this burst number and older ones, except those
+    listed.  Of the others up to ``latest_burst_id``, all not listed were received.
+    It takes the place of one of the :data:`MAX_STATUS_ENTRIES` entries.
+    """
 
     latest_burst_id: int
     entries: tuple[StatusEntry, ...] = ()
+    unknown_to: int | None = None
 
 
 # -- transmit side -------------------------------------------------------------
@@ -277,15 +287,15 @@ class RetxSender:
             return
         self._counts["status"] += 1
         listed = {entry.burst_id: entry for entry in status.entries}
-        reach = WINDOW_IDS - 1
-        if len(status.entries) >= MAX_STATUS_ENTRIES:
-            reach = max(_behind(latest, burst_id) for burst_id in listed)
+        unknown_age = WINDOW_IDS
+        if status.unknown_to is not None:
+            unknown_age = _behind(latest, status.unknown_to)
         for burst in list(self._bursts.values()):
             age = _behind(latest, burst.burst_id)
             if age >= WINDOW_IDS:
                 break  # this one and the rest went out after what the peer has seen
             entry = listed.get(burst.burst_id)
-            if entry is None and age > reach:
+            if entry is None and age >= unknown_age:
                 continue
             for number, block in list(burst.blocks.items()):
                 if entry is None or number in entry.received:
@@ -496,6 +506,10 @@ class RetxReceiver:
         self._settings = settings
         self.long_range = False
         self._latest: int | None = None
+        self._heard_at = -math.inf
+        # The number before the first one known, and when that one came.
+        self._unknown_to: int | None = None
+        self._known_since = -math.inf
         self._records: dict[int, _Record] = {}  # the last WINDOW_IDS numbers, complete or not
         self._open: dict[int, _Record] = {}  # those to list, in the order noticed
         self._next_sequence: int | None = None
@@ -510,6 +524,9 @@ class RetxReceiver:
     def on_burst(self, burst: ReceivedBurst, now: float) -> tuple[Packet, ...]:
         """Take one burst in; the packets to hand up now, in order."""
 
+        if now > self._heard_at + SILENCE_LIFETIMES * self._settings.lifetime_s:
+            self._forget_numbers()
+        self._heard_at = now
         handed_up = self._reset() if self._is_from_a_restarted_peer(burst) else []
         self._advance_to(burst.burst_id, now)
         first = burst.original_burst_id is None
@@ -576,13 +593,27 @@ class RetxReceiver:
             return None
         self._close_old(now)
         latest = self._latest
-        newest = sorted(self._open.items(), key=lambda item: _behind(latest, item[0]))
+        missing = sorted(self._open, key=lambda burst_id: _behind(latest, burst_id))
+        unknown_to = None
+        # Whatever the peer sent before that burst arrived, it has given up by now.
+        if now <= self._known_since + self._settings.lifetime_s:
+            unknown_to = self._unknown_to
+        room = MAX_STATUS_ENTRIES - (unknown_to is not None)
+        if len(missing) > room:
+            room = MAX_STATUS_ENTRIES - 1
+            left_out = [missing[room]] + ([] if unknown_to is None else [unknown_to])
+            unknown_to = min(left_out, key=lambda burst_id: _behind(latest, burst_id))
         return Status(
             latest,
             tuple(
-                StatusEntry(burst_id, record.state, frozenset(record.received))
-                for burst_id, record in reversed(newest[:MAX_STATUS_ENTRIES])
+                StatusEntry(
+                    burst_id,
+                    self._open[burst_id].state,
+                    frozenset(self._open[burst_id].received),
+                )
+                for burst_id in reversed(missing[:room])
             ),
+            unknown_to,
         )
 
     def status_due_at(self) -> float | None:
@@ -638,10 +669,9 @@ class RetxReceiver:
     # -- burst numbers
 
     def _is_from_a_restarted_peer(self, burst: ReceivedBurst) -> bool:
-        if self._latest is None:
-            return False
-        if not 0 < _behind(burst.burst_id, self._latest) < WINDOW_IDS:
-            return True
+        if self._latest is not None:
+            if not 0 < _behind(burst.burst_id, self._latest) < WINDOW_IDS:
+                return True
         if burst.original_burst_id is not None or self._top_sequence is None:
             return False
         # The packets of a first transmission are newer than any before them.
@@ -656,19 +686,26 @@ class RetxReceiver:
         released: list[Packet] = []
         if self._held:
             released = self._skip_to(max(self._held, key=self._distance_from_next))
-        for burst_id, record in self._open.items():
-            self._forget(burst_id, record, tuple(record.soft))
-        self._records.clear()
-        self._open.clear()
-        self._latest = self._next_sequence = self._top_sequence = None
-        self._due_at = None
+        self._forget_numbers()
+        self._next_sequence = self._top_sequence = None
         self._counts["restarts"] += 1
         return released
+
+    def _forget_numbers(self) -> None:
+        """Start afresh with the next burst: what older numbers stood for no longer holds."""
+
+        for burst_id in list(self._open):
+            self._close(burst_id)
+        self._records.clear()
+        self._latest = self._due_at = None
 
     def _advance_to(self, burst_id: int, now: float) -> None:
         """Note the numbers skipped since the last burst, and drop those out of the window."""
 
-        if self._latest is not None:
+        if self._latest is None:
+            self._unknown_to = (burst_id - 1) % BURST_ID_MODULUS
+            self._known_since = now
+        else:
             for step in range(1, _behind(burst_id, self._latest) + 1):
                 number = (self._latest + step) % BURST_ID_MODULUS
                 void = (number - WINDOW_IDS) % BURST_ID_MODULUS
