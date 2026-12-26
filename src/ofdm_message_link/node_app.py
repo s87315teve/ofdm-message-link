@@ -79,6 +79,7 @@ from ofdm_link.runtime.segment_decode_pool import DECODING_STOPPED
 
 from . import iq_record, log_limits, node_options, options
 from .dashboard import RxDashboard, TxDashboard
+from .la.control_mode import ControlModeSettings
 from .line_writer import BackgroundLineWriter
 from .node_engine import (
     DEFAULT_UHD_RX_CHANNEL,
@@ -285,7 +286,7 @@ class NodeMonitor:
                         "event_errors",
                     )
                 }
-                | {"algorithm": la.get("algorithm")},
+                | {"control_mode": la.get("control_mode"), "algorithm": la.get("algorithm")},
                 "feedback": {
                     "sent": la.get("feedback_sent"),
                     "received": la.get("feedback_received"),
@@ -578,6 +579,8 @@ def build_spec(args, setup: node_options.NodeSetup) -> NodeSpec:
                              else args.tx_queue_max_wait_ms / 1e3),
         v6_tx=setup.resolved.profile.v6_tx,
         robust_mcs=setup.resolved.config.la.robust_mcs,
+        robust_mcs_long=setup.resolved.config.la.robust_mcs_long,
+        control_mode=ControlModeSettings(**asdict(setup.resolved.config.la.control)),
     )
 
 
@@ -691,6 +694,7 @@ def main(argv: list[str] | None = None) -> int:
     spec = build_spec(args, setup)
     validate_algorithms(spec, setup.resolved.profile.sample_rate)
     options.apply_performance_options(args)
+    options.check_new_format(setup.resolved)
     # After --cpu-affinity, so cpu_cores 0 counts the pinned CPUs.
     options.apply_cpu_budget(setup.resolved, args)
     if args.headless:
@@ -720,6 +724,7 @@ def open_events(args, setup: node_options.NodeSetup, spec: NodeSpec, factory):
     if path is None:
         return None
     from ofdm_link import __version__
+    from ofdm_link.phy import native_backend
 
     from .burst_events import CLIPPING_LEVEL, EventLogWriter
 
@@ -749,6 +754,12 @@ def open_events(args, setup: node_options.NodeSetup, spec: NodeSpec, factory):
         "snr_fft_advance_samples": setup.resolved.profile.config.phy.rx.snr_fft_advance_samples,
         "fft_backoff_samples": setup.resolved.profile.config.phy.rx.fft_backoff_samples,
         "v6_tx": spec.v6_tx,
+        # la.control.mode when control bursts follow it (v6_tx), else null.
+        "control_mode": spec.control_mode.mode if spec.v6_tx else None,
+        "robust_mcs_long": spec.robust_mcs_long if spec.v6_tx else None,
+        "long_rx": (setup.resolved.config.phy.v6.long_rx
+                    and native_backend.long_rx_problem() is None),
+        "ldpc_module": native_backend.new_format_modules(transmit=False)[0],
     })
     return writer
 

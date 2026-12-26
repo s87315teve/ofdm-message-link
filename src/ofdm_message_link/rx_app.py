@@ -287,6 +287,11 @@ class ReceiveWorker:
                 self._bridge.failed.emit(
                     f"decode worker raised on {len(errors)} burst(s): {errors[-1]}"
                 )
+            long_rx_error = getattr(self._receiver, "take_long_rx_error", lambda: None)()
+            if long_rx_error is not None:
+                self._bridge.failed.emit(
+                    f"no longer listening for the long-range opening: {long_rx_error}"
+                )
             if self._observer is not None:
                 try:
                     self._notify_observer(source, chunk, snrs)
@@ -1281,6 +1286,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.snr_db is not None and resolved.uses_radio:
         raise SystemExit("--snr-db applies to the udp transport only; the radio has a real channel")
     options.apply_performance_options(args)
+    options.check_new_format(resolved)
     # After --cpu-affinity, so cpu_cores 0 counts the pinned CPUs.  Plots use
     # NumPy too; keep its BLAS pool from spinning idle cores.
     options.apply_cpu_budget(resolved, args)

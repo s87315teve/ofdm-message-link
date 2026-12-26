@@ -46,6 +46,7 @@ from .engine import (
     _Signal,
 )
 from .iq_record import NODE_EXIT, IqRecorder, IqRefused
+from .la.control_mode import ControlModeSelector, ControlModeSettings
 from .transport import ReceiveFeed, TransportError
 from .tx_health import tx_health
 
@@ -396,12 +397,17 @@ class UdpDuplexFactory:
     rx_port: int
     peak_amplitude: float = 0.7
     snr_db: float | None = None
+    # Of our own socket; the kernel grants at most net.core.rmem_max.  None: the source's default.
+    receive_buffer_bytes: int | None = None
 
     def __call__(self) -> DuplexEndpoint:
-        from .transport import UdpSampleSink, UdpSampleSource
+        from .transport import DEFAULT_RECEIVE_BUFFER_BYTES, UdpSampleSink, UdpSampleSource
 
         sink = UdpSampleSink(host=self.host, port=self.tx_port, peak_amplitude=self.peak_amplitude)
-        source = UdpSampleSource(bind_host=self.host, port=self.rx_port, snr_db=self.snr_db)
+        source = UdpSampleSource(
+            bind_host=self.host, port=self.rx_port, snr_db=self.snr_db,
+            receive_buffer_bytes=self.receive_buffer_bytes or DEFAULT_RECEIVE_BUFFER_BYTES,
+        )
         return DuplexEndpoint(
             sink, source, description=f"udp TX :{self.tx_port} RX :{self.rx_port}"
         )
@@ -441,9 +447,13 @@ class NodeSpec:
     rx_inline_decode_samples: int = 0
     # --tx-queue-max-wait-ms, in seconds: TransmitWorker.max_queue_wait_s.
     tx_queue_max_wait_s: float | None = None
-    # phy.v6.enabled_tx and la.robust_mcs of the configuration.
+    # phy.v6.enabled_tx, la.robust_mcs, la.robust_mcs_long and la.control of the
+    # configuration.  With v6_tx the control bursts go at control_mcs_index or, at
+    # long range, robust_mcs_long.
     v6_tx: bool = False
     robust_mcs: int = 8
+    robust_mcs_long: int = 20
+    control_mode: ControlModeSettings = ControlModeSettings()
 
 
 def la_context(spec: NodeSpec, sample_rate: float):
@@ -678,6 +688,8 @@ def _node_main(profile, spec: NodeSpec, ui_fps, decode_workers, aggregation, cpu
         next_sequence=lambda: transmitter.next_sequence,
         robust_mcs=spec.robust_mcs,
         v6_tx=spec.v6_tx,
+        control_mode=ControlModeSelector(spec.control_mode) if spec.v6_tx else None,
+        long_control_entry=mcs_entry(spec.robust_mcs_long) if spec.v6_tx else None,
     )
     controller.set_tx_gain(spec.tx_gain_db)
     counters = TxCounters()

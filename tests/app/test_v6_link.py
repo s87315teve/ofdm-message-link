@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 
 import numpy as np
@@ -110,11 +111,17 @@ def test_new_entries_need_the_configuration_and_say_so() -> None:
         transmitter.select_mcs_entry(mcs_entry(3))
 
 
-def test_the_slow_rates_say_they_are_not_supported_yet(v6) -> None:
-    transmitter = MessageTransmitter(v6)
-    for mcs in (20, 21, 22, 23):
-        with pytest.raises(ValueError, match="long-range opening, which is not supported yet"):
-            transmitter.select_mcs_entry(mcs_entry(mcs))
+@pytest.mark.parametrize("mcs", [20, 23])
+def test_the_airtime_plan_knows_the_midambles_of_the_long_range_rates(v6, mcs) -> None:
+    """32 symbols apart, not 64: the most packets that keep to the cap, not one more."""
+
+    transmitter = MessageTransmitter(v6, mcs_entry=mcs_entry(mcs))
+    pieces = [transmitter.encode_message(bytes(60))[0].datagrams[0] for _ in range(14)]
+    sizes = [transmitter.encode_datagrams(pieces[:n]).sample_count for n in range(1, 15)]
+    for cap in {*sizes[1:-1], *(size - 1 for size in sizes[1:])}:
+        limits = AggregationLimits(max_burst_airtime_s=(cap + 0.5) / v6.sample_rate)
+        count = transmitter.plan_burst(pieces, limits)
+        assert sizes[count - 1] <= cap < sizes[count]
 
 
 def test_an_enabled_transmitter_sends_old_entries_exactly_as_before(v6) -> None:
@@ -135,6 +142,99 @@ def test_burst_numbers_count_new_bursts_and_every_one_is_scrambled(v6) -> None:
 
 
 # -- receiving --------------------------------------------------------------
+
+
+LONG_MIX = (20, 12, 33, 23, 12, 21, 24, 20)
+
+
+def _with_tail(stream):
+    """Noise after the last burst: a preamble at the very end is not decided."""
+
+    noise = np.random.default_rng(1).normal(scale=0.01, size=(12_000, 2)) @ [1, 1j]
+    return np.concatenate((stream, noise)).astype(np.complex64)
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+@pytest.mark.parametrize("chunk", [1500, 8192])
+def test_long_range_and_other_bursts_are_all_delivered(v6, workers, chunk) -> None:
+    """Also when nothing else is said about them: nothing missing, nothing out of place."""
+
+    stream, payloads = v5_stream(v6, seed=12, bursts=24, mcs_indices=LONG_MIX, snr_db=27.0,
+                                 payload_bytes=70)
+    stream = _with_tail(stream)
+    receiver = MessageReceiver(v6, decode_workers=workers)
+    recorder = BurstEventRecorder(v6.sample_rate)
+    receiver.enable_burst_events(recorder)
+    received = [message for start in range(0, stream.size, chunk)
+                for message in receiver.feed(stream[start : start + chunk])]
+    received += receiver.flush(60.0)
+    receiver.close()
+    assert sorted(m.message.payload for m in received) == sorted(payloads)
+    short = [m.message.payload for m in received if m.mcs_index not in range(20, 24)]
+    assert short == [p for i, p in enumerate(payloads) if LONG_MIX[i % 8] not in range(20, 24)]
+    assert receiver.decoder_snapshot().detected_long_candidates == 12
+    assert len(receiver.drain_peer_snr_db()) == 24
+
+    events, _ = recorder.drain()
+    assert recorder.unmatched_links == 0
+    assert [event.mcs for event in events] == [LONG_MIX[i % 8] for i in range(24)]
+    assert all(event.hdr == event.pl == "ok" for event in events)
+    assert [event.v6["pre"] for event in events if event.v6] == [
+        "long" if mcs < 24 else "short" for mcs in LONG_MIX * 3 if mcs >= 20]
+
+
+def test_a_burst_that_comes_late_is_not_counted_as_lost(v6, monkeypatch) -> None:
+    """The long-range detector is held up: its bursts come after all the others."""
+
+    from ofdm_link.phy import sync_long
+
+    release, scan = threading.Event(), sync_long.scan
+
+    def stuck(samples, config):
+        assert release.wait(60.0)
+        return scan(samples, config)
+
+    monkeypatch.setattr(sync_long, "scan", stuck)
+    sender = MessageTransmitter(v6)
+    parts, sent = [np.zeros(500)], []
+    for mcs in (12, 20, 20, 33, 20, 12):
+        sender.select_mcs_entry(mcs_entry(mcs))
+        sent.append(bytes([mcs]) * 60)
+        parts += [sender.encode_message(sent[-1])[0].samples, np.zeros(300)]
+    stream = _with_tail(0.1 * np.concatenate(parts))
+    receiver = MessageReceiver(v6, max_sequence_gap=1024)
+    recorder = BurstEventRecorder(v6.sample_rate)
+    receiver.enable_burst_events(recorder)
+    first = receiver.feed(stream)
+    assert [m.mcs_index for m in first] == [12, 33, 12]
+    assert receiver.stats.missing_bursts == 3
+    before, _ = recorder.drain()
+    release.set()
+    late = receiver.flush(60.0)
+    receiver.close()
+    assert [m.message.payload for m in late] == [sent[1], sent[2], sent[4]]
+    stats = receiver.stats
+    assert (stats.missing_bursts, stats.sequence_resyncs) == (0, 0)
+    assert min(report.subframes_lost for report in receiver.drain_burst_reports()) == 0
+    # The last header of the peer stays the newest one, and the clocks are the feed's.
+    after, locks = recorder.drain()
+    assert recorder._last_peer_off == before[-1].off > after[-1].off and locks == []
+    assert {event.mono for event in after} == {before[0].mono}
+
+
+def test_a_long_header_that_fails_is_an_event_of_its_own(v6) -> None:
+    sender = MessageTransmitter(v6, mcs_entry=mcs_entry(20))
+    burst = sender.encode_message(bytes(60))[0].samples.copy()
+    burst[16 + 832 : 16 + 2272] = 0.0
+    receiver = MessageReceiver(v6)
+    recorder = BurstEventRecorder(v6.sample_rate)
+    receiver.enable_burst_events(recorder)
+    receiver.feed(_with_tail(0.1 * np.concatenate((np.zeros(500), burst))))
+    receiver.flush(60.0)
+    receiver.close()
+    (event,), _ = recorder.drain()
+    assert (event.hdr, event.pl, event.kind, event.mcs) == ("fail", None, None, None)
+    assert event.v6 == {"fmt": "v6", "pre": "long"} and event.snr_db > 10.0
 
 
 @pytest.fixture(scope="module")

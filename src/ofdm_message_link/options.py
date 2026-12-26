@@ -7,7 +7,8 @@ the two commands in the README a matched pair for the parameters that really
 are shared.
 
 The transmitter's ``--mcs-index`` takes the v5 indices 8-17 and, with
-``phy.v6.enabled_tx``, the v6 ones from 24; the receiver's is a display hint and accepts the whole table.
+``phy.v6.enabled_tx``, the v6 ones from 24; the receiver's is a display hint and
+accepts the whole table.
 """
 
 from __future__ import annotations
@@ -138,7 +139,7 @@ def add_common_arguments(
     entries = (
         ALL_MCS_ENTRIES
         if receiver_display_only
-        else (*v5_entries(include_hidden=True), *v6_entries(include_hidden=True))
+        else (*v5_entries(include_hidden=True), *v6_entries())
     )
     parser.set_defaults(mcs_index_is_hint=receiver_display_only)
     link.add_argument(
@@ -750,6 +751,46 @@ def apply_cpu_budget(resolved: ResolvedOptions, args: argparse.Namespace | None 
         line += f"; {resolved.receive_feed_source}"
     print(line, file=sys.stderr, flush=True)
     return budget
+
+
+def check_new_format(resolved: ResolvedOptions) -> None:
+    """Log the new air format's native modules; stop if this node may send it without one.
+
+    Call it in ``main`` after :func:`apply_performance_options`, before any engine
+    starts.  Without ``phy.v6.enabled_tx`` a missing module is only a warning: the
+    old format does not need it, and a new burst is then lost like a damaged one.
+    The same goes for ``phy.v6.long_rx`` and the detector of the long-range opening:
+    without it this node hears the short opening only.
+    """
+
+    import sys
+
+    from ofdm_link.phy import native_backend
+
+    v6_tx = resolved.profile.v6_tx
+    path, problem = native_backend.new_format_modules(transmit=v6_tx)
+    long_problem = (
+        native_backend.long_rx_problem() if resolved.config.phy.v6.long_rx else None
+    )
+    rebuild = f"rebuild from the repository root with: {native_backend.REBUILD}"
+    if v6_tx and (problem or long_problem):
+        raise SystemExit(
+            f"phy.v6.enabled_tx is on, but {problem or long_problem}; {rebuild} "
+            "(or turn phy.v6.enabled_tx off)"
+        )
+    if problem is None:
+        print(f"[new-format] LDPC module loaded from {path}", file=sys.stderr, flush=True)
+    for missing, lost in (
+        (problem, "bursts of the new format (MCS 20-46)"),
+        (long_problem, "bursts with the long-range opening (MCS 20-23)"),
+    ):
+        if missing is not None:
+            print(
+                f"[new-format] WARNING: {missing}; {lost} will be lost, "
+                f"the others are not affected; {rebuild}",
+                file=sys.stderr,
+                flush=True,
+            )
 
 
 def settings_for(

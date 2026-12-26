@@ -11,7 +11,7 @@
 | `--config` / `--overlay` | 設定檔，預設 `configs/default.yaml` + `configs/profiles/ota_2p45ghz.yaml`；`--overlay` 可重複 |
 | `--transport {udp,uhd,pluto}` | 預設 `udp`（模擬）；`uhd` 是 USRP，`pluto` 是 ADALM-Pluto |
 | `--mcs {qpsk,qam16}` | TX 的簡寫：`qpsk` = MCS 8（QPSK 1/3）、`qam16` = MCS 12（16QAM 1/2）；同時給 `--mcs-index` 時後者優先。RX 僅作 display hint，不參與 decode |
-| `--mcs-index N` | TX 啟動時的 MCS：wire v5 的 8–17，或設定開了 `phy.v6.enabled_tx` 時新格式的 24–46（[7.12 節](#712-新空中格式wire-v6)），**預設 8**（給 `--mcs qam16` 時是 12）。11 是選單隱藏的實驗用 MCS。舊格式的 0–7 TX 會拒絕；RX 要設 `phy.rx.legacy_acquisition: true`（v2.0 起預設關）才解舊版 TX 送的 0–7 burst。RX 接受 0–17，僅作 display hint |
+| `--mcs-index N` | TX 啟動時的 MCS：wire v5 的 8–17，或設定開了 `phy.v6.enabled_tx` 時新格式的 20–46（[7.12 節](#712-新空中格式wire-v6)），**預設 8**（給 `--mcs qam16` 時是 12）。11 是選單隱藏的實驗用 MCS。舊格式的 0–7 TX 會拒絕；RX 要設 `phy.rx.legacy_acquisition: true`（v2.0 起預設關）才解舊版 TX 送的 0–7 burst。RX 接受 0–17，僅作 display hint |
 | `--frame-payload-bytes` | PHY frame payload 大小，預設 996 |
 | `--udp-host` / `--udp-port` | 模擬模式的 sample transport 位址，預設 `127.0.0.1:52101` |
 | `--serial` | 用 serial 預選 USRP 或 Pluto |
@@ -108,7 +108,7 @@
 | [`b210_2p45ghz_15p36msps.yaml`](../configs/profiles/b210_2p45ghz_15p36msps.yaml) | `tx_app`／`rx_app`，USRP（`--transport uhd`）、15.36 MS/s、2.45 GHz（7.4 節） |
 | [`legacy_rx.yaml`](../configs/profiles/legacy_rx.yaml) | **附加用**：把 `phy.rx.legacy_acquisition` 打開，也收 v1.0／`improve-rx` 的 TX 送的舊格式 burst（v2.0 起預設不收） |
 | [`b210_measurement.yaml`](../configs/profiles/b210_measurement.yaml) | **附加用**，接在上面任一個 profile 後面：把 `phy.rx.legacy_acquisition` 關掉。v2.0 起預設本來就是關，它只在底下的設定把它打開時才有作用（`run_duplex.sh --transport uhd` 仍會自動加） |
-| [`new_format_tx.yaml`](../configs/profiles/new_format_tx.yaml) | **附加用**，接在 profile 後面：允許送新空中格式（`phy.v6.enabled_tx: true`、`la.robust_mcs: 24`），見 7.12 節。兩台都換成收得到它的版本才加 |
+| [`new_format_tx.yaml`](../configs/profiles/new_format_tx.yaml) | **附加用**，接在 profile 後面：允許送新空中格式（`phy.v6.enabled_tx: true`、`la.robust_mcs: 24`、`la.robust_mcs_long: 20`），見 7.12 節。兩台都換成收得到它的版本才加 |
 | [`jetson_rx_feed.yaml`](../configs/profiles/jetson_rx_feed.yaml) | **附加用**，接在 profile 後面，只用在 Jetson 的接收端（`rx_app`／`node_app`）：`acceleration.rx_min_feed_samples` 65536、`rx_max_merge_wait_ms` 15。量測與適用範圍見 7.10 節 |
 | [`tx_to_jetson.yaml`](../configs/profiles/tx_to_jetson.yaml) | **附加用**，接在 profile 後面，只用在送往 Jetson 的 PC 發送端（`tx_app`，或雙向時 PC 的 `node_app`）：`mac.aggregation.min_burst_interval_ms` 25。量測與適用範圍見 7.10 節 |
 
@@ -121,7 +121,7 @@
 | `radio` | `adapter`（`uhd` 才能用 `--transport uhd`）、預設 gain 與 antenna、clock source |
 | `acceleration` | `decode_workers`、`cpu_cores`、`rx_min_feed_samples`、`rx_max_merge_wait_ms`：decode worker 數、NumPy 的 thread 數與接收端 feed 的大小，見下 |
 | `duplex` | 只有 `node_app` 讀（選用）：`mode`、`control_mcs_index`、`nodes`，見下 |
-| `la` | 只有 `node_app` 讀（選用）：`robust_mcs`（預設 8），「一定到得了」的 MCS。每個 symbol 的 bit 數在它的 1.75 倍以內都算穩：設 8 時是 8、9（和新格式的 24、27），設 24 也是。Data 比這快時，feedback 每 100 ms 至少另外走一次穩的 burst（7.8 節） |
+| `la` | 只有 `node_app` 讀（選用）：`robust_mcs`（預設 8），「一定到得了」的 MCS。每個 symbol 的 bit 數在它的 1.75 倍以內都算穩：設 8 時是 8、9（和新格式的 24、27），設 24 也是。Data 比這快時，feedback 每 100 ms 至少另外走一次穩的 burst（7.8 節）。`robust_mcs_long` 與 `control` 只在 `phy.v6.enabled_tx` 開著時有用，見 7.12 節 |
 
 `simulation` 區段是 PHY 測試用的 channel 模型參數。`node`、`network` 與 `mac` 的其他欄位是設定 schema
 要求的，但單向 link 沒有 IP 介面、TDD 或 ARQ，所以用不到它們的值。
@@ -165,7 +165,7 @@
 | Key | 預設 | 說明 |
 |---|---|---|
 | `mode` | 必填 | `fdd`：每個 node 有自己的 TX 頻率，兩個頻率至少相隔一個 sample rate。`lbt`（同一個頻率）只有設定 schema 與 `duplex.lbt` 的參數，`node_app` 沒有實作 listen-before-talk（M1 量到不需要） |
-| `control_mcs_index` | 8 | Control-only burst 的 MCS（8–17；`phy.v6.enabled_tx` 開著時也可以是 24–46）；`--control-mcs-index` 會蓋過它 |
+| `control_mcs_index` | 8 | Control-only burst 的 MCS（8–17）；`--control-mcs-index` 會蓋過它。`phy.v6.enabled_tx` 開著時兩個都不用，改看 `la.robust_mcs` 與 `la.robust_mcs_long`（7.12 節） |
 | `nodes` | 必填 | 剛好兩個 `{node_id, tx_frequency, rx_frequency}`；id 不能相同，一個 node 的 `tx_frequency` 必須是另一個的 `rx_frequency`。Schema 接受 id 1–254，`node_app --node-id` 只接受 1 與 2 |
 
 `acceleration`（三支 app 都讀；命令列的同名選項會蓋過它）：
@@ -484,7 +484,8 @@ sequence 因此保持連續，舊版 `rx_app` 不會看到假的 gap，只把 CO
   內建 reporter 的 FEEDBACK（含 6-byte 的 session id TLV）沒有 entry 時 68 bytes、4 個 entries 92 bytes、
   8 個（內建 reporter 的上限）116 bytes。4 個 entries 的 control-only burst 在 MCS 8 是 2 560 samples（0.51 ms）。
 - Data 的 MCS 高於 9（`la.robust_mcs` 的 1.75 倍速率）時，每 100 ms 至少有一份 feedback 走 MCS ≤ 9 的 burst（在 data burst 之前送一個
-  control-only burst），data 的 MCS 太高時 feedback 仍然到得了。
+  control-only burst），data 的 MCS 太高時 feedback 仍然到得了。`phy.v6.enabled_tx` 開著時，每份 feedback 都另外走一個
+  control-only burst，MCS 見 [7.12 節](#712-新空中格式wire-v6)。
 - `pdu_type 3 STATUS` 保留給 ARQ，見[提案](../experiments/duplex_fdd/README.md#5-arq-提案沒有實作)。
 - Codec 在 [`ofdm_message_link/control.py`](../src/ofdm_message_link/control.py)，report 的資料結構在
   [`ofdm_message_link/la/api.py`](../src/ofdm_message_link/la/api.py)。
@@ -558,11 +559,11 @@ process 默默分流。
 | `--link-adaptation-arg K=V` | LA class 的參數，可重複 |
 | `--feedback-reporter SPEC` / `--feedback-reporter-arg K=V` | RX 端量測與回報模組，預設 `default` |
 | `--mcs-index N` | 起始的 MCS（`fixed` 時是固定的 MCS），預設 8 |
-| `--control-mcs-index N` | Control-only burst 的 MCS，預設 profile 的值（8） |
+| `--control-mcs-index N` | Control-only burst 的 MCS，預設 profile 的值（8）。`phy.v6.enabled_tx` 開著時不用它，給了會警告 |
 | `--decode-workers N` | 1–64；沒給時取 `acceleration.decode_workers`，`null`（預設）時是 3（兩個 node 在同一台 PC 時的 CPU 預算） |
 | `--rx-inline-decode-samples N` | 有 decode workers 時：沒有任何 burst 在 workers 那裡時，最多 N samples 的 burst 直接在 receive thread 解，省掉送去 worker 再拿回來的往返；每次 feed 最多一個，其餘照舊交給 workers。用同一個 decode 函式，交付的結果、順序、錯誤處理與計數都和 worker 解的相同；stats log 的 `rx.decode_pool.inline_decoded` 計數。**預設 4096**；0 = 一律交給 workers（v2.4.0 的行為）。範圍 0–1000000 |
 | `--stats-log PATH` | 每 0.5 s 一行 JSON：`tx`、`rx`、`la`、`feedback`、`cpu`、`device`；control socket 的 `mark` 與 gain profile 的每一步也寫入。`tx.health` 是 TX health（見 7.1 節的 `tx_health`）。`wall_time` 是 Unix 時間（秒），`monotonic_s` 是 monotonic 時間。`tx.goodput_bps`、`tx.airtime_frac` 是 2 秒視窗，`tx.goodput_avg_bps`、`tx.airtime_avg_frac` 是第一行以來的平均。`tx.bandwidth_hz`、`rx.bandwidth_hz` 是 UHD 讀回的類比濾波器頻寬（沒有讀回值時是 `null`）。`--stats-log-max-mb`／`--stats-log-backups` 與 2.7 節相同 |
-| `--la-log PATH` | 每個 LA decision 與 feedback report 一行 JSON。v2.3.0 起，MCS 改變的 `la` 行多一個 `first_sequence`：決定當下下一個要編碼的 DATA sequence，也就是新 MCS 的第一個 DATA subframe（決定的那個 burst 是 control-only 時，是下一個 data burst 的第一個）。所以兩行 `la` 可能有同一個 `first_sequence`：為 control-only burst 做的決定之後，下一個 data burst 又換了一次，或決定之後那個 burst 的 encode 失敗。**同一個 `first_sequence` 以最後一行為準**：從那裡開始的 data burst 用的是最後一行的 `mcs_index`，前面那行的 MCS 沒有送過 data。encode 在分配 sequence 之後才失敗時，最後一行的 `first_sequence` 只出現在 `--events` 的 `tx_dropped`（那些 datagram 沒有送出），沒有對應的 data burst |
+| `--la-log PATH` | 每個 LA decision 與 feedback report 一行 JSON。v2.3.0 起，MCS 改變的 `la` 行多一個 `first_sequence`：決定當下下一個要編碼的 DATA sequence，也就是新 MCS 的第一個 DATA subframe（決定的那個 burst 是 control-only 時，是下一個 data burst 的第一個）。所以兩行 `la` 可能有同一個 `first_sequence`：為 control-only burst 做的決定之後，下一個 data burst 又換了一次，或決定之後那個 burst 的 encode 失敗。**同一個 `first_sequence` 以最後一行為準**：從那裡開始的 data burst 用的是最後一行的 `mcs_index`，前面那行的 MCS 沒有送過 data。encode 在分配 sequence 之後才失敗時，最後一行的 `first_sequence` 只出現在 `--events` 的 `tx_dropped`（那些 datagram 沒有送出），沒有對應的 data burst。`phy.v6.enabled_tx` 開著時，control burst 換模式寫一行 `event: "control_mode"`（`mode`、`reason`、`mcs_index`，7.12 節） |
 | `--events PATH` | 只有 `--headless`：逐 burst 的接收事件，一行一個 JSON（preamble SNR、雜訊變異數、clipping、header／payload／FCS 結果、裝置時間與主機時間），加上 gain、頻率、失鎖、overflow 與每 0.5 s 的計數器；v2.3.0 起也寫發送端每個送出的 burst（`sent`）與丟掉的 burst（`tx_dropped`）。**預設關閉**，關閉時接收端與發送端的程式路徑不變。格式見 [7.11 節](#711-逐-burst-的接收事件--events) |
 | `--events-lock-timeout S` | 配合 `--events`：串流時間連續 S 秒沒有收到 peer 的 header 就算失鎖，預設 1.0 |
 | `--ready-file PATH` | 兩個方向都在跑時建立，停止時刪除 |
@@ -591,7 +592,7 @@ process 默默分流。
 | Request | 動作 |
 |---|---|
 | `{"cmd":"set_gain","dir":"tx","db":-20,"source":"x"}` | 立即改 gain，回 `{"ok":true,"readback":-20.0}`。`source`（選填，最多 64 字：誰或什麼原因）寫進 `gain` 事件 |
-| `{"cmd":"set_mcs","mcs":12}` | 固定 MCS；`"mcs":null` 交回 LA。`phy.v6.enabled_tx` 開著時 24–46 是新格式，下一個 burst 就換；不能送的編號回 `ok: false` 與原因 |
+| `{"cmd":"set_mcs","mcs":12}` | 固定 MCS；`"mcs":null` 交回 LA。`phy.v6.enabled_tx` 開著時 20–46 是新格式，下一個 burst 就換；不能送的編號回 `ok: false` 與原因 |
 | `{"cmd":"set_tx_lead","ms":10,"source":"x"}` | 只有 `uhd`（v2.4.0 起）：執行中改 TX lead（`--tx-lead-ms` 的值），回 `{"ok":true,"old_ms":20.0,"tx_lead_ms":10.0}`。規則與啟動時相同（有限的正數，ms）；不合規則、不是 `uhd`（udp／Pluto 沒有 lead）或 radio 沒在跑時回 `{"ok":false,"error":...}`，什麼都不變、鏈路照常。影響所有還沒交給 `usrp_sink` 的 burst，包括已在 sink queue 裡的（它們的 `tx_time` 在交出時才決定）；已交出的照它原本的 `tx_time`。新的 burst 仍排在前一個結束後 20 µs 以後，所以改短不會插到已排的前面或重疊，改長會留空檔。`source`（選填，最多 64 字）寫進 `tx_lead` 事件。stats log 的 `tx.transport.tx_lead_s` 是現在用的值，每次改動另寫 `tx_lead_changes`（`old_s`、`new_s`、`source`、`t`），`--events` 寫一行 `tx_lead`。node 重啟或 radio 重新 attach 後回到啟動時的值 |
 | `{"cmd":"set_la","mode":"auto"}` | `auto` 或 `fixed`（凍結目前的 MCS） |
 | `{"cmd":"mark","text":"phase 2"}` | 同時寫入 stats log 與 LA log |
@@ -635,27 +636,34 @@ LA 演算法（預設演算法 `olla` 的參數、ladder）與怎麼寫自己的
 
 ## 7.10 效能開關與 native 模組
 
-**Native 模組。** `pip install -e .`（或 `python setup.py build_ext --inplace`）編譯五個 C++17 extension，
+**Native 模組。** `pip install -e .`（或 `python setup.py build_ext --inplace`）編譯六個 C++17 extension，
 每個只負責一件事，Python 函式的介面都沒變：
 
 | 模組 | 取代的 Python 實作 | 用在 |
 |---|---|---|
 | `_acq_native` | `sync.acquire_all` 底下兩種 preamble 的偵測：lag-32 相關、DC／tone 的 steady 修正、legacy coherent、v5 M128 gate、NMS、STF coherent、LTF 精細時序與 CFO | Receive owner |
 | `_header_native` | v5 header probe：LTF pair 量測、channel smoothing、SIG 等化，交出 SIG LLR（`channel.py` 沒改，workers 照舊） | Receive owner |
+| `_sync_long_native` | `sync_long._scan_reference`：遠距長前導的兩級偵測 | `sync_long.LongSyncWorker` 自己的執行緒（`phy.v6.long_rx`） |
 | `_turbo_native` | Turbo decoder：新的 float32 kernel（`decode`）；原本的 double kernel 保留為 `decode_reference` | Decode workers |
 | `_tx_native` | `rate_match`、`map_symbols`、`modulate_ofdm`；新空中格式的 `payload_ofdm.modulate` | 發送端（仍在 engine 裡） |
 | `_ldpc_native` | 沒有 Python 版；`block_codec.py` 的 LDPC（OCUDU，見 [`third_party/`](../third_party/README.md)） | 發送端與 decode workers，只有新格式的 burst |
 
 全部計算時都會放開 GIL。編譯只用 `-O3 -std=c++17 -ffp-contract=off`，沒有 `-march` 或任何 ISA 旗標，同一份原始碼在
-aarch64（Jetson）也能編。例外是 `_ldpc_native`：x86-64 上用 `-mavx2` 編，沒有 AVX2 的 CPU 不能用它；第一次用到才載入，其他模組不受影響；
-aarch64 的 NEON 版還沒編過也沒測過。
+aarch64（Jetson）也能編。例外是 `_ldpc_native`：x86-64 上用 `-mavx2` 編，沒有 AVX2 的 CPU 不能用它；其他模組不受影響。
+aarch64 用 NEON 版，在 DGX Spark 上編過、測過（2026-12-26）：量過的 MCS 20、24、39 的 1 % 門檻和 PC 相同；剛過門檻時單核解碼時間是 PC 的 1.6–1.7 倍。
+
+**`_ldpc_native` 沒編好時**：`phy.v6.enabled_tx` 開著，三支 app 啟動就停，印出原因與重編指令（`_tx_native` 是沒有
+`modulate_payload` 的舊檔時也是）；沒開時 `rx_app`、`node_app` 只警告，舊格式照收，新格式的 burst 像壞掉的一樣丟掉。載入成功時
+stderr 有一行 `[new-format] LDPC module loaded from <路徑>`，`--events` 的 `start` 行有 `ldpc_module`。
+`_sync_long_native` 沒編好而 `phy.v6.long_rx` 開著時也一樣：會送新格式的停，其他的警告，然後只聽短開頭。Python 版太慢，不會自動
+頂替；`OFDM_LINK_NATIVE_SYNC_LONG=python` 才用它。
 
 **Backend 開關。** 每一塊都可以選 native 或 Python 參考實作，用環境變數（engine 與 decode workers 會繼承）：
 
 | 變數 | 值 |
 |---|---|
 | `OFDM_LINK_NATIVE` | `auto`（預設）、`python`、`native`，套用到全部；`python` 會蓋過下面每一個 |
-| `OFDM_LINK_NATIVE_ACQ`、`_HEADER`、`_TURBO`、`_TX` | 只設一塊 |
+| `OFDM_LINK_NATIVE_ACQ`、`_HEADER`、`_SYNC_LONG`、`_TURBO`、`_TX` | 只設一塊 |
 
 `auto`：模組 import 失敗就退回 Python，警告一次。`native`：import 失敗就報錯。Turbo 的 `python` 是原本的 double kernel
 （沒有 Python 版的 max-log decoder）。`--native-backend` 會在任何子 process 啟動前設好 `OFDM_LINK_NATIVE`。等價性由
@@ -882,7 +890,7 @@ listener callback（見 `node_engine.ProcessNodeWorker`），或在自己的程�
 
 | `k` | 什麼時候 | 欄位 |
 |---|---|---|
-| `start` | 開檔時 | `version`、`sample_rate`、`burst_fields`、`package_version`、`argv`、`peer_id`、`transport`、`serial`、`tx_freq_hz`、`rx_freq_hz`、`tx_gain_db`、`rx_gain_db`、`tx_lo_offset_hz`、`tx_bandwidth_hz`、`mcs_index`、`link_adaptation`、`lock_timeout_s`、`clipping_level`；v2.1.1 起加 `snr_fft_advance_samples`（`snr_db` 用的 FFT window 提早量，0 = v2.1.0 的估計；v2.1.0 的檔案沒有這個欄位，當時一律是 0）與 `tx_settle_guard_s`（B210 每個 burst 前的零值保護段，秒；預設 0.00025，其他 transport 是 `null`。v2.1.0 的檔案沒有這個欄位，當時一律 250 µs）；v2.3.0 之後加 `fft_backoff_samples`（decoder 的 FFT window 提早量，`nv_dec` 用的就是它，預設 3）；v2.4.0 之後加 `tx_lead_s`（B210 每個 burst 的 `tx_time` 排在裝置時間之後多少，秒；預設 0.05，`--tx-lead-ms`；其他 transport 是 `null`。沒有這個欄位的檔一律是 0.05。加入時沒有升版本號，`package_version` 仍是 2.4.0，要看 `start` 行有沒有這個 key）；`tx_keyed_runs`（`--tx-keyed-runs`，`true`／`false`，其他 transport 是 `null`；沒有這個 key 的檔一律是 `false`） |
+| `start` | 開檔時 | `version`、`sample_rate`、`burst_fields`、`package_version`、`argv`、`peer_id`、`transport`、`serial`、`tx_freq_hz`、`rx_freq_hz`、`tx_gain_db`、`rx_gain_db`、`tx_lo_offset_hz`、`tx_bandwidth_hz`、`mcs_index`、`link_adaptation`、`lock_timeout_s`、`clipping_level`；v2.1.1 起加 `snr_fft_advance_samples`（`snr_db` 用的 FFT window 提早量，0 = v2.1.0 的估計；v2.1.0 的檔案沒有這個欄位，當時一律是 0）與 `tx_settle_guard_s`（B210 每個 burst 前的零值保護段，秒；預設 0.00025，其他 transport 是 `null`。v2.1.0 的檔案沒有這個欄位，當時一律 250 µs）；v2.3.0 之後加 `fft_backoff_samples`（decoder 的 FFT window 提早量，`nv_dec` 用的就是它，預設 3）；v2.4.0 之後加 `tx_lead_s`（B210 每個 burst 的 `tx_time` 排在裝置時間之後多少，秒；預設 0.05，`--tx-lead-ms`；其他 transport 是 `null`。沒有這個欄位的檔一律是 0.05。加入時沒有升版本號，`package_version` 仍是 2.4.0，要看 `start` 行有沒有這個 key）；`tx_keyed_runs`（`--tx-keyed-runs`，`true`／`false`，其他 transport 是 `null`；沒有這個 key 的檔一律是 `false`）；v3.0.0 之後加 `ldpc_module`（新格式的 LDPC 模組從哪個檔載入，載入不了是 `null`）、`long_rx`（有沒有在聽遠距開頭）、`control_mode` 與 `robust_mcs_long`（`la` 的設定；不送新格式時是 `null`） |
 | `burst` | 每個 preamble 一行（下表） | |
 | `lock` | 失鎖與重新鎖定 | `state`（`acquired`／`lost`）、`off`、`stream_t`（= `off / sample_rate`）、`dev_t`（v2.1.1 起：轉換時的裝置時間，沒有 `rx_time` 的 transport 是 `null`；v2.1.0 的檔案沒有這個欄位） |
 | `rx_time` | UHD 的 `rx_time` tag（開始時一個，每次 overflow 或 retune 一個） | `off`、`dev_t`：這個 sample 的裝置時間 |
@@ -919,7 +927,7 @@ listener callback（見 `node_engine.ProcessNodeWorker`），或在自己的程�
 
 | 欄位 | 意思 |
 |---|---|
-| `fmt`、`pre` | `v6`；開頭種類 `short`（`long` 保留，還不支援） |
+| `fmt`、`pre` | `v6`；開頭種類 `short` 或 `long`（MCS 20–23）。`long` 的標頭沒解出來時也有這一行，只有這兩個欄位 |
 | `bid` | SIG 的 burst 編號 0–1023，每個新格式 burst 加一 |
 | `try`、`orig_bid`、`blk_comb` | 第幾次傳送、重送時原本的編號、合併後才解出的塊數。還沒有重送，固定是 1、`null`、0 |
 | `blk_n`、`blk_ok` | 塊數與解對的塊數 |
@@ -988,18 +996,25 @@ CPU 時間，各 5 次的中位數，兩輪）**：關閉時 0.412 與 0.398 s�
 [`new_format_tx.yaml`](../configs/profiles/new_format_tx.yaml)）；關著時送出的東西和以前完全一樣。
 **用哪個格式只看 MCS 編號**：8–17 是 v5，24–46 是新格式，`set_mcs 12` 與 `set_mcs 33` 可以當場切換，RX 不必知道。
 自動選速率由門檻表決定：表裡有哪些編號就用哪些，所以預設的表（只有 8–17）不會送新格式。
+`olla` 對新格式看 preamble SNR 與 `sinr_db` 中位數較小的那個；截波的比例只記錄與回報，不擋升級，因為截波的失真已經在 `sinr_db`
+裡。要用新格式時，表裡**只列新的編號**：混用時兩種格式看的 SNR 不同，模擬中會在新舊之間來回跳。
 
 `phy.v6`：
 
 | Key | 預設 | 說明 |
 |---|---|---|
-| `enabled_tx` | `false` | 可不可以送 24 以上的 MCS |
+| `enabled_tx` | `false` | 可不可以送 20 以上的 MCS |
+| `long_rx` | `true` | 要不要聽遠距開頭（MCS 20–23）。偵測在自己的執行緒，x86-64 上約 0.1 顆核心；跟不上時丟掉它自己的 samples，其他 burst 不受影響 |
 | `midamble_symbols` | 64 | 每幾個資料 symbol 放一個中間訓練符號：0（不放）、32、64、128。寫在 SIG 裡，RX 不必設 |
+| `midamble_symbols_long` | 32 | 同上，MCS 20–23 用 |
 | `fec.max_iterations` | 20 | LDPC iteration 上限（RX） |
 
 | Index | 格式 | bit/symbol | PHY rate @ 10 MS/s |
 |---:|---|---:|---:|
-| 20–23 | QPSK 120、157、193、251（/1024） | 0.23–0.49 | 需要遠距開頭，**還不支援**；選到時會說明 |
+| 20 | QPSK 120/1024，遠距開頭 | 0.23 | 1.6 Mbit/s |
+| 21 | QPSK 157/1024，遠距開頭 | 0.31 | 2.0 Mbit/s |
+| 22 | QPSK 193/1024，遠距開頭 | 0.38 | 2.5 Mbit/s |
+| 23 | QPSK 251/1024，遠距開頭 | 0.49 | 3.3 Mbit/s |
 | 24 | QPSK 308/1024 | 0.60 | 4.0 Mbit/s |
 | 27 | QPSK 526/1024 | 1.03 | 6.8 Mbit/s |
 | 29 | QPSK 679/1024 | 1.33 | 8.8 Mbit/s |
@@ -1012,7 +1027,7 @@ CPU 時間，各 5 次的中位數，兩輪）**：關閉時 0.412 與 0.398 s�
 
 編號的大小**不能**拿來比快慢：24 比 8 慢。程式一律比 bit/symbol。SNR 門檻還沒量。
 
-**Burst**：STF、LTF 與 SIG 的波形和編碼同 v5（7.7 節），之後是 128 點 OFDM 的 payload：每個 symbol 16 個
+**Burst**：MCS 24 以上的 STF、LTF 與 SIG 的波形和編碼同 v5（7.7 節）；MCS 20–23 的開頭見下面〈遠距開頭〉。之後是 128 點 OFDM 的 payload：每個 symbol 16 個
 cyclic prefix 加 128 個 sample，96 個 data carrier、8 個 pilot；每 `midamble_symbols` 個資料 symbol 插一個整個已知的
 symbol。長度由 `phy/burst_plan.py` 從 SIG 的欄位算出，TX、RX 與 airtime 估計共用；最長 80 000 samples。
 
@@ -1034,8 +1049,31 @@ symbol。長度由 `phy/burst_plan.py` 從 SIG 的欄位算出，TX、RX 與 air
 （delimiter 同 7.7 節），只裝完整的 MPDU，剩下的用長度 0 的 delimiter 填滿；所以一個 frame 最多 1049 byte。
 塊長在「最大的 MPDU」與「開頭幾個 MPDU 合起來」之間挑 burst 最短的，讓開頭的小 CONTROL frame 不必自己占一塊。
 塊的 CRC 與 MPDU 自己的 CRC-32 都對才交付。
+MCS 20–23 的塊長 479–951 byte 時，一塊切成兩個碼段，兩段的 constellation symbol 輪流放（`phy/segment_order.py`）；這點和 NR 不同，
+NR 是一段接一段。
 
-統計：`rx.decoder` 多 `bursts_v6`、`v6_blocks_ok`、`v6_blocks_failed`；有壞塊的 burst 記在 `crc_failures` 與
+**遠距開頭**（MCS 20–23）：長前導 832 samples（13 段同一個 64-sample symbol，正負號照 Barker-13），接著同一個 SIG 送 6 次，每次換
+子載波（1440 samples）。比短開頭多 1 712 samples，也就是 0.17 ms。波形見 `phy/sync_long.py` 與 `phy/opening_long.py`。RX 由
+`phy/long_stream.py` 接在串流上：
+- 短開頭的 burst 不等它，照舊交付。遠距的 burst 要等前導後面再來約 1 ms 的 samples 才判定，所以可能比後開始的短 burst 晚交付；
+  先算成遺失的 sequence 會加回來。
+- 前導落在另一個標頭已解出的 burst 裡面就丟掉。
+
+**Control burst 用哪個 MCS**（`enabled_tx` 開著時；`la/control_mode.py`）：`normal` 用 `la.robust_mcs`，`long` 用
+`la.robust_mcs_long`。看的是**對方說它聽我們聽得多好**，兩個方向各自決定；啟動時是 `long`。
+
+| `la` 的 Key | 預設 | 說明 |
+|---|---|---|
+| `robust_mcs_long` | 20 | `long` 時的 MCS，20–23 |
+| `control.mode` | `auto` | `normal`、`long` 固定用一種 |
+| `control.enter_snr_db` | 3 | 對方連續兩份回報說聽到我們的 SNR 低於它，換 `long`（`weak`） |
+| `control.silent_s` | 0.5 | 這麼久沒收到對方有效的 control，換 `long`（`silent`） |
+| `control.exit_snr_db`、`control.exit_hold_s` | 6、1 | SNR 不低於它、連續這麼久、至少 5 份回報，才換回 `normal`（`good`） |
+
+另外兩個換 `long` 的原因：對方連續兩份回報都沒聽到我們（`unheard`），以及 data 自己就在用 MCS 20–23（`data`）。目前的模式與原因在 stats 的
+`la.control_mode`（不送新格式時是 `null`），每次改變寫進 `--la-log`。
+
+統計：`rx.decoder` 多 `detected_long_candidates`、`long_rx_dropped_samples`（遠距偵測來不及看的 samples）、`bursts_v6`、`v6_blocks_ok`、`v6_blocks_failed`；有壞塊的 burst 記在 `crc_failures` 與
 `psdu_fcs_failures`。視窗的 constellation 對新格式的 burst 是等化後 symbol 的抽樣，每個 burst 最多 512 個。
 
 回到 [README](../README.md)。

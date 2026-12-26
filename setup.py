@@ -69,6 +69,12 @@ setup(
             extra_compile_args=NATIVE_FLAGS,
         ),
         Extension(
+            "ofdm_link.phy._sync_long_native",
+            ["src/ofdm_link/phy/sync_long_native.cpp"],
+            language="c++",
+            extra_compile_args=NATIVE_FLAGS,
+        ),
+        Extension(
             "ofdm_link.phy._tx_native",
             ["src/ofdm_link/phy/tx_native.cpp"],
             language="c++",

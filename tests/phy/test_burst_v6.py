@@ -12,7 +12,7 @@ from ofdm_link.phy.header_v6 import V6Header
 from ofdm_link.phy.mcs_table import mcs_entry, v6_entries
 from ofdm_link.phy.streaming import StreamingBurstDecoder, decode_burst_segment
 
-SHORT = [entry.index for entry in v6_entries()]
+SHORT = [entry.index for entry in v6_entries() if entry.opening == "short"]
 OCCUPIED = 104 / 128
 
 

@@ -85,10 +85,7 @@ def burst_plan(
     midamble_interval: int,
     base_graph: int | None = None,
 ) -> BurstPlan:
-    """The plan of a burst.  ``base_graph`` given means a retransmission: it has a SIG2.
-
-    Raises :class:`~.opening.UnsupportedOpeningError` for MCS 20-23.
-    """
+    """The plan of a burst.  ``base_graph`` given means a retransmission: it has a SIG2."""
 
     entry = mcs_entry(mcs_index)
     codes, symbols = block_codes(entry, block_bytes, block_count, base_graph)

@@ -103,7 +103,7 @@ def through_channel(sent: np.ndarray, condition: dict, snr_db: float, seed: list
 
     rng = np.random.default_rng(seed)
     options = dict(PHASE_NOISE) if condition.get("phase_noise") else {}
-    taps = still_taps(rng)
+    taps = (1.0 + 0.0j,) if condition.get("flat") else still_taps(rng)
     if "speed" in condition:
         taps, k_db = fading_taps()
         options |= dict(fading_doppler_cycles_per_sample=condition["speed"] * KMH / FS,

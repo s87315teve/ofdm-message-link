@@ -77,6 +77,7 @@ from .sync import (
     generate_preamble,
     measure_preamble,
 )
+from .sync_long import LongCandidate
 from .sync_v5 import AnyAcquisition, V5Acquisition, V5RxConfig, v5_candidates
 from .turbo import TurboDecodeReport
 
@@ -167,16 +168,22 @@ class SampleClockTrackingConfig:
 class V6Config:
     """The new air format (MCS 20-46).  It is always received; ``enabled_tx`` allows sending it.
 
-    ``midamble_symbols`` is the data symbols between two midambles (0: none).
+    ``midamble_symbols`` is the data symbols between two midambles (0: none), and
+    ``midamble_symbols_long`` the same for the long-range rates, MCS 20-23.  ``long_rx``
+    makes a :class:`~.streaming.StreamingBurstDecoder` listen for those too, on a thread
+    of its own.
     """
 
     enabled_tx: bool = False
+    long_rx: bool = False
     midamble_symbols: int = 64
+    midamble_symbols_long: int = 32
     fec_max_iterations: int = 20
 
     def __post_init__(self) -> None:
-        if self.midamble_symbols not in MIDAMBLE_INTERVALS:
-            raise BurstValidationError(f"midamble_symbols must be one of {MIDAMBLE_INTERVALS}")
+        for name in ("midamble_symbols", "midamble_symbols_long"):
+            if getattr(self, name) not in MIDAMBLE_INTERVALS:
+                raise BurstValidationError(f"{name} must be one of {MIDAMBLE_INTERVALS}")
         if type(self.fec_max_iterations) is not int or self.fec_max_iterations < 1:
             raise BurstValidationError("fec_max_iterations must be a positive integer")
 
@@ -709,7 +716,7 @@ def _acquire_one(
 
 def _decode_any_acquired(
     values: NDArray[np.complex64],
-    acquisition: AnyAcquisition,
+    acquisition: AnyAcquisition | LongCandidate,
     settings: BurstConfig,
     *,
     frame_decoder: FrameDecoder,
@@ -728,6 +735,10 @@ def _decode_any_acquired(
             settings,
             input_noise_variance=input_noise_variance,
         )
+    if isinstance(acquisition, LongCandidate):
+        from .burst_v6 import decode_long_burst
+
+        return decode_long_burst(values, acquisition, settings)
     return _decode_acquired_burst(
         values,
         acquisition,
@@ -742,7 +753,7 @@ def _decode_any_acquired(
 def _decode_burst_with_acquisition(
     samples: ArrayLike,
     config: BurstConfig | None,
-    acquisition: AnyAcquisition,
+    acquisition: AnyAcquisition | LongCandidate,
     *,
     frame_decoder: FrameDecoder,
     symbol_demapper: SymbolDemapper,
@@ -757,14 +768,17 @@ def _decode_burst_with_acquisition(
     saves a second full-buffer acquisition scan for every burst, which is the
     single largest non-FEC cost in the receive path.  The caller owns the
     separation rule it applied; this entry point applies none of its own.
-    A :class:`~ofdm_link.phy.sync_v5.V5Acquisition` selects the v5 path.
+    A :class:`~ofdm_link.phy.sync_v5.V5Acquisition` selects the v5 path, a
+    :class:`~ofdm_link.phy.sync_long.LongCandidate` the long-range one.
     ``assume_finite`` skips the finite check: the continuous decoder hands
     over its own buffer, every sample of which it checked on the way in.
     """
 
     settings = _require_config(config)
-    if not isinstance(acquisition, (AcquisitionResult, V5Acquisition)):
-        raise BurstValidationError("acquisition must be an AcquisitionResult or V5Acquisition")
+    if not isinstance(acquisition, (AcquisitionResult, V5Acquisition, LongCandidate)):
+        raise BurstValidationError(
+            "acquisition must be an AcquisitionResult, V5Acquisition or LongCandidate"
+        )
     values = _validated_decode_input(
         samples,
         settings,

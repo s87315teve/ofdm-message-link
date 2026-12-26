@@ -1764,6 +1764,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     resolved = options.resolve(args)
     options.apply_performance_options(args)
+    if resolved.profile.v6_tx:
+        options.check_new_format(resolved)
     # After --cpu-affinity, so cpu_cores 0 counts the pinned CPUs.  Plots use
     # NumPy too; keep its BLAS pool from spinning idle cores.
     options.apply_cpu_budget(resolved)

@@ -10,12 +10,17 @@ the environment, so it reaches the engine child and every decode worker:
     per-piece variables say.
 ``OFDM_LINK_NATIVE_<PIECE>``
     The same for one piece: ``ACQ`` (preamble acquisition), ``HEADER`` (the
-    v5 header probe), ``TURBO`` (the Turbo decoder kernel) and ``TX`` (rate
-    matching, mapping and OFDM modulation on transmit).
+    v5 header probe), ``SYNC_LONG`` (long-preamble detection), ``TURBO`` (the
+    Turbo decoder kernel) and ``TX`` (rate matching, mapping and OFDM modulation
+    on transmit).
 
 ``auto`` uses the native module when it imports and falls back with one
 warning when it does not; ``native`` makes a missing module an error.  The
 apps' ``--native-backend`` sets ``OFDM_LINK_NATIVE`` before any child starts.
+
+The LDPC module of the new air format has no Python version, so it is no piece
+with a choice; :func:`new_format_modules` and :func:`long_rx_problem` tell what of that
+format is there.
 """
 
 from __future__ import annotations
@@ -29,9 +34,12 @@ from types import ModuleType
 PIECES = {
     "acq": "ofdm_link.phy._acq_native",
     "header": "ofdm_link.phy._header_native",
+    "sync_long": "ofdm_link.phy._sync_long_native",
     "turbo": "ofdm_link.phy._turbo_native",
     "tx": "ofdm_link.phy._tx_native",
 }
+LDPC_MODULE = "ofdm_link.phy._ldpc_native"
+REBUILD = "python setup.py build_ext --inplace"
 CHOICES = ("auto", "python", "native")
 GLOBAL_ENV = "OFDM_LINK_NATIVE"
 
@@ -110,6 +118,39 @@ def describe() -> dict[str, str]:
     """``{piece: "native" | "python"}`` as resolved now; for logs and stats."""
 
     return {piece: ("native" if uses_native(piece) else "python") for piece in PIECES}
+
+
+def new_format_modules(*, transmit: bool) -> tuple[str | None, str | None]:
+    """``(file, problem)``: the LDPC module's file, None if it does not import, and
+    what keeps this process from receiving bursts of the new air format -- with
+    ``transmit``, also from sending them -- or None."""
+
+    try:
+        path = importlib.import_module(LDPC_MODULE).__file__
+    except ImportError as error:
+        return None, f"{LDPC_MODULE} does not import ({error})"
+    if transmit:
+        try:
+            tx = module("tx")
+        except NativeBackendError as error:
+            return path, str(error)
+        if tx is not None and not hasattr(tx, "modulate_payload"):
+            return path, f"{tx.__file__} is an old build without modulate_payload"
+    return path, None
+
+
+def long_rx_problem() -> str | None:
+    """What keeps this process from hearing the long-range opening (MCS 20-23), or None.
+
+    The detector's Python version needs more than two cores at 10 MS/s: it runs when
+    asked for (``python``), never as a silent fallback.
+    """
+
+    try:
+        missing = module("sync_long") is None and requested("sync_long") != "python"
+    except NativeBackendError as error:
+        return str(error)
+    return f"{PIECES['sync_long']} does not import" if missing else None
 
 
 def _read(name: str) -> str | None:

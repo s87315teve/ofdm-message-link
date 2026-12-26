@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """Two node engines over localhost UDP, no radio: every packet both ways, byte for byte.
 
-    two_nodes_udp.py list                                   names of all cases, one per line
-    two_nodes_udp.py run CASE --out DIR [--packets 10000]   one case -> DIR/CASE.json; exit 1 if it failed
-    two_nodes_udp.py report DIR                             table of the cases found there
+    two_nodes_udp.py list                        names of all cases, one per line
+    two_nodes_udp.py run CASE --out DIR          one case -> DIR/CASE.json; exit 1 if it failed
+    two_nodes_udp.py report DIR                  table of the cases found there
 
     taskset -c 13 python two_nodes_udp.py run mcs33 --out DIR
 
-THIS STARTS NODES (two child processes a case, on ports the system picks).  Cases: ``mcsNN`` sends every
-packet at one rate; ``switch-12-33`` changes both nodes between the old and the new format every
---switch-s seconds while the packets keep coming.  At most --window packets are on their way in each
-direction, so a case on one core is slow rather than lossy.  The samples travel through a socket and a queue
-of 64 chunks at the receiver; with 48 packets on their way the slow rates (8, 24) overran that queue now and
-then, 24 leave room.  ``samples_way`` tells what was lost there: a packet missing without it is the program's.
+THIS STARTS NODES (two child processes a case, on ports the system picks).  Cases: ``mcsNN``
+sends every packet at one rate; ``switch-12-33`` changes both nodes between the old and the new
+format every --switch-s seconds while the packets keep coming.  At most --window packets are on
+their way in each direction, so a case on one core is slow rather than lossy.  The samples travel
+through a socket and a queue of 64 chunks at the receiver; with 48 packets on their way the slow
+rates (8, 24) overran that queue now and then, 24 leave room.  With several --workers on few cores
+the socket itself overran, so it asks the kernel for --buffer-mb; where net.core.rmem_max grants
+less, fewer packets are on their way (the result has both numbers).  ``samples_way`` tells what
+was lost there: a packet missing without it is the program's.
 Ctrl-C or SIGTERM stops the nodes and leaves no result.
 """
 
@@ -52,6 +55,9 @@ SWITCH = (12, 33)
 CASES = [f"mcs{entry.index}" for entry in tx_entries(v6_tx=True)] + ["switch-12-33"]
 OVERLAYS = [node_options.DEFAULT_NODE_OVERLAY, "configs/profiles/new_format_tx.yaml"]
 STALL_S = 10.0
+# At the slowest rate a packet on its way takes up to about 160 kB of the socket, as the kernel
+# counts (4 workers on 4 cores, MCS 24: 24 packets filled 3.9 MB); twice that leaves room.
+SOCKET_BYTES_PER_PACKET = 350_000
 
 
 def payload(source: int, number: int) -> bytes:
@@ -69,6 +75,18 @@ def free_ports(count: int) -> list[int]:
     for item in sockets:
         item.close()
     return ports
+
+
+def granted_buffer(wanted: int) -> int:
+    """The kernel's grant to a socket that asks for ``wanted`` bytes, as it counts: twice that."""
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, wanted)
+        return probe.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+
+
+def packets_that_fit(window: int, granted: int) -> int:
+    return max(2, min(window, granted // SOCKET_BYTES_PER_PACKET))
 
 
 class Direction:
@@ -130,14 +148,21 @@ class Direction:
                 "stalled": self.stalled}
 
 
-def run(case: str, out: Path, packets: int, window: int, switch_s: float) -> bool:
+def run(case: str, out: Path, packets: int, window: int, switch_s: float, decode_workers: int = 1,
+        buffer_bytes: int = 16 << 20) -> bool:
     started = time.perf_counter()
+    granted = granted_buffer(buffer_bytes)
+    asked, window = window, packets_that_fit(window, granted)
+    if window < asked:
+        print(f"the kernel grants {granted} bytes of socket buffer: {window} packets on their way, "
+              f"not {asked}", file=sys.stderr, flush=True)
     rates = SWITCH if case.startswith("switch") else (int(case[3:]),)
     config = load_link_config(str(ROOT / "configs/default.yaml"), [str(ROOT / o) for o in OVERLAYS])
     profile = build_phy_profile(config)
     in1, out1, air1, in2, out2, air2 = free_ports(6)
     ports = {1: (in1, out1, air1, air2), 2: (in2, out2, air2, air1)}
-    directions = [Direction(1, in1, out2, packets, window), Direction(2, in2, out1, packets, window)]
+    directions = [Direction(1, in1, out2, packets, window),
+                  Direction(2, in2, out1, packets, window)]
     stats: dict[int, dict] = {}
     failures: list[str] = []
     workers: dict[int, ProcessNodeWorker] = {}
@@ -161,11 +186,13 @@ def run(case: str, out: Path, packets: int, window: int, switch_s: float) -> boo
                                 seed_range=node_options.SEED_RANGES[node], ingress_port=ingress,
                                 egress=("127.0.0.1", egress), la_spec="fixed", burst_events=True,
                                 v6_tx=profile.v6_tx, robust_mcs=config.la.robust_mcs)
-                workers[node] = ProcessNodeWorker(profile, spec, listener, decode_workers=1)
+                workers[node] = ProcessNodeWorker(profile, spec, listener,
+                                                  decode_workers=decode_workers)
                 workers[node].start()
             for node, (_, _, listen, peer) in ports.items():
                 workers[node].attach_from(
-                    UdpDuplexFactory(host="127.0.0.1", tx_port=peer, rx_port=listen))
+                    UdpDuplexFactory(host="127.0.0.1", tx_port=peer, rx_port=listen,
+                                     receive_buffer_bytes=buffer_bytes))
             threads = [threading.Thread(target=d.run, daemon=True) for d in directions]
             for thread in threads:
                 thread.start()
@@ -199,6 +226,7 @@ def run(case: str, out: Path, packets: int, window: int, switch_s: float) -> boo
                     bursts[key] = bursts.get(key, 0) + 1
     result = {
         "case": case, "packets_each_way": packets, "seed": SEED, "switches": switches,
+        "decode_workers": decode_workers, "window": window, "socket_buffer_granted": granted,
         "directions": {f"{d.source}->{3 - d.source}": d.result() for d in directions},
         "data_bursts": dict(sorted(bursts.items())),
         "payload_check_failures": sum(c["decoder"].crc_failures for c in counters.values()),
@@ -225,19 +253,21 @@ def run(case: str, out: Path, packets: int, window: int, switch_s: float) -> boo
 
 
 def report(folder: Path) -> None:
-    print("| case | delivered 1->2 / 2->1 of | wrong | check failures | chunks dropped at the queue "
-          "| datagrams sent - received | data bursts | switches | passed |")
+    print("| case | delivered 1->2 / 2->1 of | wrong | check failures "
+          "| chunks dropped at the queue | datagrams sent - received | data bursts | switches "
+          "| passed |")
     print("|---|---|---:|---:|---|---|---|---:|---|")
     for case in CASES:
         path = folder / f"{case}.json"
         if path.exists():
             r = json.loads(path.read_text())
             ways, samples = (list(r[key].values()) for key in ("directions", "samples_way"))
+            missing = [w["datagrams_sent"] - w["datagrams_received"] for w in samples]
             print(f"| {case} | {ways[0]['delivered']} / {ways[1]['delivered']} of "
                   f"{r['packets_each_way']} | {sum(w['wrong_content'] for w in ways)} "
                   f"| {r['payload_check_failures']} "
                   f"| {' / '.join(str(w['chunks_dropped_overflow']) for w in samples)} "
-                  f"| {' / '.join(str(w['datagrams_sent'] - w['datagrams_received']) for w in samples)} "
+                  f"| {' / '.join(map(str, missing))} "
                   f"| {r['data_bursts']} | {r['switches']} "
                   f"| {'yes' if r['passed'] else 'NO'} |")
 
@@ -252,6 +282,8 @@ def main() -> int:
     one.add_argument("--out", type=Path, required=True)
     one.add_argument("--packets", type=int, default=10_000)
     one.add_argument("--window", type=int, default=24)
+    one.add_argument("--workers", type=int, default=1, help="decode workers of each node")
+    one.add_argument("--buffer-mb", type=int, default=16, help="receive buffer asked of the kernel")
     one.add_argument("--switch-s", type=float, default=0.5)
     table = commands.add_parser("report")
     table.add_argument("folder", type=Path)
@@ -260,7 +292,8 @@ def main() -> int:
         print("\n".join(CASES))
     elif args.command == "run":
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # through run()'s cleanup
-        return 0 if run(args.case, args.out, args.packets, args.window, args.switch_s) else 1
+        return 0 if run(args.case, args.out, args.packets, args.window, args.switch_s, args.workers,
+                        args.buffer_mb << 20) else 1
     else:
         report(args.folder)
     return 0
