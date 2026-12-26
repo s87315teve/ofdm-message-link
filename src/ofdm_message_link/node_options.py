@@ -388,7 +388,9 @@ def build_parser() -> argparse.ArgumentParser:
     la.add_argument("--feedback-reporter-arg", action="append", default=[], metavar="K=V",
                     help="keyword argument for the reporter class, repeatable")
     la.add_argument("--control-mcs-index", type=_mcs_index, default=None, metavar="N",
-                    help="MCS of control-only bursts (default: the profile's, else 8)")
+                    help="MCS of control-only bursts (default: the profile's, else 8); not "
+                         "used with phy.v6.enabled_tx, which takes la.robust_mcs and "
+                         "la.robust_mcs_long")
     la.add_argument("--la-log", default=None, metavar="PATH",
                     help="append every LA decision and feedback report as JSON lines")
 
@@ -537,6 +539,15 @@ def resolve_node(args: argparse.Namespace) -> NodeSetup:
     control_index = (
         duplex.control_mcs_index if args.control_mcs_index is None else args.control_mcs_index
     )
+    if resolved.profile.v6_tx:
+        la = resolved.config.la
+        if args.control_mcs_index not in (None, la.robust_mcs):
+            warnings.append(
+                f"--control-mcs-index {args.control_mcs_index} is not used with "
+                f"phy.v6.enabled_tx: control bursts go at la.robust_mcs ({la.robust_mcs}) "
+                f"or la.robust_mcs_long ({la.robust_mcs_long})"
+            )
+        control_index = la.robust_mcs
     control_entry = mcs_entry(control_index)
     reason = why_not_sendable(control_entry, v6_tx=resolved.profile.v6_tx)
     if reason is not None:

@@ -19,6 +19,7 @@ from ofdm_message_link.la.controller import (
     DecodedControl,
     LinkController,
 )
+from ofdm_message_link.la.control_mode import ControlModeSelector, ControlModeSettings
 from ofdm_message_link.la.olla import OllaLinkAdaptation
 from ofdm_message_link.la.reporter import DefaultReporter
 
@@ -262,6 +263,83 @@ def test_no_robust_copy_needed_when_data_goes_at_a_low_mcs():
     reporter.is_due = True
     ctl.entry_for_next_burst(0.0)
     assert not any(ctl.control_plan(0.05 * i, idle=False).standalone for i in range(10))
+
+
+def _long_range(**settings):
+    """A controller of the new format; (step, controller, ...): one report each way, 0.101 s."""
+
+    ctl, clock, la, reporter, codec, log, events = _controller(
+        control_entry=mcs_entry(24), long_control_entry=mcs_entry(20), v6_tx=True,
+        robust_mcs=24, control_mode=ControlModeSelector(ControlModeSettings(**settings)),
+    )
+    la.mcs = 33
+    reporter.is_due = True
+    seq = itertools.count(1)
+
+    def step(snr, number=None):
+        ctl.entry_for_next_burst(clock.t)
+        plan = ctl.control_plan(clock.t, idle=False)
+        assert plan.standalone  # whatever the data rate, and every time
+        ctl.on_sent(_Burst((0,), ("d",), 33, 1000), clock.t)
+        clock.t += 0.101
+        if snr is not None:
+            number = next(seq) if number is None else number
+            ctl.on_control(_peer_feedback(codec, number, snr=snr, window_s=0.1), CONTEXT)
+        return ctl.control_entry().index
+
+    return step, ctl, la, log
+
+
+def test_the_control_rate_follows_how_the_peer_hears_us():
+    step, ctl, la, log = _long_range()
+    assert [step(15.0) for _ in range(12)] == [20] * 11 + [24]
+    assert ctl.snapshot()["control_mode"] == {
+        "setting": "auto", "mode": "normal", "reason": "good", "peer_hears_us_snr_db": 15.0,
+        "good_reports": 12, "mcs_index": 24,
+    }
+    assert [step(2.0) for _ in range(3)] == [24, 24, 20]  # two weak reports
+    assert ctl.snapshot()["control_mode"]["reason"] == "weak"
+    assert [step(15.0) for _ in range(13)][-1] == 24
+    assert [step(None) for _ in range(7)][-3:] == [24, 20, 20]  # 0.5 s of silence
+    changes = [(r["mode"], r["reason"], r["mcs_index"]) for r in _log_lines(log)
+               if r["event"] == "control_mode"]
+    assert changes == [("long", "start", 20), ("normal", "good", 24), ("long", "weak", 20),
+                       ("normal", "good", 24), ("long", "silent", 20)]
+
+
+def test_an_old_copy_of_a_report_does_not_count_as_another():
+    step, ctl, *_ = _long_range()
+    for _ in range(12):
+        step(15.0)
+    step(2.0, number=100)
+    step(2.0, number=100)
+    assert step(15.0, number=101) == 24
+    step(2.0, number=102)
+    step(2.0, number=103)
+    assert step(15.0, number=104) == 20
+
+
+def test_long_range_data_keep_the_control_bursts_long():
+    step, ctl, la, _ = _long_range()
+    for _ in range(12):
+        step(15.0)
+    la.mcs = 21
+    assert step(15.0) == 20
+    assert ctl.snapshot()["control_mode"]["reason"] == "data"
+
+
+def test_a_pinned_control_mode_stays():
+    for mode, index in (("normal", 24), ("long", 20)):
+        step, ctl, *_ = _long_range(mode=mode)
+        assert {step(snr) for snr in (15.0, None, -3.0, -3.0, 20.0)} == {index}
+        assert ctl.snapshot()["control_mode"]["reason"] == "fixed"
+
+
+def test_without_the_new_format_there_is_no_control_mode():
+    ctl, *_ = _controller()
+    assert ctl.snapshot()["control_mode"] is None
+    with pytest.raises(ValueError, match="go together"):
+        _controller(long_control_entry=mcs_entry(20))
 
 
 def test_idle_wait_follows_the_reporter():

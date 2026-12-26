@@ -92,7 +92,7 @@ def _controller(**options):
 
 
 @pytest.mark.parametrize(
-    ("robust_mcs", "robust"), [(8, {8, 9, 24, 27}), (24, {8, 9, 24, 27})]
+    ("robust_mcs", "robust"), [(8, {8, 9, *range(20, 25), 27}), (24, {8, 9, *range(20, 25), 27})]
 )
 def test_robust_means_few_bits_per_symbol(robust_mcs, robust) -> None:
     controller = _controller(robust_mcs=robust_mcs, v6_tx=True)
@@ -104,8 +104,8 @@ def test_the_operator_may_pick_new_entries_only_when_they_can_be_sent() -> None:
     controller = _controller(v6_tx=True)
     controller.set_fixed(mcs_entry(33))
     assert controller.entry_for_next_burst(0.0).index == 33
-    with pytest.raises(ValueError, match="not supported yet"):
-        controller.set_fixed(mcs_entry(20))
+    controller.set_fixed(mcs_entry(20))
+    assert controller.entry_for_next_burst(0.0).index == 20
     with pytest.raises(ValueError, match="phy.v6.enabled_tx"):
         _controller().set_fixed(mcs_entry(33))
     with pytest.raises(ValueError, match="phy.v6.enabled_tx"):

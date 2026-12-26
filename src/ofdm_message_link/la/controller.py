@@ -11,6 +11,11 @@
 * ``ReceiveObserver`` (ReceiveWorker): feeds preamble SNRs, DATA burst
   reports and receiver health to the reporter.
 
+With a ``control_mode`` (the new air format, SPEC v6.1 section 5) every report goes in
+a control burst of its own, sent at ``control_entry`` or, while the selector says
+``long``, at ``long_control_entry``.  Without one, a report rides on a data burst
+that is robust enough, and control bursts are always at ``control_entry``.
+
 All calls are serialised under one lock, so algorithms and reporters need not
 be thread-safe.  An exception from the algorithm, the reporter, the LA log
 or ``on_event`` never escapes into the transmit or receive thread: it is
@@ -52,6 +57,7 @@ from .api import (
     RxHealth,
     SentBurst,
 )
+from .control_mode import ControlModeSelector
 from .thresholds import rung_at_or_below
 
 # -- WP-B types (link.py / tx_app.py, design section 3.5) -------------------
@@ -207,11 +213,15 @@ class LinkController:
         la_log_background: bool = False,
         robust_mcs: int = 8,
         v6_tx: bool = False,
+        control_mode: ControlModeSelector | None = None,
+        long_control_entry: McsTableEntry | None = None,
     ) -> None:
         if mode not in {"auto", "fixed"}:
             raise ValueError("mode must be 'auto' or 'fixed'")
         if not ladder:
             raise ValueError("the MCS ladder is empty")
+        if (control_mode is None) != (long_control_entry is None):
+            raise ValueError("control_mode and long_control_entry go together")
         self.node_id = int(node_id)
         self.peer_id = int(peer_id)
         # The scrambler seeds this node's transmitter uses
@@ -221,7 +231,10 @@ class LinkController:
         self._la = la
         self._reporter = reporter
         self._ladder = tuple(ladder)
-        self._control_entry = control_entry
+        self._normal_control_entry = self._control_entry = control_entry
+        self._long_control_entry = long_control_entry
+        self._control_mode = control_mode
+        self._control_state: tuple[str, str] | None = None  # last decision
         self._robust_efficiency = (
             ROBUST_RATE_FACTOR * mcs_entry(robust_mcs).spectral_efficiency
         )
@@ -443,50 +456,73 @@ class LinkController:
             return self._fixed_entry
         return self._entry
 
+    def _choose_control_entry(self, now: float, events: list) -> None:
+        """Ask the selector; a change goes to the LA log (``control_mode``)."""
+
+        data_long = self._entry is not None and self._entry.opening == "long"
+        decision = self._control_mode.decide(now, data_long=data_long)
+        self._control_entry = (
+            self._long_control_entry if decision.mode == "long" else self._normal_control_entry
+        )
+        state = (decision.mode, decision.reason)
+        if state != self._control_state:
+            self._control_state = state
+            events.append(("control_mode", {"t": now, **self._control_mode_state()}))
+
+    def _control_mode_state(self) -> dict[str, Any]:
+        return {**self._control_mode.snapshot(), "mcs_index": self._control_entry.index}
+
     def control_plan(self, now: float, *, idle: bool) -> ControlPlan:
         events: list[tuple[str, dict[str, Any]]] = []
         with self._lock:
-            self._report_in_plan = None
-            due = self._guard("reporter_errors", "due", False, self._reporter.due, now)
-            report = (
-                self._guard("reporter_errors", "build", None, self._reporter.build, now)
-                if due
-                else None
-            )
-            if report is None:
-                if idle:
-                    return ControlPlan()
-                payload = self._codec.encode_link_header(
-                    src_node=self.node_id, dst_node=self.peer_id, flags=FLAG_TX_QUEUE_NONEMPTY
-                )
-                return ControlPlan(payloads=(payload,))
-            data_entry = self._entry if self._entry is not None else self._control_entry
-            robust_overdue = (
-                self._last_robust_t is None or now - self._last_robust_t >= ROBUST_FEEDBACK_S
-            )
-            standalone = (
-                not idle and not self._is_robust(data_entry) and robust_overdue
-            )
-            control_only = idle or standalone
-            flags = FLAG_CONTROL_ONLY if control_only else FLAG_TX_QUEUE_NONEMPTY
-            try:
-                payload = self._codec.encode_feedback(
-                    report, src_node=self.node_id, dst_node=self.peer_id, flags=flags
-                )
-            except Exception as error:  # e.g. a custom reporter's TLVs do not fit
-                self._failed("reporter_errors", "encode_feedback", error)
-                return ControlPlan()
-            self._report_in_plan = report.report_seq
-            carrier = self._control_entry if control_only else data_entry
-            if self._is_robust(carrier):
-                self._last_robust_t = now
-            self._counts["feedback_sent"] += 1
-            events.append(
-                ("report", {"t": now, "seq": report.report_seq, "snr_mean_db": report.snr_mean_db,
-                            "preambles": report.preambles, "ok": report.data_ok_total,
-                            "lost": report.data_lost_total, "control_only": control_only})
-            )
+            plan = self._plan_control(now, idle, events)
         self._emit(events)
+        return plan
+
+    def _plan_control(self, now: float, idle: bool, events: list) -> ControlPlan:
+        self._report_in_plan = None
+        if self._control_mode is not None:
+            self._choose_control_entry(now, events)
+        due = self._guard("reporter_errors", "due", False, self._reporter.due, now)
+        report = (
+            self._guard("reporter_errors", "build", None, self._reporter.build, now)
+            if due
+            else None
+        )
+        if report is None:
+            if idle:
+                return ControlPlan()
+            payload = self._codec.encode_link_header(
+                src_node=self.node_id, dst_node=self.peer_id, flags=FLAG_TX_QUEUE_NONEMPTY
+            )
+            return ControlPlan(payloads=(payload,))
+        data_entry = self._entry if self._entry is not None else self._control_entry
+        robust_overdue = (
+            self._last_robust_t is None or now - self._last_robust_t >= ROBUST_FEEDBACK_S
+        )
+        standalone = not idle and (
+            self._control_mode is not None
+            or (not self._is_robust(data_entry) and robust_overdue)
+        )
+        control_only = idle or standalone
+        flags = FLAG_CONTROL_ONLY if control_only else FLAG_TX_QUEUE_NONEMPTY
+        try:
+            payload = self._codec.encode_feedback(
+                report, src_node=self.node_id, dst_node=self.peer_id, flags=flags
+            )
+        except Exception as error:  # e.g. a custom reporter's TLVs do not fit
+            self._failed("reporter_errors", "encode_feedback", error)
+            return ControlPlan()
+        self._report_in_plan = report.report_seq
+        carrier = self._control_entry if control_only else data_entry
+        if self._is_robust(carrier):
+            self._last_robust_t = now
+        self._counts["feedback_sent"] += 1
+        events.append(
+            ("report", {"t": now, "seq": report.report_seq, "snr_mean_db": report.snr_mean_db,
+                        "preambles": report.preambles, "ok": report.data_ok_total,
+                        "lost": report.data_lost_total, "control_only": control_only})
+        )
         return ControlPlan(payloads=(payload,), standalone=standalone)
 
     def control_entry(self) -> McsTableEntry:
@@ -535,6 +571,8 @@ class LinkController:
             )
             if record.control_only:
                 self._counts["control_bursts"] += 1
+            if self._control_mode is not None:
+                self._control_mode.on_sent(now)
             self._guard("la_errors", "on_sent", None, self._la.on_sent, record)
 
     def on_air(self, burst: Any, device_time_s: float,
@@ -594,6 +632,8 @@ class LinkController:
             if decoded.dst_node not in (0, self.node_id):
                 self._counts["control_other_dst"] += 1
                 return ControlVerdict.ACCEPT
+            if self._control_mode is not None:
+                self._control_mode.on_heard(self._clock())
             if decoded.feedback is not None:
                 now = self._clock()
                 report = replace(decoded.feedback, received_t_s=now,
@@ -605,6 +645,8 @@ class LinkController:
                 else:
                     self._last_feedback_t = now
                     self._check_stale(now)
+                    if self._control_mode is not None:
+                        self._control_mode.on_feedback(now, report)
                     if delta.rebaselined is None:
                         self._peer_counts.append((now, delta.ok, delta.lost))
                     elif delta.rebaselined != "first":
@@ -734,6 +776,10 @@ class LinkController:
                 ),
                 "stale": self._stale,
                 "peer_loss_10s": lost / (ok + lost) if ok + lost else None,
+                # How control bursts are sent and why; None without the new format.
+                "control_mode": (
+                    None if self._control_mode is None else self._control_mode_state()
+                ),
                 "algorithm": la_state,
                 "last_error": self._last_error,
                 **self._counts,
