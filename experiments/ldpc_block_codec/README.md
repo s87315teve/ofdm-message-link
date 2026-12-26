@@ -22,6 +22,8 @@ python experiments/ldpc_block_codec/awgn.py report awgn.jsonl
 沒有雜訊時，1128 組裡單獨一份就解得開的：rv 0 全部，rv 3 在 BG1 全部、BG2 到碼率約 0.6，rv 2 到約 0.46（BG2）／0.64（BG1），
 rv 1 到約 0.25／0.48。解不開是因為缺太多系統位元，換任何訊息傳遞解碼器都一樣。
 
+解碼器是 int8，LLR 整體乘錯倍數（雜訊估錯）會變差，`awgn.py run --scale` 量這個。
+
 模組在碼率 ≤ 1/4、塊長 479–951 B 用 BG2 切 2 段。改用 BG1 一段加重複差多少，用 `awgn.py run --base-graph 1` 比，
 只在這裡比，模組的選圖規則沒有這個選項。
 
