@@ -10,7 +10,9 @@
 THIS STARTS NODES (two child processes a case, on ports the system picks).  Cases: ``mcsNN`` sends every
 packet at one rate; ``switch-12-33`` changes both nodes between the old and the new format every
 --switch-s seconds while the packets keep coming.  At most --window packets are on their way in each
-direction, so a case on one core is slow rather than lossy, and any missing packet is the program's.
+direction, so a case on one core is slow rather than lossy.  The samples travel through a socket and a queue
+of 64 chunks at the receiver; with 48 packets on their way the slow rates (8, 24) overran that queue now and
+then, 24 leave room.  ``samples_way`` tells what was lost there: a packet missing without it is the program's.
 Ctrl-C or SIGTERM stops the nodes and leaves no result.
 """
 
@@ -223,16 +225,20 @@ def run(case: str, out: Path, packets: int, window: int, switch_s: float) -> boo
 
 
 def report(folder: Path) -> None:
-    print("| case | delivered 1->2 / 2->1 of | wrong | check failures | data bursts | switches | passed |")
-    print("|---|---|---:|---:|---|---:|---|")
+    print("| case | delivered 1->2 / 2->1 of | wrong | check failures | chunks dropped at the queue "
+          "| datagrams sent - received | data bursts | switches | passed |")
+    print("|---|---|---:|---:|---|---|---|---:|---|")
     for case in CASES:
         path = folder / f"{case}.json"
         if path.exists():
             r = json.loads(path.read_text())
-            ways = list(r["directions"].values())
+            ways, samples = (list(r[key].values()) for key in ("directions", "samples_way"))
             print(f"| {case} | {ways[0]['delivered']} / {ways[1]['delivered']} of "
                   f"{r['packets_each_way']} | {sum(w['wrong_content'] for w in ways)} "
-                  f"| {r['payload_check_failures']} | {r['data_bursts']} | {r['switches']} "
+                  f"| {r['payload_check_failures']} "
+                  f"| {' / '.join(str(w['chunks_dropped_overflow']) for w in samples)} "
+                  f"| {' / '.join(str(w['datagrams_sent'] - w['datagrams_received']) for w in samples)} "
+                  f"| {r['data_bursts']} | {r['switches']} "
                   f"| {'yes' if r['passed'] else 'NO'} |")
 
 
@@ -245,7 +251,7 @@ def main() -> int:
     one.add_argument("case", choices=CASES, metavar="CASE")
     one.add_argument("--out", type=Path, required=True)
     one.add_argument("--packets", type=int, default=10_000)
-    one.add_argument("--window", type=int, default=48)
+    one.add_argument("--window", type=int, default=24)
     one.add_argument("--switch-s", type=float, default=0.5)
     table = commands.add_parser("report")
     table.add_argument("folder", type=Path)
