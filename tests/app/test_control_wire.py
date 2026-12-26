@@ -17,11 +17,15 @@ from ofdm_message_link.control import (
     decode_feedback,
     decode_feedback_lcp,
     decode_lcp,
+    decode_status,
+    decode_status_lcp,
     encode_feedback,
     encode_lcp,
+    encode_status,
     feedback_lcp,
     lcp_version,
     link_header,
+    status_lcp,
 )
 from ofdm_message_link.la.api import (
     FLAG_CLIPPING_SEEN,
@@ -31,6 +35,7 @@ from ofdm_message_link.la.api import (
     counter_delta,
 )
 from ofdm_message_link.link import FRAME_OVERHEAD_BYTES, control_mpdu_length
+from ofdm_message_link.retx import MAX_STATUS_ENTRIES, Status, StatusEntry
 
 
 def _entry(seq, *, mcs=12, snr=17.25, ok=5, lost=0):
@@ -284,3 +289,36 @@ def test_a_session_tlv_of_the_wrong_length_stays_an_extra():
     struct.pack_into(">H", body, 34, len(tlv))
     decoded = decode_feedback(bytes(body) + tlv)
     assert decoded.session_id is None and decoded.extras == ((control.TLV_SESSION_ID, b"\x01\x02"),)
+
+
+STATUS = Status(1000, (StatusEntry(7, 2, frozenset({0, 31})), StatusEntry(1023, 0)))
+
+
+def test_the_status_bits_are_where_the_format_says():
+    # Written out by hand from the layout, not computed with the code under test.
+    body = bytes.fromhex("03e8 02  0807 80000001  03ff 00000000")
+    assert encode_status(STATUS) == body
+    assert decode_status(body) == STATUS
+    # Unused bits and a longer body are ignored.
+    assert decode_status(bytes.fromhex("ffe8 02  f807 80000001  f3ff 00000000  99")) == STATUS
+
+
+def test_a_status_travels_in_an_lcp_and_a_full_one_fits():
+    full = Status(0, tuple(StatusEntry(i, 1, frozenset(range(32))) for i in range(42)))
+    assert len(full.entries) == MAX_STATUS_ENTRIES
+    assert len(encode_status(full)) == control.MAX_BODY_BYTES
+    lcp = decode_lcp(status_lcp(full, src_node=2, dst_node=1))
+    assert lcp.header.pdu_type == PduType.STATUS and lcp.header.src_node == 2
+    assert decode_status_lcp(lcp) == full
+    assert decode_status_lcp(decode_lcp(link_header(1))) is None
+    with pytest.raises(ValueError):
+        encode_status(Status(0, full.entries + full.entries[:1]))
+
+
+def test_a_truncated_or_random_status_never_raises():
+    body = encode_status(STATUS)
+    assert all(decode_status(body[:length]) is None for length in range(len(body)))
+    assert decode_status(None) is None
+    rng = random.Random(3)
+    for _ in range(500):
+        decode_status(rng.randbytes(rng.randrange(256)))

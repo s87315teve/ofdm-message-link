@@ -28,9 +28,15 @@ peer's link adaptation.  All fields are big-endian::
       0x10 SESSION_ID, len 4: u32 drawn at random when the reporter starts,
            so the peer recognises a restart (``FeedbackReport.session_id``)
 
-The receiver of an LCP must never fail on it: :func:`decode_lcp` and
-:func:`decode_feedback` return None for anything they cannot read, and a
-version other than :data:`LCP_VERSION` is ignored.  A body longer than the
+    STATUS body (3 B, then 6 B an entry): which v6 bursts are here (``retx.Status``)
+      0 latest burst number seen u16 (low 10 bits)   2 n_entries u8 (<= 42)
+      3 entries: u16 (bits 0-9 burst number, bits 10-11 state) | blocks u32
+         (bit 31 - i set: block i is here, the order of the SIG2)
+      The unused bits are sent as 0 and ignored.
+
+The receiver of an LCP must never fail on it: :func:`decode_lcp`,
+:func:`decode_feedback` and :func:`decode_status` return None for anything they
+cannot read, and a version other than :data:`LCP_VERSION` is ignored.  A body longer than the
 known layout is accepted and its tail ignored, so a later minor revision can
 append fields.  The counters are cumulative and wrap, so a receiver that
 missed reports differences the ones it got (``la.api.counter_delta``).
@@ -50,6 +56,7 @@ from .la.api import (
     BurstReport,
     FeedbackReport,
 )
+from .retx import MAX_STATUS_ENTRIES, Status, StatusEntry
 
 LCP_MAGIC = 0x4C43
 LCP_VERSION = 1
@@ -75,6 +82,10 @@ _V6_QUALITY = struct.Struct(">Bhh")
 _HEADER = struct.Struct(">HBBBBBB")
 _FEEDBACK = struct.Struct(">HHHHhhhIIHHHHBBBBH")
 _ENTRY = struct.Struct(">HBBBB")
+_STATUS = struct.Struct(">HB")
+_STATUS_ENTRY = struct.Struct(">HI")
+_BURST_ID_MASK = 0x3FF
+_STATUS_BLOCKS = 32
 _SNR_NONE = -0x8000
 _U8_NONE = 0xFF
 _SNR_QDB_MAX = 0xFE  # 63.5 dB; 0xFF means "none"
@@ -82,6 +93,7 @@ _SNR_QDB_MAX = 0xFE  # 63.5 dB; 0xFF means "none"
 assert _HEADER.size == LCP_HEADER_BYTES
 assert _FEEDBACK.size == FEEDBACK_FIXED_BYTES
 assert _ENTRY.size == FEEDBACK_ENTRY_BYTES
+assert _STATUS.size + MAX_STATUS_ENTRIES * _STATUS_ENTRY.size <= MAX_BODY_BYTES
 
 
 class PduType(enum.IntEnum):
@@ -89,7 +101,7 @@ class PduType(enum.IntEnum):
 
     LINK_HEADER = 1
     FEEDBACK = 2
-    STATUS = 3  # reserved for ARQ status reports
+    STATUS = 3
 
 
 PDU_LINK_HEADER = PduType.LINK_HEADER
@@ -438,6 +450,63 @@ def decode_feedback_lcp(lcp: Lcp) -> FeedbackReport | None:
     return decode_feedback(lcp.body, version=lcp.header.version)
 
 
+# -- STATUS body --------------------------------------------------------------
+
+
+def encode_status(status: Status) -> bytes:
+    """Serialize a STATUS body; raises ValueError if it has too many entries."""
+
+    if len(status.entries) > MAX_STATUS_ENTRIES:
+        raise ValueError(
+            f"{len(status.entries)} STATUS entries, the limit is {MAX_STATUS_ENTRIES}"
+        )
+    return _STATUS.pack(status.latest_burst_id & _BURST_ID_MASK, len(status.entries)) + b"".join(
+        _STATUS_ENTRY.pack(
+            (int(entry.state) & 0x3) << 10 | entry.burst_id & _BURST_ID_MASK,
+            sum(1 << (_STATUS_BLOCKS - 1 - block) for block in entry.received),
+        )
+        for entry in status.entries
+    )
+
+
+def decode_status(body: bytes) -> Status | None:
+    """Parse a STATUS body, or return None if it is truncated.  Never raises."""
+
+    try:
+        raw = bytes(body)
+    except (TypeError, ValueError):
+        return None
+    if len(raw) < _STATUS.size:
+        return None
+    latest, n_entries = _STATUS.unpack_from(raw)
+    if len(raw) < _STATUS.size + n_entries * _STATUS_ENTRY.size:
+        return None
+    entries = []
+    for index in range(n_entries):
+        head, blocks = _STATUS_ENTRY.unpack_from(raw, _STATUS.size + index * _STATUS_ENTRY.size)
+        received = frozenset(
+            block for block in range(_STATUS_BLOCKS) if blocks >> (_STATUS_BLOCKS - 1 - block) & 1
+        )
+        entries.append(StatusEntry(head & _BURST_ID_MASK, head >> 10 & 0x3, received))
+    return Status(latest & _BURST_ID_MASK, tuple(entries))
+
+
+def status_lcp(status: Status, src_node: int, dst_node: int = 0, flags: int = 0) -> bytes:
+    """A STATUS LCP carrying ``status``."""
+
+    return encode_lcp(
+        LcpHeader(PduType.STATUS, src_node, dst_node, flags), encode_status(status)
+    )
+
+
+def decode_status_lcp(lcp: Lcp) -> Status | None:
+    """The status in a STATUS LCP, or None for any other or unreadable LCP."""
+
+    if lcp.header.pdu_type != PduType.STATUS:
+        return None
+    return decode_status(lcp.body)
+
+
 __all__ = [
     "CUSTOM_TLV_FIRST",
     "FEEDBACK_ENTRY_BYTES",
@@ -460,9 +529,13 @@ __all__ = [
     "decode_feedback",
     "decode_feedback_lcp",
     "decode_lcp",
+    "decode_status",
+    "decode_status_lcp",
     "encode_feedback",
     "encode_lcp",
+    "encode_status",
     "feedback_lcp",
     "lcp_version",
     "link_header",
+    "status_lcp",
 ]
