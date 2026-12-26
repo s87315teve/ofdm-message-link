@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import time
 
 import numpy as np
 import pytest
 from stream_fixtures import MEASUREMENT, deliver, profile, v5_stream
+from test_v5_link import _Bridge, _RecordingSink, _wait_for
 
 from ofdm_link.phy.ampdu import pack_blocks, subframe_length, unpack_blocks
 from ofdm_link.phy.mcs_table import mcs_entry
@@ -18,11 +20,16 @@ from ofdm_message_link.burst_events import (
     EventLogWriter,
     read_events,
 )
+from ofdm_message_link.la.api import LaContext, ReporterContext
+from ofdm_message_link.la.controller import LinkController
+from ofdm_message_link.la.fixed import FixedMcs
+from ofdm_message_link.la.reporter import DefaultReporter
 from ofdm_message_link.link import (
     FRAME_OVERHEAD_BYTES,
     MessageReceiver,
     MessageTransmitter,
 )
+from ofdm_message_link.tx_app import TransmitWorker
 
 NEW_FORMAT = "configs/profiles/new_format_tx.yaml"
 LIMITS = AggregationLimits(max_burst_airtime_s=4e-3)
@@ -200,3 +207,49 @@ def test_events_describe_new_bursts_and_leave_old_lines_alone(v6, tmp_path) -> N
     }
     assert new["sinr_db"] == pytest.approx(new["snr_db"], abs=3.0)
     json.dumps(new)
+
+
+def test_a_node_switches_formats_while_packets_keep_coming(v6) -> None:
+    """The transmit worker with a node's controller as in node_engine, in this process."""
+
+    sender = MessageTransmitter(v6, mcs_entry=mcs_entry(12), seed_range=(1, 63))
+    context = LaContext((mcs_entry(12), mcs_entry(33)), {12: 14.0, 33: 13.0}, 12,
+                        float(v6.sample_rate), 1, v6_tx=True)
+    controller = LinkController(
+        node_id=1, peer_id=2, la=FixedMcs(context),
+        reporter=DefaultReporter(ReporterContext(1, 2)), ladder=context.ladder,
+        control_entry=mcs_entry(24), sample_rate=float(v6.sample_rate),
+        robust_mcs=24, v6_tx=True,
+    )
+    bridge, sink = _Bridge(), _RecordingSink()
+    worker = TransmitWorker(sender, bridge, aggregation=LIMITS, policy=controller)
+    rng = np.random.default_rng(4)
+    messages = [number.to_bytes(4, "big") + rng.bytes(int(rng.integers(0, 1500)))
+                for number in range(240)]
+    worker.start()
+    try:
+        worker.attach(sink)
+        for number, message in enumerate(messages):
+            if number % 30 == 0:
+                controller.set_fixed(mcs_entry((12, 33)[number // 30 % 2]))
+            assert worker.submit("test", message)
+            time.sleep(0.001)
+        assert _wait_for(
+            lambda: sum(r.message_count for r in bridge.sent.values) == len(messages)
+        ), bridge.failed.values
+    finally:
+        worker.stop()
+    assert bridge.failed.values == [] and worker.policy_errors == 0
+    assert {record.mcs_index for record in bridge.sent.values if not record.control_only} == {
+        12, 33}
+    quiet = np.zeros(300, dtype=np.complex64)
+    stream = np.concatenate([part for burst in sink.bursts for part in (quiet, burst)] + [quiet])
+    scale = 0.7 / float(np.max(np.abs(stream)))
+    noise = rng.normal(scale=0.003, size=(stream.size, 2)) @ [1.0, 1j]
+    receiver = MessageReceiver(v6)
+    received = [*receiver.feed((scale * stream + noise).astype(np.complex64)),
+                *receiver.flush(20.0)]
+    receiver.close()
+    assert [item.message.payload for item in received] == messages
+    stats = receiver.stats
+    assert stats.sequence_gaps == 0 and stats.psdus_fcs_failed == 0
