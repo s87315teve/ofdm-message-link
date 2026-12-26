@@ -21,5 +21,6 @@ python burst_loss.py report results/loss                                # 另外
 `batch.py` 可以隨時停（Ctrl-C，或對它送 SIGTERM）：先把進行中的幾份停掉（會起 node 的先停 node）再結束。同一行指令再下一次，只跑還沒有結果的；進行中被停的那幾份重頭跑。沒過的也算有結果，要重跑就刪掉它的 JSON。`--` 後面的選項（例如 `--bursts`）不寫在檔名裡，換選項要換資料夾。
 
 - `two_nodes_udp.py` 每個方向最多 24 個封包在途（`--window`）。原本是 48，MCS 8、24 會偶爾塞滿模擬傳輸收端的 64 格佇列而掉包，和空中格式無關。結果裡的 `samples_way` 記下傳輸自己丟了多少；那裡沒丟卻少了封包，才是程式的問題。兩端的計數不同時讀，差幾個 datagram 是正常的。
+  `--workers N` 是每個 node 的 decode worker 數（預設 1）。4 個 worker 搶 4 核時，模擬傳輸 2 MB 的 socket 緩衝會滿而掉包，所以現在要 16 MB（`--buffer-mb`）；`net.core.rmem_max` 不夠時不必改系統，程式會自己減少在途的封包，並把實際的數目寫進結果的 `window`、`socket_buffer_granted`。
 - 90 個 burst 夠看出門檻差約 1 dB。「MCS 33 在高 SNR 的遺失不到 MCS 12 的一半」要看千分之幾的遺失，`kmh20-33v12` 與 `kmh40-33v12` 用 `--bursts 1000`（約 12 分鐘）。
 - 60 s 沒有誤判證明不了「一天不到一次」，所以 `false_header.py` 另外由標頭嘗試次數與 CRC 算出每天的預期值與上限。
