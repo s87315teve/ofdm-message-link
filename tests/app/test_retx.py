@@ -197,13 +197,22 @@ def test_a_busy_peer_need_not_be_too_late_every_time() -> None:
         assert step < 5 or sender.peer_busy_until > now
 
 
-def test_a_peer_that_is_quick_now_and_then_is_not_busy() -> None:
+@pytest.mark.parametrize("long_range, took, quick", [
+    (False, 0.050, True),
+    (False, 0.099, True),  # half a lifetime, though the shortest timeout is 70 ms
+    (False, 0.101, False),
+    (True, 0.109, True),  # the shortest timeout, which is longer here
+    (True, 0.111, False),
+])
+def test_a_peer_that_is_quick_now_and_then_is_not_busy(long_range, took, quick) -> None:
     sender = _sender()
+    sender.long_range = long_range
     for step in range(0, 40, 2):
-        for number, at, took in ((step, step, 0.050), (step + 1, step + 0.03, 0.170)):
+        for number, at, answer in ((step, step, took), (step + 1, step + 0.03, 0.170)):
             sender.on_sent(number, at)
-            sender.on_status(Status(number), at + took)
-            assert sender.peer_busy_until < step
+            sender.on_status(Status(number), at + answer)
+            busy = sender.peer_busy_until > at + answer
+            assert busy != quick
     assert sender.snapshot()["timeout_ms"] == 200.0
 
 
@@ -216,22 +225,36 @@ def test_a_pause_is_soon_forgotten() -> None:
     assert sender.snapshot()["timeout_ms"] < 200.0
 
 
-def test_with_a_busy_peer_a_status_goes_alone_once_in_two_lifetimes() -> None:
+def test_an_answer_counts_as_300_ms_at_most() -> None:
+    def timeout_after(took: float) -> float:
+        """The timeout when one STATUS took so long and eight usual ones came since."""
+
+        sender = _sender()
+        now = _answered(sender, 0, 0.0, 0.045)
+        now = _answered(sender, 30, now, took, count=1)
+        _answered(sender, 31, now, 0.045, count=8)
+        return sender.snapshot()["timeout_ms"]
+
+    assert timeout_after(0.2) < timeout_after(0.3) == timeout_after(1.0) < 200.0
+
+
+def test_with_a_busy_peer_a_status_goes_alone_once_in_a_lifetime() -> None:
     receiver = RetxReceiver(RetxSettings())
     receiver.peer_busy_until = 5.0
     _take(receiver, 0.0, 0, _good(0))
     assert receiver.status_due_at() == pytest.approx(0.002)  # after a pause: at once
     receiver.on_status_sent(receiver.pending_status(0.002), 0.002)
     _take(receiver, 0.010, 1, _good(1))
-    assert receiver.status_due_at() == pytest.approx(0.402)
+    assert receiver.status_due_at() == pytest.approx(0.202)
     assert receiver.pending_status(0.011).latest_burst_id == 1  # it may ride at any time
     receiver.on_status_sent(receiver.pending_status(0.011), 0.011)
-    _take(receiver, 0.020, 2, _good(2))
-    assert receiver.status_due_at() == pytest.approx(0.411)
-    receiver.peer_busy_until = 0.300  # what waits does not wait longer than that
-    assert receiver.status_due_at() == pytest.approx(0.300)
-    receiver.peer_busy_until = 0.0
-    assert receiver.status_due_at() == pytest.approx(0.022)
+    _take(receiver, 0.012, 2, _good(2))
+    assert receiver.status_due_at() == pytest.approx(0.211)
+    receiver.peer_busy_until = 0.100  # what waits does not wait longer than that
+    assert receiver.status_due_at() == pytest.approx(0.100)
+    for over in (0.015, 0.0):  # but as long as with any peer
+        receiver.peer_busy_until = over
+        assert receiver.status_due_at() == pytest.approx(0.021)
 
 
 def test_a_block_that_timed_out_waits_twice_as_long() -> None:
@@ -972,6 +995,30 @@ def test_a_few_packets_back_and_forth_keep_their_timeout(paused, old_control) ->
 
 
 @pytest.mark.parametrize("old_control", [False, True])
+def test_after_a_pause_a_packet_each_way_now_and_then_is_answered_at_once(old_control) -> None:
+    """If STATUS had to be further apart than the packets, many would wait for a report to ride
+    on, and the two ends would go on taking each other for busy."""
+
+    def offers(index, step):
+        return step % 230 == 0
+
+    link = _Link(_no_loss, old_control=old_control)
+    link.run(3.02, offers=offers)  # the STATUS for the packets sent at 2.99 are on their way
+    link.pause = (link.now, link.now + 1.0)
+    link.run(1.1, offers=offers)
+    assert all(end.sender.peer_busy_until > link.now for end in link.ends)
+    link.run(10.0, offers=offers)
+    before = link.now
+    for _ in range(50):
+        link.run(0.1, offers=offers)
+        for end in link.ends:
+            assert end.sender.peer_busy_until < link.now
+            assert end.sender.snapshot()["timeout_ms"] == 70.0
+    assert not [at for end in link.ends for at, _ in end.resent if at > before]
+    link.finish()
+
+
+@pytest.mark.parametrize("old_control", [False, True])
 def test_a_receiver_too_slow_gets_few_status_where_none_can_ride(old_control) -> None:
     link = _Link(_no_loss, old_control=old_control)
 
@@ -985,7 +1032,7 @@ def test_a_receiver_too_slow_gets_few_status_where_none_can_ride(old_control) ->
     link.run(2.0, offers=offers)
     seen = len(alone)
     link.run(4.0, offers=offers)
-    assert len(alone) - seen <= 11  # one in 0.4 s, however long it lasts
+    assert len(alone) - seen <= 21  # one in 0.2 s, however long it lasts
     link.takes_s[1] = 0.0
     link.run(2.0, offers=offers)
     assert len(alone) - seen > 50

@@ -723,9 +723,9 @@ def test_a_node_whose_answers_come_late_sends_few_status_for_a_second(v6) -> Non
         return wait
 
     waits = [status_goes_after(at, number) for number, at in enumerate(
-        (3.01, 3.02, 3.43, 4.05, 4.07, 4.09))]
-    # At once after a pause; then 0.4 s after the one before; from 4.0 s on as usual.
-    assert waits == pytest.approx([0.002, 0.392, 0.382, 0.002, 0.002, 0.002], abs=1e-3)
+        (3.01, 3.02, 3.23, 4.05, 4.07, 4.09))]
+    # At once after a pause; then 0.2 s after the one before; from 4.0 s on as usual.
+    assert waits == pytest.approx([0.002, 0.192, 0.182, 0.002, 0.002, 0.002], abs=1e-3)
     node.receiver.close()
 
 

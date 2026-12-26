@@ -32,11 +32,15 @@ STATUS really take (:meth:`RetxSender._timeout_s`): a peer too busy to decode in
 would otherwise get everything three times, and be busier still.  Once the timeout reaches
 ``lifetime_s`` nothing would be sent again in time.  If then no STATUS at all was quick for a
 ``lifetime_s``, the peer has a queue that never empties, and STATUS that go alone would only
-add to it: they are 2 ``lifetime_s`` apart then (``peer_busy_until``).  The timeout alone does
-not tell: it is as long when some STATUS are quick and some had to wait for a burst to ride
-on, because the *other* end holds its own back; two ends that each took that for a busy peer
-would keep each other there.  The verdict lapses a second after the last STATUS that bears it
-out, whatever comes or does not come then: it cannot outlast the traffic it was made from.
+add to it: they are a ``lifetime_s`` apart then (``peer_busy_until``).  Not longer: were that
+more than the time between two packets of a sparse exchange, STATUS would wait for a report to
+ride on and come late, at both ends, and each would go on taking the other for busy.
+
+The timeout alone does not tell: it is as long when some STATUS are quick and some had to wait
+for a burst to ride on, because the *other* end holds its own back; two ends that each took
+that for a busy peer would keep each other there.  The verdict lapses a second after the last
+STATUS that bears it out, whatever comes or does not come then: it cannot outlast the traffic
+it was made from.
 
 Missing bursts alone do not call for a STATUS, only with reliable traffic in the last
 ``lifetime_s``.  A STATUS whose block failed looks like any other loss, so on a bad
@@ -874,7 +878,7 @@ class RetxReceiver:
 
         last = self._last_status_at
         usual = last + (STATUS_INTERVAL_LONG_S if self.long_range else STATUS_INTERVAL_S)
-        return max(usual, min(last + 2 * self._settings.lifetime_s, self.peer_busy_until))
+        return max(usual, min(last + self._settings.lifetime_s, self.peer_busy_until))
 
     def _want_status(self, at: float) -> None:
         self._due_at = at if self._due_at is None else min(self._due_at, at)
