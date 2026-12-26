@@ -22,6 +22,8 @@ symbols on either side.  The window counts data symbols only: it runs across
 midambles without using them.  At the ends of the payload it is cut, down to 9
 symbols, and not moved inwards.  Only a payload with fewer pilots than that in
 the window (up to 8 data symbols) fills up with the noise the opening measured.
+Where the windows of a payload differ no more than chance makes them, they are
+drawn towards their mean: steady noise is averaged over the whole payload.
 
 **DC.**  A receiver's DC offset is not removed here.  With a frequency offset
 corrected it is a tone between the null and carrier +-1.  30 dB below the signal
@@ -197,7 +199,13 @@ def _windowed_noise(
     energy = np.convolve(error, window)[inside]
     carriers = freedom * np.convolve(np.ones(error.size), window)[inside]
     borrowed = np.maximum(_MIN_NOISE_CARRIERS - carriers, 0.0)
-    return (energy + borrowed * opening_noise) / (carriers + borrowed)
+    noise = (energy + borrowed * opening_noise) / (carriers + borrowed)
+    # Noise that stays the same makes the windows differ by this much, and only this much.
+    mean = np.mean(noise)
+    chance = mean**2 * np.mean(1.0 / (carriers + borrowed))
+    spread = np.mean((noise - mean) ** 2)
+    kept = 1.0 - chance / spread if spread > chance else 0.0
+    return mean + kept * (noise - mean)
 
 
 def spectra(samples: ArrayLike, layout: PayloadLayout) -> NDArray[np.complex64]:

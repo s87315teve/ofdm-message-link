@@ -216,11 +216,21 @@ def test_noise_that_rises_within_a_segment_weakens_the_symbols_it_hits():
 def test_the_noise_window_is_cut_at_the_ends_and_filled_up_in_short_payloads():
     error = np.arange(1.0, 31.0)
     noise = _windowed_noise(error, 8.0, 1e6)
-    assert noise[0] == pytest.approx(np.mean(error[:9]) / 8)
-    assert noise[15] == pytest.approx(np.mean(error[7:24]) / 8)
-    assert noise[-1] == pytest.approx(np.mean(error[-9:]) / 8)
+    # Drawn a little towards the mean, a few percent for a ramp this steep.
+    assert noise[0] == pytest.approx(np.mean(error[:9]) / 8, rel=0.1)
+    assert noise[15] == pytest.approx(np.mean(error[7:24]) / 8, rel=0.01)
+    assert noise[-1] == pytest.approx(np.mean(error[-9:]) / 8, rel=0.05)
     # Two symbols are 16 of the 64 carriers wanted: the opening's noise stands for the other 48.
     assert _windowed_noise(np.array([8.0, 8.0]), 8.0, 2.0) == pytest.approx([1.75, 1.75])
+
+
+def test_steady_noise_is_averaged_over_the_payload():
+    error = 0.5 * np.random.default_rng(5).chisquare(16, 350)  # 8 pilots, variance 1
+    alone = np.convolve(error, np.ones(17), "valid") / (17 * 8)
+    noise = _windowed_noise(error, 8.0, 1e6)
+    assert np.std(noise) < 0.5 * np.std(alone)
+    assert np.mean(noise) == pytest.approx(1.0, rel=0.05)
+    assert not np.any(_windowed_noise(np.zeros(20), 8.0, 0.0))
 
 
 def test_known_cells_add_up_across_parts_of_a_burst():
