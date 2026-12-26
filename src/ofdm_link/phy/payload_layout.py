@@ -33,9 +33,9 @@ DATA_COLUMNS = np.setdiff1d(np.arange(ACTIVE_CARRIERS.size), PILOT_COLUMNS)
 DATA_CARRIER_COUNT = DATA_COLUMNS.size
 PILOT_BASE = np.array([1, 1, 1, -1, -1, 1, 1, 1], dtype=np.float32)
 PILOT_POLARITY = np.array(_PILOT_POLARITY_V1, dtype=np.float32)
-#: c_init of the midamble's Gold sequence.  PROVISIONAL: to be replaced by the
-#: lowest peak-to-average one that experiments/v6_payload/pick_midamble.py finds.
-MIDAMBLE_GOLD_INIT = 1
+#: c_init of the midamble's Gold sequence, part of the air format: of 1 .. 2**18 the
+#: one with the lowest peak-to-average ratio, 5.1 dB (experiments/v6_payload/pick_midamble.py).
+MIDAMBLE_GOLD_INIT = 120359
 
 for _table in (ACTIVE_CARRIERS, PILOT_CARRIERS, PILOT_COLUMNS, DATA_COLUMNS, PILOT_BASE, PILOT_POLARITY):
     _table.setflags(write=False)

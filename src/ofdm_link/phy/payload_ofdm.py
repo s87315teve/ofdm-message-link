@@ -21,8 +21,9 @@ of the pilots after equalization, so it holds what the channel estimate got
 wrong as well.
 
 **DC.**  A receiver's DC offset is not removed here.  With a frequency offset
-corrected it is a tone between the null and carrier +-1; whoever holds the raw
-samples can subtract their mean, before the correction.
+corrected it is a tone between the null and carrier +-1.  30 dB below the signal
+it costs 64QAM 0.07 dB and the others nothing (experiments/v6_payload); the B210s
+measured below -70 dB.
 """
 
 from __future__ import annotations

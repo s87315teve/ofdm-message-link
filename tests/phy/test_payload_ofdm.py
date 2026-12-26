@@ -30,6 +30,8 @@ from ofdm_link.phy.payload_ofdm import (
 from ofdm_link.phy.soft import soft_demap_symbols
 from ofdm_link.radio.simulation import SimulationChannelConfig, apply_simulation_channel
 
+# The midamble's 208 bits, carrier -52 first, I before Q: fixed, part of the air format.
+MIDAMBLE_BITS = "2b3a5fa508521c9f4ca171a5dee2e3f3c890dff32f5dd9e6d4d6"
 BACKOFF = 3  # samples every FFT window starts early, as in the v5 receiver
 TAPS = np.array([0.82 + 0.13j, 0, 0.21 - 0.17j, 0, 0.08j])
 TAPS = TAPS / np.linalg.norm(TAPS)
@@ -100,6 +102,7 @@ def test_known_values():
         x2[n + 31] = (x2[n + 3] + x2[n + 2] + x2[n + 1] + x2[n]) % 2
     expected = (x1 + x2)[1600 : 1600 + 208] % 2
     assert np.array_equal(gold_sequence(MIDAMBLE_GOLD_INIT, 208), expected)
+    assert np.packbits(expected).tobytes().hex() == MIDAMBLE_BITS
     assert np.allclose(midamble().real * np.sqrt(2), 1 - 2 * expected[0::2])
     assert np.allclose(midamble().imag * np.sqrt(2), 1 - 2 * expected[1::2])
     base = np.array([1, 1, 1, -1, -1, 1, 1, 1])
