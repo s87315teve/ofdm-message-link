@@ -179,6 +179,8 @@ def snr_at_loss(rows: list[dict], target: float) -> float | None:
 
 
 def report(folder: Path) -> None:
+    """Where the lowest SNR already loses less than 10 %, the threshold is only known to be below it: <=."""
+
     print("| case | new: dB at 10 % loss | old: dB at 10 % loss | new - old | loss at 32 dB, new / old |")
     print("|---|---:|---:|---:|---|")
     for case in CASES:
@@ -188,8 +190,11 @@ def report(folder: Path) -> None:
         r = json.loads(path.read_text())
         new, old = (r["formats"][str(r[key])]["rows"] for key in ("new", "old"))
         a, b = snr_at_loss(new, 0.1), snr_at_loss(old, 0.1)
-        gain = "-" if a is None or b is None else f"{a - b:+.1f}"
-        print(f"| {case} | {'-' if a is None else f'{a:.1f}'} | {'-' if b is None else f'{b:.1f}'} "
+        below = [rows[0]["loss"] <= 0.1 for rows in (new, old)]
+        gain = "-" if a is None or b is None or any(below) else f"{a - b:+.1f}"
+        shown = ["-" if value is None else f"{'<= ' * low}{value:.1f}"
+                 for value, low in zip((a, b), below, strict=True)]
+        print(f"| {case} | {shown[0]} | {shown[1]} "
               f"| {gain} | {new[-1]['loss']:.4f} / {old[-1]['loss']:.4f} |")
 
 
