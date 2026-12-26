@@ -476,7 +476,7 @@ sequence 因此保持連續，舊版 `rx_app` 不會看到假的 gap，只把 CO
 | 33 | n_entries | u8 | ≤ 16 |
 | 34 | tlv_length | u16 | entries 後面 TLV 的 bytes |
 | 36 | entries | 6 B 各一 | seq_first u16、mcs u8（`0xFF` = 無）、snr u8（0.25 dB 一階，0–63.5 dB 飽和；`0xFF` = 無）、ok u8、lost u8（飽和在 255）；只留最近的 16 個 |
-| … | TLVs | | type u8、len u8、value。0x10 SESSION_ID：len 4、u32，reporter 啟動時隨機抽，encode 時永遠放第一個；peer 的 session id 改變時 TX 立即重設基準。0x80 以下保留給這個 codec，0x80–0xFF 給自訂 reporter；不認得的 TLV 放進 `extras`。0x11 V6_QUALITY：len 5，時間窗內 peer 的新格式 burst：截波的比例 u8（1/200 一階）、整個 burst 的 SNR 中位數與第 10 百分位各 i16（0.01 dB）；沒收到新格式的 burst 就不放。舊版把它放進 `extras`，不受影響 |
+| … | TLVs | | type u8、len u8、value。0x10 SESSION_ID：len 4、u32，reporter 啟動時隨機抽，encode 時永遠放第一個；peer 的 session id 改變時 TX 立即重設基準。0x80 以下保留給這個 codec，0x80–0xFF 給自訂 reporter；不認得的 TLV 放進 `extras`。0x11 V6_QUALITY：len 5，時間窗內 peer 的新格式 burst：截波的比例 u8（1/200 一階）、整個 burst 的 SNR 中位數與第 10 百分位各 i16（0.01 dB）；沒收到新格式的 burst、或自訂 reporter 的 TLV 已經占滿時就不放。舊版把它放進 `extras`，不受影響 |
 
 - 計數器是累計值，所以掉了幾份 feedback 也不會遺失資訊：TX 把收到的兩份相減。
 - 解碼端遇到任何格式錯誤都回傳 `None`，不會丟例外；body 比已知的長時，多出的部分被忽略。

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 from la_fakes import TABLE, context, report
@@ -25,8 +27,6 @@ def _ladder(table=MIXED):
 
 
 def _context(**changes):
-    from dataclasses import replace
-
     return replace(context(thresholds=MIXED, ladder=_ladder()), v6_tx=True, **changes)
 
 
@@ -130,3 +130,8 @@ def test_the_report_summarises_new_bursts_and_is_unchanged_without_them() -> Non
     assert got.clipped_share == pytest.approx(0.25)
     assert [entry.first_sequence for entry in got.bursts] == [10, 10, 10]
     assert reporter.build(0.3).sinr_median_db is None
+
+    # A custom reporter that fills the body keeps its TLVs; the summary gives way.
+    full = replace(sent, bursts=(), extras=((0x80, bytes(255 - 36 - 6 - 2)),))
+    got = decode_feedback(encode_feedback(full))
+    assert got.extras == full.extras and got.sinr_median_db is None
