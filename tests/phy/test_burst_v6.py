@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
+from ofdm_link.phy import burst_v6
 from ofdm_link.phy.burst import BurstConfig, BurstDecodeError
 from ofdm_link.phy.burst_v5 import encode_burst_v5
 from ofdm_link.phy.burst_v6 import DecodedBlocksBurst, encode_burst_v6, read_v6_header
@@ -117,6 +120,25 @@ def test_a_phase_jump_in_the_long_training_symbols_costs_nothing(count: int, mon
     (received,) = StreamingBurstDecoder().feed(stream)
     assert received.blocks == (None,) * count
     assert received.diagnostics.acquisition.normalized_cfo > 0.09
+
+
+def test_the_better_of_the_two_receptions_is_kept(monkeypatch) -> None:
+    """The first one is right, but its pilots are made to report an offset that is not there."""
+
+    receive_payload = burst_v6._receive_payload
+    seen = []
+
+    def misled(*args):
+        payload = receive_payload(*args)
+        seen.append(payload.sinr_data_db)
+        return replace(payload, residual_cfo=0.05 / 64) if len(seen) == 1 else payload
+
+    monkeypatch.setattr(burst_v6, "_receive_payload", misled)
+    blocks, burst = _burst(46, count=6, block_bytes=943)
+    (received,) = StreamingBurstDecoder().feed(_channel(_padded(burst), 26.0))
+    assert len(seen) == 2 and seen[1] < seen[0] - 5.0
+    assert received.blocks == blocks
+    assert received.diagnostics.acquisition.normalized_cfo == pytest.approx(0.05, abs=0.002)
 
 
 @pytest.mark.parametrize(("mcs", "snr_db"), [(24, 6.0), (36, 14.0), (46, 26.0)])

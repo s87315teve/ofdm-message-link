@@ -801,12 +801,20 @@ class _BurstContext:
 
 @dataclass(slots=True)
 class _OpenGap:
-    """Sequences skipped before the burst at ``at``; ``missing`` of them have not come."""
+    """``size`` sequences from ``first`` on, skipped before the burst at ``at``.
+
+    ``came`` are those that came after all, as offsets from ``first``: one that comes
+    twice is one.
+    """
 
     at: int
     first: int
     size: int
-    missing: int
+    came: set[int] = field(default_factory=set)
+
+    @property
+    def missing(self) -> int:
+        return self.size - len(self.came)
 
 
 @dataclass
@@ -851,8 +859,9 @@ class _SequenceTracker:
             behind = (self.last - sequence) % _SEQUENCE_MODULUS
             if 0 < behind <= (self.max_gap or _SEQUENCE_MODULUS // 2):
                 for gap in self._open:
-                    if (sequence - gap.first) % _SEQUENCE_MODULUS < gap.size:
-                        gap.missing -= 1
+                    offset = (sequence - gap.first) % _SEQUENCE_MODULUS
+                    if offset < gap.size:
+                        gap.came.add(offset)
                 return
         forward = (sequence - self.last) % _SEQUENCE_MODULUS
         if self.max_gap is not None and forward > self.max_gap:
@@ -877,7 +886,7 @@ class _SequenceTracker:
                 self.missing += size
             else:
                 first = (self.last + 1) % _SEQUENCE_MODULUS
-                self._open.append(_OpenGap(open_at, first, size, size))
+                self._open.append(_OpenGap(open_at, first, size))
         self.last = sequence
 
     def is_open(self, at: int | None) -> bool:

@@ -228,7 +228,8 @@ def decode_v6_payload(
     received = values[acquisition.stf_start : end]
     try:
         payload = _receive_payload(values, acquisition, settings, opening, plan.layout)
-        if payload.cfo_share > _CFO_SHARE:
+        # The long preamble measures the offset over its whole length: no jump gets it that wrong.
+        if payload.cfo_share > _CFO_SHARE and opening.kind == SHORT_OPENING.kind:
             acquisition, opening, payload = _receive_again(
                 values, acquisition, settings, opening, payload, plan.layout
             )
@@ -290,7 +291,8 @@ def _receive_again(
     node's own signal comes on or goes off between them (``payload_ofdm``, hit symbols),
     that is up to 0.07 subcarriers wrong.  The pilots follow the phase from symbol to
     symbol, but nothing takes out the leakage between carriers, which leaves an SINR of
-    11-15 dB: too little for the higher 64QAM rates, whatever the SNR.
+    11-15 dB: too little for the higher 64QAM rates, whatever the SNR.  Of the two
+    receptions the one with the better SINR is kept.
     """
 
     corrected = replace(
@@ -302,7 +304,13 @@ def _receive_again(
         return acquisition, opening, payload
     if again.body != opening.body:
         return acquisition, opening, payload
-    return corrected, again, _receive_payload(values, corrected, settings, again, layout)
+    second = _receive_payload(values, corrected, settings, again, layout)
+    if (
+        _joined(again.header_cells, second.known).sinr_db
+        <= _joined(opening.header_cells, payload.known).sinr_db
+    ):
+        return acquisition, opening, payload
+    return corrected, again, second
 
 
 def _joined(first: KnownCells, second: KnownCells) -> KnownCells:
