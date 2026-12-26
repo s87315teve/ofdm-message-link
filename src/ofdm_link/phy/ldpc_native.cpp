@@ -1,9 +1,11 @@
-// 5G NR LDPC for one code block at a time (TS 38.212): CRC attachment, LDPC
-// encoding, rate matching with bit interleaving, and the way back to bytes.
+// 5G NR LDPC for one transport block at a time (TS 38.212): CRC attachment,
+// segmentation into code blocks, LDPC encoding, rate matching with bit
+// interleaving, and the way back to bytes.
 // The LDPC encoder, the layered min-sum decoder and the CRC are OCUDU's
 // (third_party/ocudu); rate matching and interleaving are here.  The GIL is
 // released while computing, and each thread has its own encoder and decoder.
-// Which base graph and lifting size to use is decided in block_codec.py.
+// Base graph, segment count and lifting size are decided in block_codec.py.
+// "Block" is the caller's block (NR: transport block), "segment" a code block.
 
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
@@ -71,11 +73,13 @@ private:
     Py_buffer view_{};
 };
 
-// Sizes of one code block, in bits, with the names of TS 38.212 5.2.2 and 5.3.2.
+// Sizes in bits, with the names of TS 38.212 5.2.2 and 5.3.2.  All segments of a block are alike.
 struct Code {
     int block_bytes;
-    int crc_bits;
-    int k_info;   // K': block and CRC
+    int block_crc_bits;
+    int segments;
+    int segment_payload;  // the segment's share of the block and its CRC
+    int k_info;   // K': what a segment carries, with its own CRC24B when there are several
     int graph;    // 1 or 2
     int z;        // lifting size
     int k;        // K: K' and filler
@@ -85,9 +89,9 @@ struct Code {
     int filler_end;
 };
 
-Code make_code(int block_bytes, int graph, int z) {
-    if (block_bytes < 1 || (graph != 1 && graph != 2)) {
-        throw std::runtime_error("block_bytes must be positive and base_graph 1 or 2");
+Code make_code(int block_bytes, int graph, int segments, int z) {
+    if (block_bytes < 1 || (graph != 1 && graph != 2) || segments < 1) {
+        throw std::runtime_error("block_bytes, base_graph or segments out of range");
     }
     if (std::none_of(ocudu::ldpc::all_lifting_sizes.begin(), ocudu::ldpc::all_lifting_sizes.end(),
                      [z](auto size) { return static_cast<int>(size) == z; })) {
@@ -95,8 +99,14 @@ Code make_code(int block_bytes, int graph, int z) {
     }
     Code c{};
     c.block_bytes = block_bytes;
-    c.crc_bits = 8 * block_bytes > 3824 ? 24 : 16;
-    c.k_info = 8 * block_bytes + c.crc_bits;
+    c.block_crc_bits = 8 * block_bytes > 3824 ? 24 : 16;
+    c.segments = segments;
+    const int block_bits = 8 * block_bytes + c.block_crc_bits;
+    if (block_bits % segments != 0) {
+        throw std::runtime_error("the block does not divide into equal segments");
+    }
+    c.segment_payload = block_bits / segments;
+    c.k_info = c.segment_payload + (segments > 1 ? 24 : 0);
     c.graph = graph;
     c.z = z;
     c.k = (graph == 1 ? 22 : 10) * z;
@@ -134,6 +144,7 @@ struct Codec {
     std::unique_ptr<ocudu::ldpc_encoder> encoder = std::make_unique<ocudu::ldpc_encoder_neon>();
     std::unique_ptr<ocudu::ldpc_decoder> decoder = ocudu::create_ldpc_decoder_neon(false, false);
 #endif
+    std::vector<uint8_t> block;  // block and its CRC, one spare byte
     std::vector<uint8_t> message;
     std::vector<uint8_t> selected;
     std::vector<float> received;
@@ -146,13 +157,57 @@ Codec& thread_codec() {
     return codec;
 }
 
-// Both tables are built together, once: OCUDU keeps them in a map that is not thread safe.
-ocudu::crc_calculator& crc_of(const Code& c) {
-    static struct Calculators {
-        ocudu::crc_calculator_lut_impl crc16{ocudu::crc_generator_poly::CRC16};
-        ocudu::crc_calculator_lut_impl crc24a{ocudu::crc_generator_poly::CRC24A};
-    } calculators;
-    return c.crc_bits == 24 ? calculators.crc24a : calculators.crc16;
+// The tables are built together, once: OCUDU keeps them in a map that is not thread safe.
+struct Calculators {
+    ocudu::crc_calculator_lut_impl crc16{ocudu::crc_generator_poly::CRC16};
+    ocudu::crc_calculator_lut_impl crc24a{ocudu::crc_generator_poly::CRC24A};
+    ocudu::crc_calculator_lut_impl crc24b{ocudu::crc_generator_poly::CRC24B};
+};
+
+Calculators& calculators() {
+    static Calculators all;
+    return all;
+}
+
+ocudu::crc_calculator& block_crc(const Code& c) {
+    return c.block_crc_bits == 24 ? calculators().crc24a : calculators().crc16;
+}
+
+// The check that ends the decoding of a segment: its own CRC24B, or the block's when it is alone.
+ocudu::crc_calculator& segment_crc(const Code& c) {
+    return c.segments > 1 ? calculators().crc24b : block_crc(c);
+}
+
+// Bits [first, first + count) of source, MSB first, to the start of out; the rest of out's last byte is
+// zero.  Reads one byte past the last bit.
+void copy_bits_out(const uint8_t* source, int first, int count, uint8_t* out) {
+    source += first / 8;
+    const int shift = first % 8;
+    const int bytes = (count + 7) / 8;
+    for (int i = 0; i < bytes; ++i) {
+        out[i] = static_cast<uint8_t>((source[i] << shift) | (source[i + 1] >> (8 - shift)));
+    }
+    if (count % 8 != 0) out[bytes - 1] &= static_cast<uint8_t>(0xFF << (8 - count % 8));
+}
+
+// The first count bits of source into out from bit first on; out must be zero there.  Writes one byte
+// past the last bit.
+void copy_bits_in(const uint8_t* source, int count, uint8_t* out, int first) {
+    out += first / 8;
+    const int shift = first % 8;
+    const int bytes = (count + 7) / 8;
+    for (int i = 0; i < bytes; ++i) {
+        unsigned value = source[i];
+        if (i == bytes - 1 && count % 8 != 0) value &= 0xFFU << (8 - count % 8);
+        out[i] |= static_cast<uint8_t>(value >> shift);
+        out[i + 1] |= static_cast<uint8_t>(value << (8 - shift));
+    }
+}
+
+// E_r of 5.4.2.1 for one layer: whole symbols, the first segments one symbol shorter when uneven.
+int segment_output_bits(const Code& c, int qm, int e, int segment) {
+    const int symbols = e / qm;
+    return qm * (symbols / c.segments + (segment >= c.segments - symbols % c.segments ? 1 : 0));
 }
 
 template <typename Configuration>
@@ -171,15 +226,17 @@ bit_buffer message_bits(std::vector<uint8_t>& message, const Code& c) {
         .first(static_cast<unsigned>(c.k));
 }
 
-void encode_block(const Code& c, const uint8_t* block, int qm, int e, int rv, uint8_t* out) {
+void encode_segment(const Code& c, int segment, int qm, int e, int rv, uint8_t* out) {
     Codec& codec = thread_codec();
-    const bit_buffer message = message_bits(codec.message, c);
-    std::memcpy(codec.message.data(), block, static_cast<size_t>(c.block_bytes));
-    const unsigned crc = crc_of(c).calculate_byte(
-        span<const uint8_t>(block, static_cast<size_t>(c.block_bytes)));
-    for (int i = 0; i < c.crc_bits / 8; ++i) {
-        codec.message[static_cast<size_t>(c.block_bytes + i)] =
-            static_cast<uint8_t>(crc >> (c.crc_bits - 8 * (i + 1)));
+    bit_buffer message = message_bits(codec.message, c);
+    copy_bits_out(codec.block.data(), segment * c.segment_payload, c.segment_payload,
+                  codec.message.data());
+    if (c.segments > 1) {
+        const auto payload = static_cast<unsigned>(c.segment_payload);
+        const unsigned crc = calculators().crc24b.calculate(message.first(payload));
+        for (unsigned i = 0; i < 3; ++i) {
+            message.insert((crc >> (16 - 8 * i)) & 0xFFU, payload + 8 * i, 8);
+        }
     }
     const ocudu::ldpc_encoder_buffer& codeword = codec.encoder->encode(
         message, configuration_of<ocudu::ldpc_encoder::configuration>(c));
@@ -196,8 +253,25 @@ void encode_block(const Code& c, const uint8_t* block, int qm, int e, int rv, ui
     }
 }
 
-// e received LLRs -> the n soft values of the circular buffer (0 = nothing received, and filler).
-void recover_block(const Code& c, const float* llrs, int qm, int e, int rv, int8_t* soft) {
+void encode_block(const Code& c, const uint8_t* block, int qm, int e, int rv, uint8_t* out) {
+    std::vector<uint8_t>& with_crc = thread_codec().block;
+    const size_t bytes = static_cast<size_t>(c.block_bytes);
+    with_crc.assign(bytes + 4, 0);
+    std::memcpy(with_crc.data(), block, bytes);
+    const unsigned crc = block_crc(c).calculate_byte(span<const uint8_t>(block, bytes));
+    for (int i = 0; i < c.block_crc_bits / 8; ++i) {
+        with_crc[bytes + static_cast<size_t>(i)] =
+            static_cast<uint8_t>(crc >> (c.block_crc_bits - 8 * (i + 1)));
+    }
+    for (int segment = 0; segment < c.segments; ++segment) {
+        const int bits = segment_output_bits(c, qm, e, segment);
+        encode_segment(c, segment, qm, bits, rv, out);
+        out += bits;
+    }
+}
+
+// e received LLRs -> the n soft values of a segment's circular buffer (0 = nothing received, and filler).
+void recover_segment(const Code& c, const float* llrs, int qm, int e, int rv, int8_t* soft) {
     Codec& codec = thread_codec();
     codec.received.resize(static_cast<size_t>(e));
     float* received = codec.received.data();
@@ -219,9 +293,17 @@ void recover_block(const Code& c, const float* llrs, int qm, int e, int rv, int8
     }
 }
 
-// Soft values -> block bytes; the number of iterations when the CRC holds, nothing when it fails.
-std::optional<unsigned> decode_block(const Code& c, const int8_t* soft, int max_iterations,
-                                     uint8_t* block) {
+void recover_block(const Code& c, const float* llrs, int qm, int e, int rv, int8_t* soft) {
+    for (int segment = 0; segment < c.segments; ++segment) {
+        const int bits = segment_output_bits(c, qm, e, segment);
+        recover_segment(c, llrs, qm, bits, rv, soft + segment * c.n);
+        llrs += bits;
+    }
+}
+
+// Soft values -> the bits of a segment in codec.message; the number of iterations when its CRC holds,
+// nothing when it fails.
+std::optional<unsigned> decode_segment(const Code& c, const int8_t* soft, int max_iterations) {
     Codec& codec = thread_codec();
     codec.soft.resize(static_cast<size_t>(c.n));
     for (int i = 0; i < c.n; ++i) codec.soft[static_cast<size_t>(i)] = soft[i];
@@ -229,13 +311,39 @@ std::optional<unsigned> decode_block(const Code& c, const int8_t* soft, int max_
               Llr::infinity());
     auto configuration = configuration_of<ocudu::ldpc_decoder::configuration>(c);
     configuration.nof_filler_bits = static_cast<unsigned>(c.k - c.k_info);
-    configuration.nof_crc_bits = static_cast<unsigned>(c.crc_bits);
+    configuration.nof_crc_bits = static_cast<unsigned>(c.segments > 1 ? 24 : c.block_crc_bits);
     configuration.max_iterations = static_cast<unsigned>(max_iterations);
     bit_buffer message = message_bits(codec.message, c);
-    const auto iterations = codec.decoder->decode(
-        message, span<const Llr>(codec.soft.data(), codec.soft.size()), &crc_of(c), configuration);
-    std::memcpy(block, codec.message.data(), static_cast<size_t>(c.block_bytes));
-    return iterations;
+    return codec.decoder->decode(message, span<const Llr>(codec.soft.data(), codec.soft.size()),
+                                 &segment_crc(c), configuration);
+}
+
+struct Decoded {
+    bool ok;
+    int iterations;  // of the slowest segment
+};
+
+// Soft values of all segments -> block bytes.  ok: every segment's CRC and the block's hold.
+Decoded decode_block(const Code& c, const int8_t* soft, int max_iterations, uint8_t* block) {
+    Codec& codec = thread_codec();
+    const size_t bytes = static_cast<size_t>(c.block_bytes);
+    codec.block.assign(bytes + 5, 0);
+    Decoded result{true, 0};
+    for (int segment = 0; segment < c.segments; ++segment) {
+        const auto iterations = decode_segment(c, soft + segment * c.n, max_iterations);
+        result.ok = result.ok && iterations.has_value();
+        result.iterations = std::max(
+            result.iterations, iterations ? static_cast<int>(*iterations) : max_iterations);
+        copy_bits_in(codec.message.data(), c.segment_payload, codec.block.data(),
+                     segment * c.segment_payload);
+    }
+    if (c.segments > 1) {
+        const size_t with_crc = bytes + static_cast<size_t>(c.block_crc_bits / 8);
+        result.ok = result.ok && block_crc(c).calculate_byte(
+            span<const uint8_t>(codec.block.data(), with_crc)) == 0;
+    }
+    std::memcpy(block, codec.block.data(), bytes);
+    return result;
 }
 
 // The transmitted bits of each block, checked against what the caller handed over in total.
@@ -272,18 +380,18 @@ PyObject* raise(const std::exception& error) {
     return nullptr;
 }
 
-// encode(blocks, block_bytes, base_graph, lifting_size, bits_per_symbol, output_bits, rv)
+// encode(blocks, block_bytes, base_graph, segments, lifting_size, bits_per_symbol, output_bits, rv)
 //   -> one byte per bit, the blocks one after another
 PyObject* native_encode(PyObject*, PyObject* args) {
     PyObject* blocks_object = nullptr;
     PyObject* output_bits_object = nullptr;
-    int block_bytes = 0, graph = 0, z = 0, qm = 0, rv = 0;
-    if (!PyArg_ParseTuple(args, "OiiiiOi", &blocks_object, &block_bytes, &graph, &z, &qm,
-                          &output_bits_object, &rv)) {
+    int block_bytes = 0, graph = 0, segments = 0, z = 0, qm = 0, rv = 0;
+    if (!PyArg_ParseTuple(args, "OiiiiiOi", &blocks_object, &block_bytes, &graph, &segments, &z,
+                          &qm, &output_bits_object, &rv)) {
         return nullptr;
     }
     try {
-        const Code code = make_code(block_bytes, graph, z);
+        const Code code = make_code(block_bytes, graph, segments, z);
         const std::vector<int> output_bits = read_output_bits(output_bits_object, qm, rv, 0);
         Buffer blocks(blocks_object, "blocks");
         if (blocks.size<uint8_t>() != output_bits.size() * static_cast<size_t>(block_bytes)) {
@@ -308,47 +416,47 @@ PyObject* native_encode(PyObject*, PyObject* args) {
     }
 }
 
-// decode(llrs, block_bytes, base_graph, lifting_size, bits_per_symbol, output_bits, rv,
+// decode(llrs, block_bytes, base_graph, segments, lifting_size, bits_per_symbol, output_bits, rv,
 //        max_iterations) -> [(ok, bytes, iterations, soft values)] for each block
 PyObject* native_decode(PyObject*, PyObject* args) {
     PyObject* llrs_object = nullptr;
     PyObject* output_bits_object = nullptr;
-    int block_bytes = 0, graph = 0, z = 0, qm = 0, rv = 0, max_iterations = 0;
-    if (!PyArg_ParseTuple(args, "OiiiiOii", &llrs_object, &block_bytes, &graph, &z, &qm,
-                          &output_bits_object, &rv, &max_iterations)) {
+    int block_bytes = 0, graph = 0, segments = 0, z = 0, qm = 0, rv = 0, max_iterations = 0;
+    if (!PyArg_ParseTuple(args, "OiiiiiOii", &llrs_object, &block_bytes, &graph, &segments, &z,
+                          &qm, &output_bits_object, &rv, &max_iterations)) {
         return nullptr;
     }
     try {
-        const Code code = make_code(block_bytes, graph, z);
+        const Code code = make_code(block_bytes, graph, segments, z);
         check_iterations(max_iterations);
         Buffer llrs(llrs_object, "llrs");
         if (llrs.size<float>() == 0) throw std::runtime_error("llrs is empty");
         const std::vector<int> output_bits =
             read_output_bits(output_bits_object, qm, rv, llrs.size<float>());
         const size_t count = output_bits.size();
-        const size_t n = static_cast<size_t>(code.n);
+        const size_t n = static_cast<size_t>(code.segments * code.n);
         std::vector<uint8_t> blocks(count * static_cast<size_t>(block_bytes));
         std::vector<int8_t> soft(count * n);
-        std::vector<std::optional<unsigned>> iterations(count);
+        std::vector<Decoded> decoded(count);
         {
             AllowThreads unlocked;
             const float* received = llrs.data<float>();
             for (size_t b = 0; b < count; ++b) {
                 recover_block(code, received, qm, output_bits[b], rv, &soft[b * n]);
-                iterations[b] = decode_block(code, &soft[b * n], max_iterations,
-                                             &blocks[b * static_cast<size_t>(block_bytes)]);
+                decoded[b] = decode_block(code, &soft[b * n], max_iterations,
+                                          &blocks[b * static_cast<size_t>(block_bytes)]);
                 received += output_bits[b];
             }
         }
         PyObject* results = PyList_New(static_cast<Py_ssize_t>(count));
         if (results == nullptr) return nullptr;
         for (size_t b = 0; b < count; ++b) {
-            const bool ok = iterations[b].has_value();
+            const bool ok = decoded[b].ok;
             PyObject* result = Py_BuildValue(
                 "(NNiN)", PyBool_FromLong(ok),
                 to_bytes(&blocks[b * static_cast<size_t>(block_bytes)],
                          static_cast<size_t>(block_bytes)),
-                ok ? static_cast<int>(*iterations[b]) : max_iterations,
+                decoded[b].iterations,
                 ok ? Py_NewRef(Py_None)
                    : to_bytes(reinterpret_cast<const uint8_t*>(&soft[b * n]), n));
             if (result == nullptr) {
@@ -363,31 +471,30 @@ PyObject* native_decode(PyObject*, PyObject* args) {
     }
 }
 
-// decode_soft(soft values, block_bytes, base_graph, lifting_size, max_iterations)
+// decode_soft(soft values, block_bytes, base_graph, segments, lifting_size, max_iterations)
 //   -> (ok, bytes, iterations)
 PyObject* native_decode_soft(PyObject*, PyObject* args) {
     PyObject* soft_object = nullptr;
-    int block_bytes = 0, graph = 0, z = 0, max_iterations = 0;
-    if (!PyArg_ParseTuple(args, "Oiiii", &soft_object, &block_bytes, &graph, &z,
+    int block_bytes = 0, graph = 0, segments = 0, z = 0, max_iterations = 0;
+    if (!PyArg_ParseTuple(args, "Oiiiii", &soft_object, &block_bytes, &graph, &segments, &z,
                           &max_iterations)) {
         return nullptr;
     }
     try {
-        const Code code = make_code(block_bytes, graph, z);
+        const Code code = make_code(block_bytes, graph, segments, z);
         check_iterations(max_iterations);
         Buffer soft(soft_object, "soft values");
-        if (soft.size<int8_t>() != static_cast<size_t>(code.n)) {
+        if (soft.size<int8_t>() != static_cast<size_t>(code.segments * code.n)) {
             throw std::runtime_error("the soft values belong to another block size or base graph");
         }
         std::vector<uint8_t> block(static_cast<size_t>(block_bytes));
-        std::optional<unsigned> iterations;
+        Decoded decoded{};
         {
             AllowThreads unlocked;
-            iterations = decode_block(code, soft.data<int8_t>(), max_iterations, block.data());
+            decoded = decode_block(code, soft.data<int8_t>(), max_iterations, block.data());
         }
-        return Py_BuildValue("(NNi)", PyBool_FromLong(iterations.has_value()),
-                             to_bytes(block.data(), block.size()),
-                             iterations ? static_cast<int>(*iterations) : max_iterations);
+        return Py_BuildValue("(NNi)", PyBool_FromLong(decoded.ok),
+                             to_bytes(block.data(), block.size()), decoded.iterations);
     } catch (const std::exception& error) {
         return raise(error);
     }
@@ -403,7 +510,7 @@ PyMethodDef methods[] = {
 PyModuleDef module = {
     PyModuleDef_HEAD_INIT,
     "_ldpc_native",
-    "5G NR LDPC code blocks (TS 38.212) on OCUDU's encoder and decoder.",
+    "5G NR LDPC transport blocks (TS 38.212) on OCUDU's encoder and decoder.",
     -1,
     methods,
     nullptr,

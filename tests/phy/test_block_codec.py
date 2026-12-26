@@ -49,7 +49,7 @@ def random_blocks(plan: BlockCodePlan, seed: int = 0) -> list[bytes]:
 
 
 def awgn_llrs(bits: np.ndarray, snr_db: float, seed: int) -> np.ndarray:
-    """LLRs of BPSK-like bits at ``snr_db`` per bit; exact, natural log."""
+    """Exact LLRs, natural log, of QPSK bits at ``snr_db`` = Es/N0 per symbol."""
 
     sigma = 10 ** (-snr_db / 20)
     received = 1.0 - 2.0 * bits + np.random.default_rng(seed).normal(0.0, sigma, bits.size)
@@ -73,8 +73,8 @@ def test_clean_vectors_decode_at_every_size_rate_and_rv() -> None:
         rv = int(row["rv"])
         bits = CODEC.encode([block], plan, rv)
         (result,) = CODEC.decode(8.0 - 16.0 * bits, plan, rv)
-        # rv 1 and 2 at high rates miss too many systematic bits to decode alone, in any receiver.
-        if rv in (0, 3) or result.ok:
+        # At high rates the other rv miss too many systematic bits to decode alone.
+        if rv == 0 or plan.output_bits[0] >= 3 * plan.total_info_bits or result.ok:
             assert (result.ok, result.data, result.llr) == (True, block, None), row
 
 
@@ -87,19 +87,42 @@ def test_clean_vectors_decode_at_every_size_rate_and_rv() -> None:
         (478, 679, 2),  # 3824 bits, 679/1024 = 0.663
         (478, 772, 1),
         (479, 308, 1),
-        (479, 120, 1),  # NR: graph 2 in two code blocks
+        (479, 251, 2),  # 251/1024 = 0.245: two segments
+        (951, 120, 2),
+        (952, 120, 1),  # NR would take three segments of graph 2
+        (1053, 251, 1),
     ],
 )
 def test_base_graph_follows_the_specification(block_bytes: int, rate: int, graph: int) -> None:
     assert select_base_graph(block_bytes, rate / 1024) == graph
 
 
-def test_crc_and_lifting_size_follow_the_specification() -> None:
+@pytest.mark.parametrize(
+    ("block_bytes", "graph", "crc_bits", "segments", "info_bits", "lifting_size", "soft_values"),
+    [
+        (478, 2, 16, 1, 3840, 384, 19_200),
+        (479, 2, 24, 2, 1952, 208, 20_800),
+        (943, 2, 24, 2, 3808, 384, 38_400),
+        (951, 2, 24, 2, 3840, 384, 38_400),
+        (900, 1, 24, 1, 7224, 352, 23_232),
+        (952, 1, 24, 1, 7640, 352, 23_232),
+        (1053, 1, 24, 1, 8448, 384, 25_344),
+    ],
+)
+def test_segments_and_sizes_follow_the_specification(
+    block_bytes: int,
+    graph: int,
+    crc_bits: int,
+    segments: int,
+    info_bits: int,
+    lifting_size: int,
+    soft_values: int,
+) -> None:
+    plan = BlockCodePlan(block_bytes, graph, 2, (2,))
+    assert (plan.crc_bits, plan.segments, plan.info_bits) == (crc_bits, segments, info_bits)
+    assert (plan.lifting_size, plan.soft_value_count) == (lifting_size, soft_values)
+    assert plan.total_info_bits == segments * info_bits
     assert len(LIFTING_SIZES) == 51
-    plan = BlockCodePlan.for_rate(900, 308 / 1024, 2, (24_000,))
-    assert (plan.crc_bits, plan.base_graph, plan.lifting_size) == (24, 1, 352)
-    assert BlockCodePlan(478, 2, 2, (2,)).crc_bits == 16
-    assert BlockCodePlan(1053, 1, 2, (2,)).lifting_size == 384
 
 
 def test_blocks_of_a_burst_are_independent() -> None:
@@ -113,6 +136,34 @@ def test_blocks_of_a_burst_are_independent() -> None:
     assert [result.ok for result in results] == [True, False, True]
     assert (results[0].data, results[2].data) == (blocks[0], blocks[2])
     assert results[1].llr is not None and not results[1].llr.any()
+
+
+def test_a_block_of_two_segments_fails_as_one_and_keeps_the_soft_values_of_both() -> None:
+    # 943 bytes at 251/1024: 15,539 symbols, so the first segment gets 7,769 and the second 7,770.
+    plan = BlockCodePlan.for_rate(943, 251 / 1024, 2, (31_078,) * 2)
+    blocks = random_blocks(plan)
+    llrs = 8.0 - 16.0 * CODEC.encode(blocks, plan)
+    llrs[31_078 : 31_078 + 15_538] = 0.0  # the first segment of the second block
+
+    whole, damaged = CODEC.decode(llrs, plan)
+
+    assert (whole.ok, whole.data, whole.llr) == (True, blocks[0], None)
+    assert not damaged.ok and damaged.iterations == CODEC.max_iterations
+    first, second = damaged.llr.reshape(2, -1)
+    assert not first.any() and second.any()
+    assert damaged.data[473:] == blocks[1][473:]  # what the second segment carries
+
+
+def test_segments_of_different_blocks_do_not_make_a_block() -> None:
+    # Each half passes its CRC24B; only the CRC24A over both can tell.
+    plan = BlockCodePlan.for_rate(943, 251 / 1024, 2, (31_104,))
+    one, other = (CODEC.encode(random_blocks(plan, seed), plan) for seed in (1, 2))
+    mixed = np.concatenate((one[:15_552], other[15_552:]))
+
+    (result,) = CODEC.decode(8.0 - 16.0 * mixed, plan)
+
+    assert not result.ok and result.iterations < CODEC.max_iterations
+    assert result.llr is not None
 
 
 def test_a_wrong_block_is_a_result_not_an_error() -> None:
@@ -149,14 +200,21 @@ def test_repeated_bits_add_up() -> None:
     assert np.abs(result.llr).max() > round(0.4 / SOFT_VALUE_STEP)
 
 
+# Alone these need about 1.3 dB and -2.7 dB; two receptions gain 3 dB. Each is 2 dB short.
+@pytest.mark.parametrize(
+    ("block_bytes", "rate", "snr_db"), [(900, 526, -0.7), (943, 251, -4.7), (900, 251, -4.7)]
+)
 @pytest.mark.parametrize("second_rv", [0, 2])
-def test_two_receptions_that_fail_alone_decode_together(second_rv: int) -> None:
-    plan = BlockCodePlan.for_rate(900, 526 / 1024, 2, (14_064,))
+def test_two_receptions_that_fail_alone_decode_together(
+    block_bytes: int, rate: int, snr_db: float, second_rv: int
+) -> None:
+    probe = BlockCodePlan.for_rate(block_bytes, rate / 1024, 2, (2,))
+    symbols = -(-probe.total_info_bits * 1024 // (rate * 2))
+    plan = BlockCodePlan.for_rate(block_bytes, rate / 1024, 2, (2 * symbols,))
     (block,) = blocks = random_blocks(plan)
-    # The 1 % threshold of this rate is near 1.5 dB per symbol, -1.5 dB per bit.
-    (first,) = CODEC.decode(awgn_llrs(CODEC.encode(blocks, plan), -3.5, seed=1), plan)
+    (first,) = CODEC.decode(awgn_llrs(CODEC.encode(blocks, plan), snr_db, seed=1), plan)
     second_bits = CODEC.encode(blocks, plan, second_rv)
-    (second,) = CODEC.decode(awgn_llrs(second_bits, -3.5, seed=2), plan, second_rv)
+    (second,) = CODEC.decode(awgn_llrs(second_bits, snr_db, seed=2), plan, second_rv)
     assert not first.ok and not second.ok
 
     together = CODEC.decode_soft(CODEC.combine(first.llr, second.llr), plan)
@@ -164,13 +222,15 @@ def test_two_receptions_that_fail_alone_decode_together(second_rv: int) -> None:
     assert (together.ok, together.data) == (True, block)
 
 
-def test_receptions_at_another_rate_and_modulation_combine() -> None:
-    first_plan = BlockCodePlan.for_rate(300, 658 / 1024, 4, (3760,))
-    graph = first_plan.base_graph
-    second_plan = BlockCodePlan.for_rate(300, 308 / 1024, 2, (8000,), base_graph=graph)
+def test_a_retransmission_at_a_low_rate_keeps_the_base_graph_and_combines() -> None:
+    # First 16QAM 490/1024 (graph 1), then QPSK 120/1024, which would take graph 2 by itself.
+    first_plan = BlockCodePlan.for_rate(943, 490 / 1024, 4, (15_744,))
+    second_plan = BlockCodePlan.for_rate(943, 120 / 1024, 2, (64_512,), base_graph=1)
+    assert (first_plan.base_graph, select_base_graph(943, 120 / 1024)) == (1, 2)
+    assert first_plan.soft_value_count == second_plan.soft_value_count
     blocks = random_blocks(first_plan)
-    (first,) = CODEC.decode(awgn_llrs(CODEC.encode(blocks, first_plan), -3.0, seed=1), first_plan)
-    llrs = awgn_llrs(CODEC.encode(blocks, second_plan), -6.5, seed=2)
+    (first,) = CODEC.decode(awgn_llrs(CODEC.encode(blocks, first_plan), -1.5, seed=1), first_plan)
+    llrs = awgn_llrs(CODEC.encode(blocks, second_plan), -7.5, seed=2)
     (second,) = CODEC.decode(llrs, second_plan)
     assert not first.ok and not second.ok
 
@@ -192,7 +252,7 @@ def test_one_codec_is_safe_in_several_threads() -> None:
     def round_trip(job: int) -> bool:
         plan = plans[job % len(plans)]
         blocks = random_blocks(plan, job)
-        results = CODEC.decode(awgn_llrs(CODEC.encode(blocks, plan), 3.0, job), plan)
+        results = CODEC.decode(awgn_llrs(CODEC.encode(blocks, plan), 6.0, job), plan)
         return [result.data for result in results] == blocks
 
     with ThreadPoolExecutor(4) as pool:
@@ -204,7 +264,7 @@ def test_what_cannot_be_encoded_is_an_error() -> None:
     with pytest.raises(BlockCodecError):
         BlockCodePlan(1054, 1, 2, (200,))
     with pytest.raises(BlockCodecError):
-        BlockCodePlan(479, 2, 2, (200,))
+        BlockCodePlan(952, 2, 2, (200,))
     with pytest.raises(BlockCodecError):
         BlockCodePlan(10, 2, 4, (202,))
     with pytest.raises(BlockCodecError):

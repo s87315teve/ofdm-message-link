@@ -17,9 +17,20 @@ _START = {1: (0, 17, 33, 56), 2: (0, 13, 25, 43)}
 
 
 def transmitted_positions(plan, output_bits: int, rv: int) -> np.ndarray:
-    """Circular-buffer position of each transmitted bit, in transmission order."""
+    """Position of each transmitted bit of a block among its soft values, in transmission order."""
 
-    z, n = plan.lifting_size, plan.soft_value_count
+    symbols, n = output_bits // plan.bits_per_symbol, plan.soft_value_count // plan.segments
+    parts = []
+    for segment in range(plan.segments):
+        # E_r (5.4.2.1): the first segments get the rounded-down share of the symbols.
+        rounding = math.floor if segment <= plan.segments - symbols % plan.segments - 1 else math.ceil
+        share = plan.bits_per_symbol * rounding(symbols / plan.segments)
+        parts.append(segment * n + _segment_positions(plan, n, share, rv))
+    return np.concatenate(parts)
+
+
+def _segment_positions(plan, n: int, output_bits: int, rv: int) -> np.ndarray:
+    z = plan.lifting_size
     filler = range(plan.info_bits - 2 * z, (22 if plan.base_graph == 1 else 10) * z - 2 * z)
     # Bit selection (5.4.2.1): from k0 around the buffer, skipping <NULL>.
     order = (_START[plan.base_graph][rv] * z + np.arange(n)) % n

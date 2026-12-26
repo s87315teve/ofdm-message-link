@@ -2,6 +2,7 @@
 """Block error rate of the LDPC block codec on an ideal channel (AWGN, known noise), and the 1 % thresholds.
 
     awgn.py run --out FILE.jsonl                                       every rate, 900 B, the module's decoder
+    awgn.py run --out FILE.jsonl --rates 2:120 --base-graph 1          graph 1 and repetition instead of two segments
     awgn.py run --out FILE.jsonl --rates 2:308,6:873 --copies 2        two receptions of the same bits, combined
     awgn.py run --out FILE.jsonl --rates 2:308 --decoder sionna        the same blocks and noise, Sionna's decoder
     awgn.py report FILE.jsonl ...                                      thresholds
@@ -42,7 +43,7 @@ class Native:
         self.codec, self.plan = BlockCodec(max_iterations=iterations), plan
 
     def failures(self, receptions: list[np.ndarray], blocks: list[bytes]) -> int:
-        """Combining as the link does it: each copy alone, then the sum of the soft values."""
+        """Failed blocks, combining as the link does: each copy alone, then the sum of the soft values."""
 
         failed = 0
         decoded = [self.codec.decode(llrs, self.plan) for llrs in receptions]
@@ -61,7 +62,7 @@ class Sionna:
         import torch
         from sionna.phy.fec.ldpc import LDPC5GEncoder, LDPCBPDecoder
 
-        torch.set_num_threads(2)
+        torch.set_num_threads(1)
         encoder = LDPC5GEncoder(plan.info_bits, 2 * plan.info_bits, bg=f"bg{plan.base_graph}", device="cpu")
         self.torch, self.plan, self.k, self.z = torch, plan, encoder.k_ldpc, encoder.z
         self.decoder = LDPCBPDecoder(encoder.pcm, num_iter=iterations, device="cpu")
@@ -69,12 +70,14 @@ class Sionna:
 
     def failures(self, receptions: list[np.ndarray], blocks: list[bytes]) -> int:
         llrs = np.sum(receptions, axis=0).reshape(len(blocks), -1)
-        full = np.zeros((len(blocks), self.plan.soft_value_count + 2 * self.z), np.float32)
-        for row, received in zip(full, llrs, strict=True):
-            row[2 * self.z :] = np.bincount(self.positions, received, self.plan.soft_value_count)
+        soft = [np.bincount(self.positions, received, self.plan.soft_value_count) for received in llrs]
+        soft = np.reshape(soft, (len(blocks) * self.plan.segments, -1))
+        full = np.hstack((np.zeros((len(soft), 2 * self.z)), soft)).astype(np.float32)
         full[:, self.plan.info_bits : self.k] = 100.0
         bits = self.decoder(self.torch.tensor(-full)).numpy()  # Sionna: positive = bit 1
-        decided = np.packbits(bits[:, : 8 * self.plan.block_bytes].astype(np.uint8), axis=1)
+        carried = self.plan.info_bits - (24 if self.plan.segments > 1 else 0)
+        bits = bits[:, :carried].reshape(len(blocks), -1)[:, : 8 * self.plan.block_bytes]
+        decided = np.packbits(bits.astype(np.uint8), axis=1)
         return sum(row.tobytes() != block for row, block in zip(decided, blocks, strict=True))
 
 
@@ -108,12 +111,13 @@ def run(args) -> None:
             done.setdefault(tuple(point[name] for name in CURVE), {})[point["snr_db"]] = point
     for qm, rate in args.rates:
         probe = BlockCodePlan.for_rate(args.block_bytes, rate / 1024, qm, (qm,), args.base_graph)
-        symbols = DATA_SUBCARRIERS * math.ceil(probe.info_bits * 1024 / (rate * qm * DATA_SUBCARRIERS))
+        symbols = DATA_SUBCARRIERS * math.ceil(
+            probe.total_info_bits * 1024 / (rate * qm * DATA_SUBCARRIERS))
         plan = BlockCodePlan(args.block_bytes, probe.base_graph, qm, (symbols * qm,) * BATCH)
         curve = (qm, rate, args.block_bytes, plan.base_graph, args.copies, args.decoder, args.iterations)
         known = done.get(curve, {})
         decoder = None
-        efficiency = plan.info_bits / symbols
+        efficiency = plan.total_info_bits / symbols
         snr_db = round(10 * math.log10((2**efficiency - 1) / args.copies), 1)
         while True:
             point = known.get(snr_db)

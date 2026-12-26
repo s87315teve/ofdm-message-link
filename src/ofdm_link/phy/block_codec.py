@@ -1,8 +1,9 @@
 """Code blocks of the new air format: 5G NR LDPC (TS 38.212), bytes to coded bits and back.
 
-Every block is one NR transport block with a single code block: CRC16 or
-CRC24A, base graph 1 or 2, LDPC, rate matching from the full circular buffer
-(rv 0-3), bit interleaving.  This module knows nothing about subcarriers,
+Every block is one NR transport block: CRC16 or CRC24A, base graph 1 or 2, LDPC,
+rate matching from the full circular buffer (rv 0-3), bit interleaving.  A block
+too long for base graph 2 is coded as two segments, each with a CRC24B; that stays
+inside this module, callers only see blocks.  It knows nothing about subcarriers,
 headers, MCS numbers or when to retransmit; the caller describes the blocks in
 a :class:`BlockCodePlan`.
 
@@ -14,8 +15,9 @@ Soft information has two forms:
 
 * **LLRs**, one float32 per transmitted bit: ``log(P(0)/P(1))``, natural log,
   *not* normalised per burst.
-* **Soft values**, one int8 per position of the circular buffer, in steps of
-  :data:`SOFT_VALUE_STEP` LLR (0 = nothing received).  They depend only on the
+* **Soft values**, one int8 per position of the circular buffer (of each segment,
+  one after another), in steps of :data:`SOFT_VALUE_STEP` LLR (0 = nothing
+  received).  Their layout depends only on the
   block size and the base graph, so transmissions with another rv, rate or
   modulation add up: :meth:`BlockCodec.combine`.
 """
@@ -30,6 +32,8 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 MAX_BLOCK_BYTES = 1053
+# Two segments of base graph 2, 3840 bits each with their CRCs.
+MAX_GRAPH_2_BLOCK_BYTES = 951
 SOFT_VALUE_STEP = 0.2
 SOFT_VALUE_LIMIT = 120
 
@@ -46,13 +50,14 @@ class BlockCodecError(ValueError):
 def select_base_graph(block_bytes: int, code_rate: float) -> int:
     """Base graph for a first transmission at ``code_rate`` (TS 38.212 6.2.2, 7.2.2).
 
-    NR also takes base graph 2 for longer blocks at rates up to 1/4, but only
-    by cutting them into several code blocks: one block of base graph 2 holds
-    3840 bits with its CRC.  Blocks are never cut here, so those get graph 1.
+    The one difference from NR: at rates up to 1/4 a block of 952 bytes or more
+    would need three segments, and gets one segment of base graph 1 instead.
     """
 
     bits = 8 * block_bytes
-    return 2 if bits <= 292 or (bits <= 3824 and code_rate <= 0.67) else 1
+    if bits <= 292 or (bits <= 3824 and code_rate <= 0.67):
+        return 2
+    return 2 if code_rate <= 0.25 and block_bytes <= MAX_GRAPH_2_BLOCK_BYTES else 1
 
 
 @lru_cache(maxsize=256)
@@ -68,7 +73,7 @@ def _lifting_size(info_bits: int, base_graph: int) -> int:
 class BlockCodePlan:
     """What the codec has to know about the blocks of one burst.  Plain data.
 
-    ``output_bits[r]`` is E, the coded bits transmitted for block ``r``.  A
+    ``output_bits[r]`` is the coded bits transmitted for the whole block ``r``.  A
     retransmission keeps ``block_bytes`` and ``base_graph``; the rest may change.
     """
 
@@ -82,7 +87,7 @@ class BlockCodePlan:
             raise BlockCodecError(f"block_bytes must be 1..{MAX_BLOCK_BYTES}")
         if self.base_graph not in (1, 2):
             raise BlockCodecError("base_graph must be 1 or 2")
-        if self.base_graph == 2 and self.info_bits > 3840:
+        if self.base_graph == 2 and self.block_bytes > MAX_GRAPH_2_BLOCK_BYTES:
             raise BlockCodecError(f"base graph 2 cannot hold a block of {self.block_bytes} bytes")
         if self.bits_per_symbol < 1 or not self.output_bits or any(
             bits < 1 or bits % self.bits_per_symbol for bits in self.output_bits
@@ -105,13 +110,29 @@ class BlockCodePlan:
 
     @property
     def crc_bits(self) -> int:
+        """Length of the block's own CRC."""
+
         return 24 if 8 * self.block_bytes > 3824 else 16
 
     @property
-    def info_bits(self) -> int:
-        """K': the bits of a block and its CRC."""
+    def segments(self) -> int:
+        """C: 2 when the block and its CRC exceed one segment of base graph 2, else 1."""
 
-        return 8 * self.block_bytes + self.crc_bits
+        bits = 8 * self.block_bytes + self.crc_bits
+        return 2 if self.base_graph == 2 and bits > 3840 else 1
+
+    @property
+    def info_bits(self) -> int:
+        """K': the bits a segment carries, with every CRC."""
+
+        bits = 8 * self.block_bytes + self.crc_bits
+        return bits if self.segments == 1 else bits // 2 + 24
+
+    @property
+    def total_info_bits(self) -> int:
+        """B': the bits of a block with every CRC; the number of symbols follows from it."""
+
+        return self.segments * self.info_bits
 
     @property
     def lifting_size(self) -> int:
@@ -119,17 +140,17 @@ class BlockCodePlan:
 
     @property
     def soft_value_count(self) -> int:
-        """N: the length of the circular buffer."""
+        """Soft values of a block: the circular buffers (N each) of all its segments."""
 
-        return (66 if self.base_graph == 1 else 50) * self.lifting_size
+        return self.segments * (66 if self.base_graph == 1 else 50) * self.lifting_size
 
 
 @dataclass(frozen=True, slots=True)
 class BlockResult:
-    """One decoded block.  ``ok`` is its CRC; a failed CRC is a normal result.
+    """One decoded block.  ``ok``: every CRC in it holds; a failed CRC is a normal result.
 
     ``data`` is the decoder's last decision even when it failed.
-    ``iterations`` is the number used, the maximum when the block failed.
+    ``iterations`` is that of the slowest segment; a segment that failed used the maximum.
     ``llr`` is the soft values of a failed block, for combining; None when ok.
     """
 
@@ -195,8 +216,8 @@ class BlockCodec:
         return np.clip(total, -SOFT_VALUE_LIMIT, SOFT_VALUE_LIMIT).astype(np.int8)
 
 
-def _code(plan: BlockCodePlan) -> tuple[int, int, int]:
-    return plan.block_bytes, plan.base_graph, plan.lifting_size
+def _code(plan: BlockCodePlan) -> tuple[int, int, int, int]:
+    return plan.block_bytes, plan.base_graph, plan.segments, plan.lifting_size
 
 
 def _output_bits(plan: BlockCodePlan) -> NDArray[np.int32]:
