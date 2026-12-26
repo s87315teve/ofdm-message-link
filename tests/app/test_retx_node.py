@@ -8,6 +8,7 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+from la_fakes import report as link_report
 from stream_fixtures import MEASUREMENT, profile
 from test_rx_observer import _Bridge as _RxBridge
 from test_rx_observer import _run, _Source
@@ -19,13 +20,20 @@ from ofdm_link.phy.mcs_table import mcs_entry
 from ofdm_message_link import link, retx
 from ofdm_message_link.aggregation import AggregationLimits, block_layouts
 from ofdm_message_link.burst_events import BurstEventRecorder
-from ofdm_message_link.control import decode_lcp, decode_status_lcp, is_status, status_lcp
+from ofdm_message_link.control import (
+    decode_lcp,
+    decode_status_lcp,
+    feedback_lcp,
+    is_status,
+    status_lcp,
+)
 from ofdm_message_link.la.api import LaContext, ReporterContext
 from ofdm_message_link.la.control_mode import ControlModeSelector, ControlModeSettings
 from ofdm_message_link.la.controller import LinkController
 from ofdm_message_link.la.fixed import FixedMcs
 from ofdm_message_link.la.reporter import DefaultReporter
 from ofdm_message_link.link import (
+    ControlContext,
     MessageReceiver,
     MessageTransmitter,
     load_link_config,
@@ -608,6 +616,27 @@ def test_nobody_answers_and_nothing_hangs(pair) -> None:
     sent = len(one.accepted)
     time.sleep(0.2)
     assert len(one.accepted) == sent  # quiet again
+
+
+def test_a_peer_without_retransmission_soon_gets_no_repeats(v6) -> None:
+    one = _Node(1, v6)
+    one.peer = _Node(2, v6, retransmit=False)
+    report = feedback_lcp(link_report(1, 0.0), 2, 1)
+    one.worker.start()
+    one.worker.attach(one)
+    for value in range(12):
+        one.worker.submit("t", b"%d" % value, reliable=True)
+        time.sleep(0.1)
+        one.controller.on_control(report, ControlContext(0.0, 24, None, 0))
+    time.sleep(0.3)
+    one.worker.stop()
+    assert [_ordinary(item) for item in one.peer.got] == [b"%d" % v for v in range(12)]
+    again = [n for n, burst in enumerate(one.reported) if burst.is_retransmission]
+    counts = one.retx.snapshot()["tx"]
+    assert counts["peer_silent"] == 1 and counts["buffered_bursts"] == 0
+    assert 8 <= len(again) <= 14 and again[-1] < len(one.reported) - 3
+    for node in (one, one.peer):
+        node.receiver.close()
 
 
 @pytest.mark.parametrize("control_mode", ["normal", "long"])

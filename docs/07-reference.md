@@ -1112,6 +1112,8 @@ datagram 會重送，其他的和以前一樣：不重送，也不等。
 - **重送的 burst** 有自己的 `burst_id`，SIG 後面多一個 SIG2（短開頭 240 samples、遠距 1440），寫明是哪個 burst 的哪幾塊、第幾次。
   塊的內容一個 byte 都不變，MCS 不高於第一次，也不高於當時的 data。
 - **統計只看第一次傳送**：`sequence_gaps`、`missing_bursts`、`bursts_decoded`、給 link adaptation 的 `BurstReport` 都不含重送。
+- **對方沒開**（或一直聽不到這端）時，等逾時的重送會自己停：上次收到 STATUS 之後，有 8 個 burst 等不到消息，再收到對方 3 份 link
+  回報卻沒有 STATUS，就不再因逾時重送。之後收到一份 STATUS 就恢復。
 - 用舊格式的 MCS（8–17）送 data 時照常傳送，只是不能重送。
 - **不保證送達、極少數會重複**：超過次數或期限就放棄；收端程式重啟後，舊程式交付過、還沒回報的封包可能再交付一次。
 
@@ -1122,6 +1124,7 @@ datagram 會重送，其他的和以前一樣：不重送，也不等。
 | `tx.blocks`、`tx.retransmitted_blocks`、`tx.retransmitted_bursts` | 第一次送出的可靠塊；重送的塊與 burst |
 | `tx.confirmed_blocks`、`tx.given_up_*` | 對方收到的；放棄的（原因在名稱裡） |
 | `tx.timeouts`、`tx.status`、`tx.status_ignored` | 等不到消息的 burst；收到的 STATUS；裡面講的是還沒送過的編號，沒用的 |
+| `tx.peer_silent` | 1：對方有回報但不回 STATUS，逾時的重送停著 |
 | `tx.airtime_share` | 重送占全部送出 samples 的比例，從啟動算起 |
 | `rx.recovered_blocks`、`rx.duplicate_blocks`、`rx.duplicate_packets` | 靠重送補回來的塊；多送的塊；隔了一段靜默才又來一次的封包（都不會再交付） |
 | `rx.missed_bursts`、`rx.skipped_packets`、`rx.late_packets` | 沒聽到的 burst 編號；等不到而跳過的封包；跳過之後才來、仍然交付的 |

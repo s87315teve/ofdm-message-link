@@ -140,6 +140,51 @@ def test_silence_counts_as_a_loss_after_the_timeout(long_range, timeout) -> None
     assert sender.wake_at(timeout + 0.001, FAST) == timeout + 0.001
 
 
+def _unanswered(sender, bursts: int, reports: int) -> None:
+    """Bursts 0, 1, ... one every 0.1 s, each timed out; then what else the peer says."""
+
+    for number in range(bursts):
+        sender.on_sent(number, 0.1 * number, _first(0))
+        sender.next_retransmission(0.1 * number + 0.08, FAST)
+    for _ in range(reports):
+        sender.on_report()
+
+
+def test_a_peer_that_reports_but_never_sends_a_status_gets_no_repeats() -> None:
+    sender = _sender()
+    _unanswered(sender, 8, 3)
+    sender.on_sent(20, 1.0, _first(0))
+    assert sender.next_retransmission(1.08, FAST) is None
+    assert sender.snapshot()["peer_silent"] == 1 and sender.snapshot()["buffered_bursts"] == 1
+    # A STATUS can still ask for what is kept, and timeouts count again after it.
+    sender.on_status(Status(20, (_missing(20),)))
+    assert sender.next_retransmission(1.09, FAST).original_burst_id == 20
+    sender.on_sent(21, 1.10, sender.next_retransmission(1.10, FAST))
+    assert sender.next_retransmission(1.171, FAST).attempt == 2
+    sender.next_retransmission(1.3, FAST)
+    assert sender.snapshot()["buffered_bursts"] == sender.snapshot()["in_flight"] == 0
+
+
+@pytest.mark.parametrize("bursts, reports", [(8, 0), (8, 2), (7, 50)])
+def test_a_peer_not_heard_or_not_asked_enough_still_gets_repeats(bursts, reports) -> None:
+    sender = _sender()
+    _unanswered(sender, bursts, reports)
+    sender.on_sent(20, 1.0, _first(0))
+    assert sender.next_retransmission(1.08, FAST).original_burst_id == 20
+
+
+def test_reports_while_nothing_waits_for_a_status_do_not_count() -> None:
+    sender = _sender()
+    for number in range(20):
+        sender.on_sent(number, 0.001 * number, _first(0))
+    sender.on_status(Status(19))
+    assert sender.next_retransmission(0.3, FAST) is None  # all of them long overdue
+    for _ in range(50):
+        sender.on_report()
+    sender.on_sent(20, 1.0, _first(0))
+    assert sender.next_retransmission(1.08, FAST) is not None
+
+
 def test_nothing_goes_out_again_after_its_lifetime() -> None:
     sender = _sender()
     sender.on_sent(5, 0.0, _first(0))

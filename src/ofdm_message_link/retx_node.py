@@ -7,7 +7,8 @@ place where the transmit thread, the receive thread and the two state machines m
       status(now) -> STATUS to put in        on_burst(burst) -> packets to hand up
       next_retransmission(now, mcs)          release(now) -> packets that waited long enough
       on_sent(every burst)                   on_status(STATUS from the peer)
-      wait_s(now, mcs) until the next        set_long_range(own / peer)
+      wait_s(now, mcs) until the next        on_report() (a link report from it)
+                                             set_long_range(own / peer)
 
 Every method takes the lock for well under a millisecond and calls nothing outside while
 it holds it.  ``wake`` (the transmit worker's) is called after the lock is released, when
@@ -136,6 +137,10 @@ class RetxNode:
         with self._lock:
             self._sender.on_status(status)
         self.wake()
+
+    def on_report(self) -> None:
+        with self._lock:
+            self._sender.on_report()
 
     # -- any thread
 

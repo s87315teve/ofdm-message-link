@@ -7,6 +7,7 @@ ends are separate and know nothing of each other; a node has one of each::
     transmit side                              receive side
       on_sent(every v6 burst)                    on_burst(every v6 burst) -> packets
       on_status(STATUS from the peer)            release(now) -> packets that waited long enough
+      on_report() (a link report from it)
       next_retransmission(now, mcs) -> blocks    pending_status(now) -> STATUS, on_status_sent
       wake_at(now, mcs)                          wake_at()
       drain_given_up()                           drain_forgotten()
@@ -72,6 +73,10 @@ STATUS_WAIT_S = 0.002
 STATUS_INTERVAL_S = 0.010
 STATUS_INTERVAL_LONG_S = 0.030
 STATUS_REPEATS = 3
+UNANSWERED_BURSTS = 8
+UNANSWERED_REPORTS = 3
+"""So many transmissions timed out, then so many reports from the peer, and no STATUS: it does
+not take part (or hears nothing).  Then a timeout repeats nothing, until a STATUS comes."""
 SILENCE_LIFETIMES = 2
 """After this many ``lifetime_s`` without a burst the numbers may have gone round:
 nothing sent before is still repeated, and what its numbers stood for is forgotten."""
@@ -236,6 +241,8 @@ class RetxSender:
         self.tx_lead_s = tx_lead_s
         self.long_range = False
         self._newest: int | None = None
+        # Since the last STATUS: transmissions timed out, and reports heard after those.
+        self._unanswered = self._reports = 0
         # Both in the order sent.
         self._bursts: dict[int, _Burst] = {}
         self._flight: dict[int, tuple[float, _Burst, tuple[int, ...]]] = {}
@@ -281,6 +288,7 @@ class RetxSender:
     def on_status(self, status: Status) -> None:
         """Apply one STATUS, new, repeated or late."""
 
+        self._unanswered = self._reports = 0
         latest = status.latest_burst_id
         if self._newest is None or _behind(self._newest, latest) >= WINDOW_IDS:
             self._counts["status_ignored"] += 1  # about a burst not sent yet: before a restart
@@ -303,6 +311,12 @@ class RetxSender:
                     self._remove(burst, number)
                 elif not block.wanted and _behind(latest, block.last_id) < WINDOW_IDS:
                     self._lost(burst, number)
+
+    def on_report(self) -> None:
+        """The peer was heard: a link report from it, which it sends with or without ARQ."""
+
+        if self._unanswered >= UNANSWERED_BURSTS:
+            self._reports += 1
 
     def next_retransmission(self, now: float, current: McsTableEntry) -> Retransmission | None:
         """What to send now ahead of new data, or None.  ``current``: the new data's format.
@@ -352,7 +366,11 @@ class RetxSender:
             "buffered_bursts": len(self._bursts),
             "buffered_blocks": sum(len(burst.blocks) for burst in self._bursts.values()),
             "in_flight": len(self._flight),
+            "peer_silent": int(self._peer_silent()),
         }
+
+    def _peer_silent(self) -> bool:
+        return self._reports >= UNANSWERED_REPORTS
 
     def _timeout_s(self) -> float:
         return self._settings.timeout_s(self.tx_lead_s, self.long_range)
@@ -403,10 +421,17 @@ class RetxSender:
             if not overdue and _behind(self._newest, burst_id) < WINDOW_IDS:
                 break
             del self._flight[burst_id]
-            for number in numbers:
-                block = burst.blocks.get(number)
-                if block is not None and block.last_id == burst_id and not block.wanted:
-                    self._counts["timeouts"] += 1
+            waiting = [
+                number for number in numbers
+                if number in burst.blocks
+                and burst.blocks[number].last_id == burst_id
+                and not burst.blocks[number].wanted
+            ]
+            if waiting:
+                self._counts["timeouts"] += len(waiting)
+                self._unanswered += 1
+            if not self._peer_silent():  # else kept until too old: a STATUS may ask for them
+                for number in waiting:
                     self._lost(burst, number)
 
     def _lost(self, burst: _Burst, number: int) -> None:

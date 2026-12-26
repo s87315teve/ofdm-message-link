@@ -19,6 +19,7 @@ of a USRP does, and spoils some.  Every case runs with ``link.retx.mode`` ``arq`
     stall     15 % lost; twice, what node 2 sends within one second arrives only at the end of it
     restart1  15 % lost; node 1, which sends most, is gone from 6 s to 9 s
     restart2  15 % lost; the same with node 2
+    alone     15 % lost; only node 1 has link.retx
 
 Traffic, both kinds at once, MCS 33: node 1 sends 80 reliable packets a second of 60-900 bytes
 and 40 ordinary ones; node 2 40 and 20 (none in ``status``).  With ``off`` the node takes them
@@ -79,7 +80,7 @@ SILENCE = np.zeros(1000, np.complex64).tobytes()
 PACKET = struct.Struct("!BBI")  # source, reliable, number
 RATES = {1: {1: 80, 0: 40}, 2: {1: 40, 0: 20}}  # node -> reliable? -> packets a second
 CASES = [f"{fault}-{mode}" for fault in (
-    "clean", "blocks", "bursts", "outage", "status", "stall", "restart1", "restart2",
+    "clean", "blocks", "bursts", "outage", "status", "stall", "restart1", "restart2", "alone",
 ) for mode in ("arq", "off")]
 # What a RetxNode may keep (docs/01): bursts at the sender, numbers and packets at the receiver.
 LIMITS = {"buffered_bursts": 256, "known_bursts": 512, "held_packets": 2048}
@@ -132,6 +133,7 @@ class Relay:
             "outage": elapsed % 0.4 < 0.06,
             "status": self._source == 2 or chance < 0.15,
             "stall": chance < 0.15, "restart1": chance < 0.15, "restart2": chance < 0.15,
+            "alone": chance < 0.15,
         }.get(fault, False)
         if lost:
             self.lost += 1
@@ -236,6 +238,7 @@ class Traffic:
 
 def run(case: str, out: Path) -> bool:
     fault, mode = case.split("-")
+    modes = {1: mode, 2: "off" if fault == "alone" else mode}
     started = time.perf_counter()
     config = load_link_config(str(ROOT / "configs/default.yaml"), [str(ROOT / o) for o in OVERLAYS])
     profile = build_phy_profile(config)
@@ -267,7 +270,7 @@ def run(case: str, out: Path) -> bool:
                 ingress_port=ingress, reliable_ingress_port=reliable,
                 egress=("127.0.0.1", egress), la_spec="fixed", burst_events=True, v6_tx=True,
                 robust_mcs=config.la.robust_mcs, robust_mcs_long=config.la.robust_mcs_long,
-                retx=RetxConfig(mode=mode))
+                retx=RetxConfig(mode=modes[node]))
             worker = workers[node] = ProcessNodeWorker(replace(profile), spec, listener,
                                                        decode_workers=1)
             worker.start()
@@ -288,7 +291,7 @@ def run(case: str, out: Path) -> bool:
             time.sleep(1.0)
             begin[0] = time.monotonic()
             traffic = Traffic(
-                {(node, kind): ports[node][1 if kind and mode == "arq" else 0]
+                {(node, kind): ports[node][1 if kind and modes[node] == "arq" else 0]
                  for node in ports for kind in (0, 1)},
                 {node: ports[node][2] for node in ports}, (1,) if fault == "status" else (1, 2))
             if fault.startswith("restart"):
@@ -321,7 +324,8 @@ def run(case: str, out: Path) -> bool:
     for (source, reliable), sent in traffic.sent.items():
         name = f"{source}->{3 - source} {'reliable' if reliable else 'ordinary'}"
         first = None
-        if mode == "arq" and reliable and not fault.startswith("restart"):
+        both = set(modes.values()) == {"arq"}
+        if both and reliable and not fault.startswith("restart"):
             first = {seq + i for row in events[3 - source, 0]
                      if row["k"] == "burst" and row.get("try") == 1
                      for seq, count in row.get("rel", ()) for i in range(count)}
@@ -333,15 +337,18 @@ def run(case: str, out: Path) -> bool:
             problems.append(f"{name}: {numbers['duplicates']} delivered twice")
         if numbers["last_delivered_before_end_s"] > 1.0:
             problems.append(f"{name}: stopped {numbers['last_delivered_before_end_s']} s early")
-        if reliable and mode == "arq" and numbers["out_of_order"]:
+        if reliable and both and numbers["out_of_order"]:
             late = sum(row["retx"]["rx"].get("late_packets", 0) for row in _last(stats[3 - source]))
             if numbers["out_of_order"] > late:
                 problems.append(f"{name}: {numbers['out_of_order']} out of order, {late} late")
+        if first is not None:
+            numbers["again"] = _again(sent, dict(traffic.got[source, reliable]), first,
+                                      [row for row in events[source, 0] if row["k"] == "sent"])
     for node in ports:
-        result["air"][str(node)] = _air(
-            [row for (owner, _), rows in events.items() if owner == node for row in rows
-             if row["k"] == "sent"], profile)
-        if mode == "off":
+        rows = [row for (owner, _), rows in events.items() if owner == node for row in rows
+                if row["k"] == "sent"]
+        result["air"][str(node)] = _air(rows, profile)
+        if modes[node] == "off":
             if any("retx" in row for row in stats[node]):
                 problems.append(f"node {node} has retransmission counters")
             continue
@@ -350,6 +357,8 @@ def run(case: str, out: Path) -> bool:
             key: round(sum(row["retx"][side].get(key, 0) for row in last), 4)
             for key in sorted(set().union(*(row["retx"][side] for row in last)))}
             for side in ("tx", "rx")}
+        result["retx"][str(node)]["last_repeat_s"] = max(
+            (round(row["mono"] - begin[0], 2) for row in rows if row["try"] > 1), default=None)
         most = {key: max(row["retx"][side].get(key, 0) for row in stats[node]
                          for side in ("tx", "rx")) for key in LIMITS}
         result["retx"][str(node)]["most_kept"] = most
@@ -413,6 +422,33 @@ def _direction(sent: list[float], got: list[tuple[int, float]], begin: float,
     return result
 
 
+def _again(sent: list[float], got: dict[int, float], first: set[int], rows: list[dict]) -> dict:
+    """Where the time went, ms: from a burst's first sending to its last, and of the packet
+    delivered after the longest delay.  The node starts with the traffic, so a packet's number
+    is its reliable sequence."""
+
+    sendings: dict[int, list[float]] = {}  # by burst number: the newest of that number
+    bursts, of_packet = [], {}
+    for row in rows:
+        if row["bid"] is None:
+            continue
+        if row["try"] > 1:
+            if row["orig_bid"] in sendings:
+                sendings[row["orig_bid"]].append(row["mono"])
+            continue
+        sendings[row["bid"]] = [row["mono"]]
+        bursts.append(sendings[row["bid"]])
+        for sequence, count in row["rel"]:
+            of_packet.update(dict.fromkeys(range(sequence, sequence + count), bursts[-1]))
+    result = {"first_to_last_sending_ms": _spread([at[-1] - at[0] for at in bursts if at[1:]])}
+    delays = {n: got[n] - sent[n] for n in got if n not in first and n in of_packet}
+    if delays:
+        n = max(delays, key=delays.get)
+        steps = (sent[n], *of_packet[n], got[n])
+        result["longest"] = [round(1e3 * (b - a), 1) for a, b in itertools.pairwise(steps)]
+    return result
+
+
 def _air(rows: list[dict], profile) -> dict:
     """Air time by what the bursts were; ``status``: control bursts with a STATUS in them."""
 
@@ -451,6 +487,17 @@ def report(folder: Path) -> None:
                       f"| {d['lost_pct']} | {other.get(name, {}).get('lost_pct', '—')} "
                       f"| {spread(first)} | {spread(d.get('delay_again_ms'))} | {d['duplicates']} "
                       f"| {'yes' if r['passed'] else 'NO: ' + '; '.join(r['problems'])} |")
+    print("\nFrom a burst's first sending to its last (median / 95 % / longest, ms), and of the "
+          "packet with the longest delay: until its first sending, between the sendings, until it "
+          "came out\n")
+    print("| case | way | first to last sending | the longest delay, step by step |")
+    print("|---|---|---|---|")
+    for case, r in found.items():
+        for name, d in r["directions"].items():
+            if "again" in d and d["again"]["first_to_last_sending_ms"]:
+                print(f"| {case[:-4]} | {name[:4]} | "
+                      f"{spread(d['again']['first_to_last_sending_ms'])} "
+                      f"| {' + '.join(map(str, d['again'].get('longest', ())))} |")
     print("\nOrdinary packets, and air time (ms) of both nodes together\n")
     print("| case | lost % 1->2 | delay 1->2 | data | control | control with STATUS "
           "(bursts; % of the time, node 1 / 2) | sent again | all | against off "

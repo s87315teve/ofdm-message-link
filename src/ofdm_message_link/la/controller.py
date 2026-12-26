@@ -143,6 +143,8 @@ class Retransmitter(Protocol):
 
     def on_status(self, status: Status) -> None: ...
 
+    def on_report(self) -> None: ...
+
     def set_long_range(self, *, own: bool | None = None, peer: bool | None = None) -> None: ...
 
 
@@ -710,6 +712,8 @@ class LinkController:
                 self._retx.set_long_range(peer=mcs_entry(context.mcs_index).opening == "long")
             if decoded.status is not None:
                 self._retx.on_status(decoded.status)
+            elif decoded.feedback is not None:
+                self._retx.on_report()
         self._emit(events, notify=notify)
         return ControlVerdict.ACCEPT
 
