@@ -22,14 +22,17 @@ from .burst import (
 from .burst_v5 import probe_v5_burst
 from .burst_v6 import DecodedBlocksBurst
 from .codec import DEFAULT_DUAL_VERSION_FRAME_DECODER, demap_symbols
+from .long_stream import LongBurst, LongStream
 from .mcs_table import V5_WIRE_VERSION, V6_WIRE_VERSION
 from .ofdm import OfdmNumerology
+from .opening_long import measure_long_preamble
 from .sync import (
     PreambleMeasurement,
     acquire_all,
     measure_preamble,
     separated_candidates,
 )
+from .sync_long import LongCandidate, start_long_sync
 from .sync_v5 import (
     V5_FIXED_LENGTH,
     V5_PREAMBLE_LENGTH,
@@ -107,7 +110,7 @@ class BurstSegment:
     """
 
     samples: NDArray[np.complex64]
-    acquisition: AnyAcquisition
+    acquisition: AnyAcquisition | LongCandidate
     stream_offset: int
 
 
@@ -188,6 +191,11 @@ class StreamingDecoderSnapshot:
     bursts_v6: int = 0
     v6_blocks_ok: int = 0
     v6_blocks_failed: int = 0
+    # Long-range openings (MCS 20-23) judged; also in ``detected_burst_candidates``
+    # and the header counts.  The samples were not searched for them where the
+    # detector had fallen too far behind.
+    detected_long_candidates: int = 0
+    long_rx_dropped_samples: int = 0
 
 
 class StreamingBurstDecoder:
@@ -196,6 +204,12 @@ class StreamingBurstDecoder:
     ``feed`` is single-owner and synchronous: it creates no worker threads and
     accepts only received samples.  Returned burst ranges use absolute offsets
     in the continuous stream, even after old samples have been discarded.
+
+    With ``config.v6.long_rx`` a :class:`~.long_stream.LongStream` looks for the
+    long-range opening beside this, on a thread: call :meth:`close` at the end.
+    Its bursts come back from the same calls, after the short ones, once the
+    detector got to them: a later call than the one that completed them, and
+    possibly after a burst that starts later.
     """
 
     def __init__(
@@ -283,6 +297,11 @@ class StreamingBurstDecoder:
         # noise variance), its header outcome, the burst's peak sample and
         # its payload outcome, in stream order.
         self.burst_observer = None
+        detector = start_long_sync(config.v6.long_rx)
+        self._long = None if detector is None else LongStream(config, detector)
+        self._detected_long_candidates = 0
+        self._long_rx_dropped_samples = 0
+        self._long_rx_error: str | None = None
 
     @property
     def config(self) -> BurstConfig:
@@ -317,6 +336,8 @@ class StreamingBurstDecoder:
             bursts_v6=self._bursts_v6,
             v6_blocks_ok=self._v6_blocks_ok,
             v6_blocks_failed=self._v6_blocks_failed,
+            detected_long_candidates=self._detected_long_candidates,
+            long_rx_dropped_samples=self._long_rx_dropped_samples,
         )
 
     def drain_link_snr_db(self) -> tuple[float, ...]:
@@ -434,6 +455,14 @@ class StreamingBurstDecoder:
             cursor += take
 
         decoded.extend(self._drain())
+        for segment in self._take_long():
+            try:
+                burst = decode_burst_segment(segment, self._config)
+            except BurstDecodeError as error:
+                self.record_payload_outcome(PayloadFailure.from_error(error))
+            else:
+                self.record_payload_outcome(PayloadFailure.from_burst(burst), burst)
+                decoded.append(burst)
         return tuple(decoded)
 
     def _view(self) -> NDArray[np.complex64]:
@@ -443,6 +472,9 @@ class StreamingBurstDecoder:
 
     def _append(self, values: NDArray[np.complex64]) -> None:
         count = int(values.size)
+        long = self._long  # close() may come from another thread
+        if long is not None:
+            long.append(values, self._buffer_start + self._buffer.size)
         if self._tail + count > self._storage.size:
             live = self._tail - self._head
             needed = live + count
@@ -531,7 +563,7 @@ class StreamingBurstDecoder:
                     # and only a strictly longer segment is retried, so this
                     # owner-thread loop always makes progress.
                     self._record_header_success()
-                    self._required_sample_count = error.required_sample_count
+                    self._require(error.required_sample_count)
                     continue
                 observer = self.burst_observer
                 if error.diagnostics is not None:
@@ -587,6 +619,8 @@ class StreamingBurstDecoder:
                 burst_end=self._buffer_start + burst.burst_end,
             )
             decoded.append(absolute)
+            if self._long is not None:
+                self._long.note_burst(absolute.burst_start, absolute.burst_end)
             self._discard(burst.burst_end)
             self._pending_acquisition = None
             self._required_sample_count = None
@@ -623,7 +657,87 @@ class StreamingBurstDecoder:
             self._append(values[cursor : cursor + take])
             cursor += take
         segments.extend(self._drain_segments())
+        segments.extend(self._take_long())
         return tuple(segments)
+
+    def _require(self, sample_count: int) -> None:
+        """The pending burst's header decoded: it ends ``sample_count`` into the buffer."""
+
+        self._required_sample_count = sample_count
+        if self._long is not None:
+            self._long.note_burst(self._buffer_start, self._buffer_start + sample_count)
+
+    def _take_long(self) -> list[BurstSegment]:
+        """The long bursts that are complete, counted and measured like the short ones.
+
+        A detector that fails is switched off, and :meth:`take_long_rx_error` says so;
+        the short bursts go on.
+        """
+
+        if self._long is None:
+            return []
+        try:
+            found = self._long.take()
+        except Exception as error:
+            self._long_rx_error = f"{type(error).__name__}: {error}"
+            self.close()
+            return []
+        self._long_rx_dropped_samples = self._long.dropped_samples
+        segments = []
+        for burst in found:
+            self._note_long(burst)
+            if burst.header_ok:
+                segments.append(BurstSegment(burst.samples, burst.candidate, burst.start))
+        return segments
+
+    def _note_long(self, burst: LongBurst) -> None:
+        self._detected_burst_candidates += 1
+        self._detected_long_candidates += 1
+        if burst.header_ok:
+            self._header_decode_success += 1
+        else:
+            self._header_decode_failure += 1
+        measurement = measure_long_preamble(burst.samples, burst.candidate)
+        snr = link_snr_db(measurement, self._config.numerology)
+        if snr is not None:
+            self._link_snrs.append(snr)
+            # In order of start: a short burst that starts later may be there already.
+            later = []
+            while self._snr_by_start and self._snr_by_start[-1][0] > burst.start:
+                later.append(self._snr_by_start.pop())
+            self._snr_by_start.append((burst.start, snr))
+            self._snr_by_start.extend(reversed(later))
+        if self.burst_observer is not None:
+            self.burst_observer.long_burst(
+                burst.start,
+                snr,
+                None if measurement is None else float(measurement.noise_variance),
+                None if measurement is None else float(measurement.signal_power),
+                header_ok=burst.header_ok,
+                peak=peak_amplitude(burst.samples),
+            )
+
+    def wait_long(self, timeout: float | None) -> bool:
+        """Wait until the samples fed so far were searched for long openings.
+
+        True: the next feed, an empty one too, brings what was found.  False on
+        timeout, or when this decoder does not listen for them.
+        """
+
+        return self._long is not None and self._long.wait(timeout)
+
+    def take_long_rx_error(self) -> str | None:
+        """Why the long-range detector stopped, once; None while it runs."""
+
+        error, self._long_rx_error = self._long_rx_error, None
+        return error
+
+    def close(self) -> None:
+        """Stop the long-range detector's thread, if there is one; the rest goes on."""
+
+        if self._long is not None:
+            self._long.close()
+            self._long = None
 
     def record_payload_outcome(
         self,
@@ -673,6 +787,8 @@ class StreamingBurstDecoder:
         """
 
         self._discard(self._buffer.size)
+        if self._long is not None:
+            self._long.restart()
         self._unscanned = False
         self._pending_acquisition = None
         self._required_sample_count = None
@@ -715,7 +831,7 @@ class StreamingBurstDecoder:
                         continue
                     if required is not None and required > probe_end:
                         self._record_header_success()
-                        self._required_sample_count = required
+                        self._require(required)
                         continue
                 try:
                     _decode_burst_with_acquisition(
@@ -733,7 +849,7 @@ class StreamingBurstDecoder:
                         error.required_sample_count > probe_end
                     ):
                         self._record_header_success()
-                        self._required_sample_count = error.required_sample_count
+                        self._require(error.required_sample_count)
                         continue
                     self._reject_acquisition(error)
                     continue

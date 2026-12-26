@@ -19,7 +19,8 @@ warning when it does not; ``native`` makes a missing module an error.  The
 apps' ``--native-backend`` sets ``OFDM_LINK_NATIVE`` before any child starts.
 
 The LDPC module of the new air format has no Python version, so it is no piece
-with a choice; :func:`new_format_modules` tells what of that format is there.
+with a choice; :func:`new_format_modules` and :func:`long_rx_problem` tell what of that
+format is there.
 """
 
 from __future__ import annotations
@@ -136,6 +137,20 @@ def new_format_modules(*, transmit: bool) -> tuple[str | None, str | None]:
         if tx is not None and not hasattr(tx, "modulate_payload"):
             return path, f"{tx.__file__} is an old build without modulate_payload"
     return path, None
+
+
+def long_rx_problem() -> str | None:
+    """What keeps this process from hearing the long-range opening (MCS 20-23), or None.
+
+    The detector's Python version needs more than two cores at 10 MS/s: it runs when
+    asked for (``python``), never as a silent fallback.
+    """
+
+    try:
+        missing = module("sync_long") is None and requested("sync_long") != "python"
+    except NativeBackendError as error:
+        return str(error)
+    return f"{PIECES['sync_long']} does not import" if missing else None
 
 
 def _read(name: str) -> str | None:

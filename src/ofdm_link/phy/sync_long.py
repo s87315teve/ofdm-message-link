@@ -317,6 +317,7 @@ class LongSyncWorker:
         self._settled = 0
         self._error: Exception | None = None
         self._closed = False
+        self._busy = False
         self.dropped_samples = 0
         self._thread = threading.Thread(target=self._run, name="long-sync", daemon=True)
         self._thread.start()
@@ -364,11 +365,21 @@ class LongSyncWorker:
                 lambda: self._settled >= offset or self._error is not None, timeout
             )
 
+    def wait_idle(self, timeout: float | None) -> bool:
+        """Wait until every chunk submitted so far is scanned, or the scan failed."""
+
+        with self._changed:
+            return self._changed.wait_for(
+                lambda: self._error is not None or not (self._chunks or self._busy), timeout
+            )
+
     def close(self) -> None:
         with self._changed:
             self._closed = True
             self._changed.notify_all()
-        self._thread.join()
+        # The owner may be collected as garbage on any thread, this one included.
+        if threading.current_thread() is not self._thread:
+            self._thread.join()
 
     def _run(self) -> None:
         try:
@@ -378,10 +389,12 @@ class LongSyncWorker:
                     if self._closed:
                         return
                     chunk = self._chunks.popleft()
+                    self._busy = True
                     if chunk is not None:
                         self._backlog -= chunk[0].size
                 found = self._sync.flush() if chunk is None else self._sync.feed(*chunk)
                 with self._changed:
+                    self._busy = False
                     self._found += found
                     self._settled = self._sync.settled
                     self._changed.notify_all()
@@ -394,6 +407,10 @@ class LongSyncWorker:
 def start_long_sync(
     long_rx: bool, config: LongSyncConfig | None = None
 ) -> LongSyncWorker | None:
-    """The detector a receiver runs: None, and no thread, with ``phy.v6.long_rx`` off."""
+    """The detector a receiver runs, or None, and no thread: ``phy.v6.long_rx`` is off, or
+    its native module is missing (the reference is too slow to stand in unasked; the app
+    says so at its start, ``native_backend.long_rx_problem``)."""
 
-    return LongSyncWorker(config) if long_rx else None
+    if not long_rx or native_backend.long_rx_problem() is not None:
+        return None
+    return LongSyncWorker(config)
