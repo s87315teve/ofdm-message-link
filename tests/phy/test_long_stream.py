@@ -244,28 +244,153 @@ def test_samples_dropped_by_a_slow_detector_are_counted(monkeypatch) -> None:
     assert 50_000 <= dropped <= 70_000 and decoder.snapshot().long_rx == "on"
 
 
-def test_a_detector_that_keeps_failing_leaves_the_short_bursts(monkeypatch) -> None:
+@pytest.fixture
+def clock(monkeypatch):
+    """The clock of the pauses, moved by hand."""
+
+    now = [100.0]
+    monkeypatch.setattr(long_stream, "monotonic", lambda: now[0])
+    return now
+
+
+def test_a_detector_that_keeps_failing_leaves_the_short_bursts(monkeypatch, clock) -> None:
+    """Broken for a minute: one try a second, five lines in all, no sample kept."""
+
+    scans = itertools.count()
+
     def broken(samples, config):
+        next(scans)
         raise RuntimeError("scan failed")
 
     monkeypatch.setattr(sync_long, "scan", broken)
     stream, sent = _stream()
     decoder = StreamingBurstDecoder(LISTENING)
-    out, news = [], []
-    for first in range(0, stream.size, 12_000):
-        out += decoder.feed(stream[first : first + 12_000])
-        decoder.wait_long(60.0)
-        news.append(decoder.take_long_rx_error())
-    out += decoder.feed(stream[:0])
-    said = [text for text in news if text]
+    before = threading.active_count() - 1
+    out, said, chunk = [], [], 12_000
+    rounds = 60 * 10 * chunk // stream.size
+    for _ in range(rounds):  # 10 chunks a second
+        for first in range(0, stream.size, chunk):
+            out += decoder.feed(stream[first : first + chunk])
+            decoder.wait_long(60.0)
+            said.append(decoder.take_long_rx_error())
+            clock[0] += 0.1
+    said = [text for text in said if text]
     limit = long_stream.MAX_FAILURES_IN_A_ROW
     assert ["restarted" in text for text in said] == [True] * (limit - 1) + [False]
-    assert said[-1].startswith("no longer listening") and "scan failed" in said[-1]
+    assert said[-1].startswith("not listening") and "scan failed" in said[-1]
     counters = decoder.snapshot()
-    assert (counters.long_rx, counters.long_rx_errors) == ("failed", limit)
+    assert counters.long_rx == "failed"
     assert counters.long_rx_last_error == "RuntimeError: scan failed"
-    assert not decoder.wait_long(0.0) and decoder.long_settled is None
-    assert [_contents(b) for b in out] == [b for _, rate, b in sent if not 20 <= rate < 24]
+    assert limit + 30 <= counters.long_rx_errors <= limit + 60
+    assert next(scans) <= counters.long_rx_errors + 1
+    assert [_contents(b) for b in out] == rounds * [
+        b for _, rate, b in sent if not 20 <= rate < 24]
+    clock[0] += long_stream.RETRY_S / 2
+    decoder.feed(stream[:chunk])
+    decoder.wait_long(60.0)
+    decoder.feed(stream[:0])
+    assert threading.active_count() == before  # paused: no thread
+    assert not decoder.wait_long(0.0) and decoder._long._chunks == long_stream.deque()
+    fed = rounds * stream.size + chunk
+    assert decoder.long_settled == fed  # nothing to wait for
+    assert decoder.snapshot().long_rx_dropped_samples == fed
+    decoder.close()
+
+
+def test_a_detector_that_failed_is_freed_without_the_garbage_collector(
+    monkeypatch, clock
+) -> None:
+    def broken(samples, config):
+        raise RuntimeError("scan failed")
+
+    def detectors():
+        return sum(isinstance(item, sync_long.LongSyncWorker) for item in gc.get_objects())
+
+    monkeypatch.setattr(sync_long, "scan", broken)
+    gc.collect()
+    gc.disable()
+    try:
+        before = detectors()
+        decoder = StreamingBurstDecoder(LISTENING)
+        for _ in range(2 * long_stream.MAX_FAILURES_IN_A_ROW):
+            decoder.feed(np.zeros(12_000, np.complex64))
+            decoder.wait_long(60.0)
+            decoder.feed(np.zeros(0, np.complex64))
+            clock[0] += long_stream.RETRY_S
+        counters = decoder.snapshot()
+        assert (counters.long_rx, counters.long_rx_errors) == (
+            "failed", 2 * long_stream.MAX_FAILURES_IN_A_ROW)
+        assert detectors() == before
+    finally:
+        gc.enable()
+    decoder.close()
+
+
+@pytest.mark.parametrize("segments", [False, True])
+def test_the_long_range_is_heard_again_once_the_fault_is_gone(
+    monkeypatch, clock, segments
+) -> None:
+    scan, broken = sync_long.scan, [True]
+
+    def sometimes(samples, config):
+        if broken[0]:
+            raise RuntimeError("scan failed")
+        return scan(samples, config)
+
+    monkeypatch.setattr(sync_long, "scan", sometimes)
+    decoder = StreamingBurstDecoder(LISTENING)
+    news = []
+
+    def feed(samples):
+        got = []
+        for chunk in (samples, samples[:0]):
+            if segments:
+                got += [decode_burst_segment(item, LISTENING)
+                        for item in decoder.feed_segments(chunk)]
+            else:
+                got += decoder.feed(chunk)
+            decoder.wait_long(60.0)
+        news.append(decoder.take_long_rx_error())
+        return [(burst.burst_start, _contents(burst)) for burst in got]
+
+    fed = 0
+    quiet = np.zeros(12_000, np.complex64)
+    for _ in range(long_stream.MAX_FAILURES_IN_A_ROW):
+        feed(quiet)
+        fed += quiet.size
+    assert decoder.snapshot().long_rx == "failed"
+    broken[0] = False
+    first, missed = _stream((20, 12), seed=4)
+    assert [b for _, b in feed(first)] == [missed[1][2]]  # the pause is not over
+    fed += first.size
+    clock[0] += long_stream.RETRY_S
+    news.clear()
+    # The try begins inside a long burst: that one is lost, all that follow come once.
+    cut = missed[0][0] + 5000
+    second, wanted = _stream(seed=5)
+    got = feed(np.concatenate((first[cut : missed[1][0]], second)))
+    offset = fed + missed[1][0] - cut
+    assert sorted(got) == [
+        (pytest.approx(offset + start, abs=3), blocks) for start, _, blocks in wanted]
+    fed = offset + second.size
+    assert decoder.snapshot().long_rx == "failed" and news == [None]  # not yet for long
+    clock[0] += long_stream.WORKED_S
+    feed(quiet)
+    counters = decoder.snapshot()
+    assert (counters.long_rx, counters.long_rx_errors) == (
+        "on", long_stream.MAX_FAILURES_IN_A_ROW)
+    assert news[-1] == long_stream.LISTENING_AGAIN
+    # As after a start: one failure costs the samples of that moment.
+    clock[0] += long_stream.WORKED_S
+    broken[0] = True
+    feed(quiet)
+    broken[0] = False
+    fed += 2 * quiet.size
+    assert "restarted" in news[-1] and decoder.snapshot().long_rx == "on"
+    third, wanted = _stream((21, 20), seed=6)
+    assert feed(third) == [
+        (pytest.approx(fed + start, abs=3), blocks) for start, _, blocks in wanted]
+    decoder.close()
 
 
 def test_the_thread_ends_with_the_decoder() -> None:
@@ -296,13 +421,15 @@ class _Detector:
 
     dropped_samples = 0
 
-    def __init__(self) -> None:
-        self.found, self.settled = [], 0
+    def __init__(self, error=None) -> None:
+        self.found, self.settled, self.error = [], 0, error
 
     def submit(self, samples, start) -> None:
         pass
 
     def take(self):
+        if self.error is not None:
+            raise self.error
         found, self.found = self.found, []
         return found, self.settled
 
@@ -343,6 +470,80 @@ def test_candidates_are_judged_in_order_and_dropped_inside_a_decoded_burst(monke
     (burst,) = stream.take()
     np.testing.assert_array_equal(burst.samples, data[40_000:49_000])
     assert stream._chunks[0][0] == 30_000  # what is settled is let go
+    stream.close()
+
+
+@pytest.mark.parametrize("cut", [False, True])
+def test_no_burst_is_made_of_samples_from_both_sides_of_a_pause(
+    monkeypatch, clock, cut
+) -> None:
+    first, last = _Detector(), _Detector()
+    spare = [RuntimeError("can't start new thread"), last]
+
+    def new_detector():
+        got = spare.pop(0)
+        if isinstance(got, Exception):
+            raise got
+        return got
+
+    monkeypatch.setattr(long_stream, "probe_long_burst", lambda *_: 9000)
+    stream = LongStream(LISTENING, first, new_detector)
+    data = np.arange(80_000, dtype=np.complex64)
+    first.found = [LongCandidate(1_000, 0.0, 0.5), LongCandidate(15_000, 0.0, 0.5)]
+    first.settled = 500  # both wait for what may come before them
+    stream.append(data[:20_000], 0)
+    assert stream.take() == []
+    first.error = RuntimeError("scan failed")
+    (burst,) = stream.take()  # no thread to be had: paused, the second one is not complete
+    np.testing.assert_array_equal(burst.samples, data[1_000:10_000])
+    assert (stream.state, stream.errors) == ("failed", 2)
+    assert "can't start new thread" in stream.news
+    stream.append(data[20_000:40_000], 20_000)
+    assert stream.take() == [] and stream.settled == 40_000
+    if cut:
+        stream.restart()
+    clock[0] += long_stream.RETRY_S
+    stream.append(data[40_000:60_000], 40_000)
+    assert stream.take() == [] and stream.settled == 40_000
+    last.found, last.settled = [LongCandidate(52_000, 0.0, 0.5)], 60_000
+    assert stream.take() == []
+    stream.append(data[60_000:], 60_000)
+    (burst,) = stream.take()
+    assert burst.start == 52_000
+    np.testing.assert_array_equal(burst.samples, data[52_000:61_000])
+    assert stream.dropped_samples == 20_000 - 500 + 20_000
+    stream.close()
+
+
+def test_a_paused_search_is_not_said_to_be_restarted(clock) -> None:
+    """Paused at once for want of a thread; the tries that follow fail before there were five."""
+
+    limit = long_stream.MAX_FAILURES_IN_A_ROW
+    spare = [None, *(_Detector(RuntimeError("scan failed")) for _ in range(limit))]
+    stream = LongStream(LISTENING, _Detector(RuntimeError("scan failed")), lambda: spare.pop(0))
+    said = []
+    for number in range(limit + 1):
+        stream.append(np.zeros(100, np.complex64), 100 * number)
+        stream.take()
+        said.append(stream.news)
+        stream.news = None
+        assert stream.state == "failed"
+        clock[0] += long_stream.RETRY_S
+    assert said[0].startswith("not listening") and said[1:] == [None] * limit
+    stream.close()
+
+
+def test_a_detector_that_searched_nothing_has_not_worked(clock) -> None:
+    """The samples come seldom: every one failed on its first scan, however long it waited."""
+
+    stream = LongStream(LISTENING, _Detector(RuntimeError("scan failed")),
+                        lambda: _Detector(RuntimeError("scan failed")))
+    for number in range(long_stream.MAX_FAILURES_IN_A_ROW):
+        assert stream.state == "on"
+        clock[0] += 2 * long_stream.WORKED_S
+        stream.append(np.zeros(100, np.complex64), 100 * number)
+        stream.take()
+    assert stream.state == "failed"
     stream.close()
 
 

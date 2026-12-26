@@ -230,6 +230,58 @@ def test_a_burst_that_comes_late_is_not_counted_as_lost(v6, monkeypatch) -> None
     assert {event.mono for event in after} == {before[0].mono}
 
 
+@pytest.mark.parametrize("workers", [1, 2])
+def test_loss_is_told_at_once_while_the_long_range_is_not_heard(v6, workers, monkeypatch) -> None:
+    """The detector fails, is paused, and hears again: a long burst is lost, or it is late."""
+
+    from ofdm_link.phy import long_stream, sync_long
+
+    now, scan, broken = [100.0], sync_long.scan, [True]
+
+    def sometimes(samples, config):
+        if broken[0]:
+            raise RuntimeError("scan failed")
+        return scan(samples, config)
+
+    monkeypatch.setattr(long_stream, "monotonic", lambda: now[0])
+    monkeypatch.setattr(sync_long, "scan", sometimes)
+    sender = MessageTransmitter(v6)
+    receiver = MessageReceiver(v6, max_sequence_gap=1024, decode_workers=workers)
+
+    def lost_after(*rates):
+        parts = [np.zeros(500)]
+        for mcs in rates:
+            sender.select_mcs_entry(mcs_entry(mcs))
+            parts += [sender.encode_message(bytes(60))[0].samples, np.zeros(300)]
+        receiver.feed(_with_tail(0.1 * np.concatenate(parts)))
+        # Until the workers are done, without the flush that completes every report.
+        deadline = time.monotonic() + 30.0
+        reports = []
+        while len(reports) < sum(not 20 <= mcs < 24 for mcs in rates):
+            assert time.monotonic() < deadline
+            receiver.collect()
+            reports += receiver.drain_burst_reports()
+        return [report.subframes_lost for report in reports]
+
+    assert lost_after(24) == [0]
+    for _ in range(long_stream.MAX_FAILURES_IN_A_ROW):
+        receiver._decoder.wait_long(60.0)
+        receiver.feed(np.zeros(12_000, np.complex64))
+    assert receiver.decoder_snapshot().long_rx == "failed"
+    assert lost_after(20, 24, 21, 24) == [1, 1]
+    broken[0] = False
+    now[0] += long_stream.RETRY_S
+    sender.select_mcs_entry(mcs_entry(20))
+    late = _with_tail(0.1 * sender.encode_message(b"late")[0].samples)
+    sender.select_mcs_entry(mcs_entry(24))
+    after = _with_tail(0.1 * sender.encode_message(b"after")[0].samples)
+    got = [*receiver.feed(np.concatenate((late, after))), *receiver.flush(60.0)]
+    assert sorted(m.message.payload for m in got) == [b"after", b"late"]
+    assert [report.subframes_lost for report in receiver.drain_burst_reports()] == [0, 0]
+    assert receiver.stats.missing_bursts == 2
+    receiver.close()
+
+
 def test_a_flush_completes_the_reports_even_if_the_detector_is_stuck(v6, monkeypatch) -> None:
     from ofdm_link.phy import sync_long
 

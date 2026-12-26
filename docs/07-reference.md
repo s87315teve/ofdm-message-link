@@ -1065,7 +1065,10 @@ NR 是一段接一段。
   sequence 有缺號時，要等偵測看過那段 samples 才算遺失；缺號之後的 burst 的回報與 `--events` 行也等到那時（通常 1 ms 左右，最多
   0.25 s），所以 stats、回報與 `--events` 的遺失數一致。payload 不等。收到過新格式的 burst 才會這樣等。
 - 判定時出現非預期的錯誤只丟那一個，算標頭失敗。偵測的執行緒停了就換一個新的，換之前沒看的 samples 算在 `long_rx_dropped_samples`；
-  連續 5 次都沒看滿 1 s 就停，才不再聽遠距開頭。兩種情況都會在 stderr 說明。
+  連續 5 次都沒撐過 1 s 就先停，之後每 1 s 換一個新的再試，從那一刻的 samples 開始看，停著時的 samples 也算在
+  `long_rx_dropped_samples`。試的那個撐過 1 s 才算恢復（`long_rx` 回到 `on`），這 1 s 內收到的 burst 照樣交付。重起、停、恢復各說明
+  一次（視窗，或引擎的 `failed` 事件），停著時每次再試失敗只加 `long_rx_errors`。**停著的期間對方送 `long` 的 control 與 MCS 20–23 的
+  data 都聽不到。**
 - 前導落在另一個標頭已解出的 burst 裡面就丟掉。
 
 **Control burst 用哪個 MCS**（`enabled_tx` 開著時；`la/control_mode.py`）：`normal` 用 `la.robust_mcs`，`long` 用
@@ -1087,7 +1090,7 @@ reporter 因為別的原因到期的（帶 TLV 的內容、keepalive）照樣立
 另外兩個換 `long` 的原因：對方連續兩段都沒聽到我們（`unheard`），以及 data 自己就在用 MCS 20–23（`data`）。目前的模式與原因在 stats 的
 `la.control_mode`（不送新格式時是 `null`），每次改變寫進 `--la-log`。
 
-統計：`rx.decoder` 多 `detected_long_candidates`、`long_rx_dropped_samples`（遠距偵測沒看的 samples）、`long_rx`（`on`、`off`，或放棄之後的 `failed`）、`long_rx_errors`（非預期錯誤的次數）、`long_rx_last_error`（最後一次的文字，沒有是 `null`）、`bursts_v6`、`v6_blocks_ok`、`v6_blocks_failed`；有壞塊的 burst 記在 `crc_failures` 與
+統計：`rx.decoder` 多 `detected_long_candidates`、`long_rx_dropped_samples`（遠距偵測沒看的 samples）、`long_rx`（`on`；`off`：沒開，或模組沒編好，不會再試；`failed`：連續出錯，停著，每 1 s 再試一次）、`long_rx_errors`（非預期錯誤的次數）、`long_rx_last_error`（最後一次的文字，沒有是 `null`）、`bursts_v6`、`v6_blocks_ok`、`v6_blocks_failed`；有壞塊的 burst 記在 `crc_failures` 與
 `psdu_fcs_failures`。視窗的 constellation 對新格式的 burst 是等化後 symbol 的抽樣，每個 burst 最多 512 個。
 
 ## 7.13 自動重送（`link.retx`）

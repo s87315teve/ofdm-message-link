@@ -22,7 +22,7 @@ from .burst import (
 from .burst_v5 import probe_v5_burst
 from .burst_v6 import DecodedBlocksBurst
 from .codec import DEFAULT_DUAL_VERSION_FRAME_DECODER, demap_symbols
-from .long_stream import LongBurst, LongStream, LongStreamError
+from .long_stream import LongBurst, LongStream
 from .mcs_table import V5_WIRE_VERSION, V6_WIRE_VERSION
 from .ofdm import OfdmNumerology
 from .opening_long import measure_long_preamble
@@ -194,11 +194,12 @@ class StreamingDecoderSnapshot:
     v6_blocks_failed: int = 0
     # Long-range openings (MCS 20-23) judged; also in ``detected_burst_candidates``
     # and the header counts.  The samples were not searched for them where the
-    # detector had fallen too far behind, or failed.
+    # detector had fallen too far behind, or failed, or was paused.
     detected_long_candidates: int = 0
     long_rx_dropped_samples: int = 0
     # Whether this decoder looks for them: ``on``, ``off`` (not asked to, or its native
-    # module is missing) or ``failed`` (it gave up); and the exceptions on the way.
+    # module is missing) or ``failed`` (it kept failing: tried again every second, ``on``
+    # once that lasts); and the exceptions so far.
     long_rx: str = "off"
     long_rx_errors: int = 0
     long_rx_last_error: str | None = None
@@ -311,7 +312,6 @@ class StreamingBurstDecoder:
         self._long_rx_dropped_samples = 0
         self._long_rx = "off" if detector is None else "on"
         self._long_rx_errors = 0
-        self._long_rx_restarts = 0
         self._long_rx_last_error: str | None = None
         self._long_rx_news: str | None = None  # for take_long_rx_error
 
@@ -688,31 +688,23 @@ class StreamingBurstDecoder:
     def _take_long(self) -> list[BurstSegment]:
         """The long bursts that are complete, counted and measured like the short ones.
 
-        A detector that fails is replaced, or switched off if it keeps failing, and
+        A detector that fails is replaced, or paused for a while if it keeps failing, and
         :meth:`take_long_rx_error` says so; the short bursts go on.
         """
 
         long = self._long
         if long is None:
             return []
-        found = []
-        try:
-            found = long.take()
-        except LongStreamError as error:
-            self._long_rx = "failed"
-            self._long_rx_news = f"no longer listening for the long-range opening: {error}"
-            self.close()
-        else:
-            if long.restarts > self._long_rx_restarts:
-                self._long_rx_restarts = long.restarts
-                self._long_rx_news = f"the long-range detector was restarted: {long.last_error}"
         segments = []
-        for burst in found:
+        for burst in long.take():
             self._note_long(burst, long)
             if burst.header_ok:
                 segments.append(BurstSegment(burst.samples, burst.candidate, burst.start))
         self._long_rx_dropped_samples = long.dropped_samples
+        self._long_rx = long.state
         self._long_rx_errors, self._long_rx_last_error = long.errors, long.last_error
+        if long.news is not None:
+            self._long_rx_news, long.news = long.news, None
         return segments
 
     def _note_long(self, burst: LongBurst, long: LongStream) -> None:
@@ -750,13 +742,13 @@ class StreamingBurstDecoder:
         """Wait until the samples fed so far were searched for long openings.
 
         True: the next feed, an empty one too, brings what was found.  False on
-        timeout, or when this decoder does not listen for them.
+        timeout, or when this decoder does not listen for them, or not now.
         """
 
         return self._long is not None and self._long.wait(timeout)
 
     def take_long_rx_error(self) -> str | None:
-        """That the long-range detector was restarted or given up, and why; once, else None."""
+        """That the long-range detector was restarted, paused or is back; once, else None."""
 
         news, self._long_rx_news = self._long_rx_news, None
         return news
