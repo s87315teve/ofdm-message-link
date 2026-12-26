@@ -29,6 +29,7 @@ _HERE = Path(__file__).resolve()
 sys.path[:0] = [str(_HERE.parents[2] / "src"), str(_HERE.parents[1] / "v6_payload")]
 
 import numpy as np  # noqa: E402
+from batch import write_result  # noqa: E402
 from channel_loss import CARRIER_HZ, FS, KMH, PHASE_NOISE, fading_taps, still_taps  # noqa: E402
 
 from ofdm_link.phy.ampdu import pack_ampdu, unpack_ampdu  # noqa: E402
@@ -160,8 +161,7 @@ def run(case: str, out: Path, bursts: int, burst_ms: float) -> None:
     result = {"case": case, "condition": condition, "new": new, "old": old, "bursts": bursts,
               "seed": SEED, "formats": formats,
               "seconds": round(time.perf_counter() - started, 1)}
-    out.mkdir(parents=True, exist_ok=True)
-    (out / f"{case}.json").write_text(json.dumps(result, indent=1) + "\n")
+    write_result(out, case, result)
     print(json.dumps({"case": case, "seconds": result["seconds"],
                       "loss": {mcs: [row["loss"] for row in f["rows"]]
                                for mcs, f in formats.items()}}))
@@ -179,6 +179,8 @@ def snr_at_loss(rows: list[dict], target: float) -> float | None:
 
 
 def report(folder: Path) -> None:
+    """Where the lowest SNR already loses less than 10 %, the threshold is only known to be below it: <=."""
+
     print("| case | new: dB at 10 % loss | old: dB at 10 % loss | new - old | loss at 32 dB, new / old |")
     print("|---|---:|---:|---:|---|")
     for case in CASES:
@@ -188,8 +190,11 @@ def report(folder: Path) -> None:
         r = json.loads(path.read_text())
         new, old = (r["formats"][str(r[key])]["rows"] for key in ("new", "old"))
         a, b = snr_at_loss(new, 0.1), snr_at_loss(old, 0.1)
-        gain = "-" if a is None or b is None else f"{a - b:+.1f}"
-        print(f"| {case} | {'-' if a is None else f'{a:.1f}'} | {'-' if b is None else f'{b:.1f}'} "
+        below = [rows[0]["loss"] <= 0.1 for rows in (new, old)]
+        gain = "-" if a is None or b is None or any(below) else f"{a - b:+.1f}"
+        shown = ["-" if value is None else f"{'<= ' * low}{value:.1f}"
+                 for value, low in zip((a, b), below, strict=True)]
+        print(f"| {case} | {shown[0]} | {shown[1]} "
               f"| {gain} | {new[-1]['loss']:.4f} / {old[-1]['loss']:.4f} |")
 
 

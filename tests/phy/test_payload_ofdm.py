@@ -14,14 +14,18 @@ from ofdm_link.phy.payload_layout import (
     DATA_COLUMNS,
     FFT_SIZE,
     MIDAMBLE_GOLD_INIT,
+    PILOT_COLUMNS,
     SYMBOL_SAMPLES,
+    data_positions,
     gold_sequence,
     midamble,
     pilot_values,
 )
 from ofdm_link.phy.payload_ofdm import (
     InitialChannel,
+    KnownCells,
     PayloadLayout,
+    _windowed_noise,
     demap,
     demodulate,
     modulate,
@@ -30,6 +34,8 @@ from ofdm_link.phy.payload_ofdm import (
 from ofdm_link.phy.soft import soft_demap_symbols
 from ofdm_link.radio.simulation import SimulationChannelConfig, apply_simulation_channel
 
+# The midamble's 208 bits, carrier -52 first, I before Q: fixed, part of the air format.
+MIDAMBLE_BITS = "2b3a5fa508521c9f4ca171a5dee2e3f3c890dff32f5dd9e6d4d6"
 BACKOFF = 3  # samples every FFT window starts early, as in the v5 receiver
 TAPS = np.array([0.82 + 0.13j, 0, 0.21 - 0.17j, 0, 0.08j])
 TAPS = TAPS / np.linalg.norm(TAPS)
@@ -100,6 +106,7 @@ def test_known_values():
         x2[n + 31] = (x2[n + 3] + x2[n + 2] + x2[n + 1] + x2[n]) % 2
     expected = (x1 + x2)[1600 : 1600 + 208] % 2
     assert np.array_equal(gold_sequence(MIDAMBLE_GOLD_INIT, 208), expected)
+    assert np.packbits(expected).tobytes().hex() == MIDAMBLE_BITS
     assert np.allclose(midamble().real * np.sqrt(2), 1 - 2 * expected[0::2])
     assert np.allclose(midamble().imag * np.sqrt(2), 1 - 2 * expected[1::2])
     base = np.array([1, 1, 1, -1, -1, 1, 1, 1])
@@ -159,7 +166,8 @@ def test_noiseless_round_trip(bits_per_symbol, data_symbols, interval):
     assert received.llrs.dtype == np.float32 and np.all(np.isfinite(received.llrs))
     assert errors(received.llrs, bits) == 0
     assert received.sinr_data_db > 40.0
-    assert received.noise_variance.size == layout.midamble_count + 1
+    assert received.noise_variance.size == data_symbols
+    assert received.symbols is None
 
 
 def test_bits_are_in_mapper_order():
@@ -186,17 +194,66 @@ def test_qpsk_llrs_are_on_the_true_scale(snr):
     assert received.sinr_data_db == pytest.approx(10 * np.log10(snr * 52 / 64), abs=0.4)
 
 
-def test_noise_that_rises_in_one_segment_weakens_only_that_segment():
+def test_noise_that_rises_within_a_segment_weakens_the_symbols_it_hits():
+    """14 dB more noise from data symbol 80 up to 140; the only midamble near is before symbol 128."""
+
     layout = PayloadLayout(256, 64, 3, 2)
     bits = random_bits(layout)
-    positions = layout.midamble_positions
+    rows = data_positions(layout)
     scale = np.ones(layout.symbol_count)
-    scale[positions[0] + 1 : positions[1]] = 5.0  # 14 dB, between the first two midambles
+    scale[rows[80] : rows[140]] = 5.0
     samples = through(modulate(bits, layout), TAPS, 0.05, noise_scale=np.repeat(scale, SYMBOL_SAMPLES))
     received = demodulate(samples, initial_channel(TAPS, 0.05), layout)
-    assert received.noise_variance == pytest.approx([0.05, 1.25, 0.05, 0.05], rel=0.25)
-    size = np.mean(np.abs(received.llrs).reshape(4, -1), axis=1)
-    assert np.all(size[[0, 2, 3]] > 15 * size[1])
+    noise = received.noise_variance
+    # Clear of the edges by the 8 symbols of the window (one more for the change itself).
+    clean = np.concatenate((noise[:71], noise[149:]))
+    assert np.mean(clean) == pytest.approx(0.05, rel=0.1)
+    assert np.mean(noise[89:131]) == pytest.approx(1.25, rel=0.15)
+    size = np.mean(np.abs(received.llrs).reshape(256, -1), axis=1)
+    assert min(np.mean(size[:71]), np.mean(size[149:])) > 15 * np.mean(size[89:131])
+
+
+def test_the_noise_window_is_cut_at_the_ends_and_filled_up_in_short_payloads():
+    error = np.arange(1.0, 31.0)
+    noise = _windowed_noise(error, 8.0, 1e6)
+    # Drawn a little towards the mean, a few percent for a ramp this steep.
+    assert noise[0] == pytest.approx(np.mean(error[:9]) / 8, rel=0.1)
+    assert noise[15] == pytest.approx(np.mean(error[7:24]) / 8, rel=0.01)
+    assert noise[-1] == pytest.approx(np.mean(error[-9:]) / 8, rel=0.05)
+    # Two symbols are 16 of the 64 carriers wanted: the opening's noise stands for the other 48.
+    assert _windowed_noise(np.array([8.0, 8.0]), 8.0, 2.0) == pytest.approx([1.75, 1.75])
+
+
+def test_steady_noise_is_averaged_over_the_payload():
+    error = 0.5 * np.random.default_rng(5).chisquare(16, 350)  # 8 pilots, variance 1
+    alone = np.convolve(error, np.ones(17), "valid") / (17 * 8)
+    noise = _windowed_noise(error, 8.0, 1e6)
+    assert np.std(noise) < 0.5 * np.std(alone)
+    assert np.mean(noise) == pytest.approx(1.0, rel=0.05)
+    assert not np.any(_windowed_noise(np.zeros(20), 8.0, 0.0))
+
+
+def test_known_cells_add_up_across_parts_of_a_burst():
+    """Signal and error energy on the pilots and midambles, against their definition."""
+
+    layout = PayloadLayout(256, 64, 3, 4)
+    samples = through(modulate(random_bits(layout), layout), [1.0], 0.1)
+    known = demodulate(samples, initial_channel([1.0], 0.1), layout).known
+    assert known.count == 256 * PILOT_COLUMNS.size + 3 * ACTIVE_CARRIERS.size
+    assert known.signal == pytest.approx(known.count, rel=0.05)
+    assert known.error == pytest.approx(0.1 * known.count, rel=0.08)
+    assert KnownCells(52.0, 5.2, 52).sinr_db == pytest.approx(10 - 0.902, abs=0.001)
+    assert np.isfinite(KnownCells(1.0, 0.0, 1).sinr_db)
+
+
+def test_equalized_symbols_on_request():
+    layout = PayloadLayout(70, 64, 3, 6)
+    bits = random_bits(layout)
+    samples = through(modulate(bits, layout), TAPS)
+    plain = demodulate(samples, initial_channel(TAPS, 0.0), layout)
+    result = demodulate(samples, initial_channel(TAPS, 0.0), layout, with_symbols=True)
+    assert plain.symbols is None and np.array_equal(plain.llrs, result.llrs)
+    assert np.allclose(result.symbols, map_symbols(bits, MCS.QAM64), atol=0.02)
 
 
 def test_residual_frequency_offset_and_clock_drift_are_tracked():

@@ -61,6 +61,7 @@ class FakeWorker:
         self.fail_attach = fail_attach
         self.calls = []
         self.gains = []
+        self.gain_sources = []
         self._stop = threading.Event()
         self._thread = None
         self.started = self.stopped = False
@@ -86,8 +87,9 @@ class FakeWorker:
         self._thread.start()
         return "fake radio"
 
-    def set_gain(self, direction, gain_db):
+    def set_gain(self, direction, gain_db, source=""):
         self.gains.append((time.monotonic(), direction, gain_db))
+        self.gain_sources.append(source)
         return float(gain_db)
 
     def select_mcs_entry(self, entry):
@@ -212,6 +214,7 @@ def test_gain_profile_steps_happen_on_time(tmp_path):
     started = time.monotonic()
     node.run()
     assert [gain for _, _, gain in worker.gains] == [-5.0, -20.0]
+    assert worker.gain_sources == ["gain profile"] * 2
     first, second = (when - started for when, _, _ in worker.gains)
     assert first < 0.2 and 0.45 <= second - first <= 0.65
     steps = [line["gain_step"] for line in _lines(tmp_path) if "gain_step" in line]
@@ -232,6 +235,9 @@ def test_control_socket_commands(tmp_path):
         return json.loads(client.recvfrom(65536)[0])
 
     assert ask({"cmd": "set_gain", "dir": "tx", "db": -20}) == {"ok": True, "readback": -20.0}
+    assert ask({"cmd": "set_gain", "dir": "tx", "db": -20, "source": "operator cmd_id=7"}) == {
+        "ok": True, "readback": -20.0}
+    assert worker.gain_sources == ["", "operator cmd_id=7"]
     assert ask({"cmd": "set_mcs", "mcs": 12}) == {"ok": True}
     assert ask({"cmd": "set_mcs", "mcs": 11})["ok"] is False
     assert ask({"cmd": "set_la", "mode": "auto"}) == {"ok": True}

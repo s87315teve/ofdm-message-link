@@ -1,4 +1,4 @@
-"""set_tx_lead through a real node engine child, without a radio.
+"""set_tx_lead and set_gain through a real node engine child, without a radio.
 
 The child runs ``_node_main`` exactly as node_app runs it.  Its sink is the
 real :class:`~ofdm_message_link.transport.UhdSampleSink` (``send``, the
@@ -88,6 +88,7 @@ def _free_ports(count):
 class _Seen:
     def __init__(self):
         self.events = []
+        self.gains = []
         self.stats = None
 
     def __call__(self, kind, value):
@@ -95,6 +96,8 @@ class _Seen:
             self.stats = value
         elif kind == "tx_lead":
             self.events.append(dict(value))
+        elif kind == "gain":
+            self.gains.append(dict(value))
 
     def timed(self):
         transport = (self.stats or {}).get("tx", {}).get("transport") or {}
@@ -165,6 +168,29 @@ def test_the_child_times_the_bursts_after_a_change_with_the_new_lead():
     pairs = zip(timed[:-1], timed[1:], strict=True)
     assert all(row[1] >= previous[2] + GAP_S - 1e-9 for previous, row in pairs)
     assert starts == sorted(starts)
+
+
+def test_a_gain_change_comes_out_of_the_child_with_its_old_value_and_reason():
+    seen = _Seen()
+    worker = _worker(seen)
+    worker.start()
+    try:
+        worker.attach_from(StandInUhdFactory(_free_ports(1)[0], 0.02))
+        assert worker.set_gain("tx", 10.0, "operator cmd_id=3") == 10.0
+        assert worker.set_gain("tx", 5.0) == 5.0
+        seen.wait_for(lambda: len(seen.gains) == 2)
+    finally:
+        try:
+            worker.detach()
+        finally:
+            worker.stop()
+    assert all(event.pop("t") > 0 for event in seen.gains)
+    # the udp source has no stream position to tell
+    common = {"dir": "tx", "off_before": None, "off_after": None}
+    assert seen.gains == [
+        {**common, "db": 10.0, "readback": 10.0, "old_db": 0.0, "source": "operator cmd_id=3"},
+        {**common, "db": 5.0, "readback": 5.0, "old_db": 10.0, "source": ""},
+    ]
 
 
 def test_a_node_without_a_b210_says_so_and_goes_on():

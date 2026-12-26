@@ -5,18 +5,20 @@
 | 檔案 | 關卡 | 做什麼 | 份數 | 一份多久（單核） |
 |---|---|---|---:|---|
 | `burst_loss.py` | A ③⑤ | 新速率和效率相近的舊速率走同樣的通道、同樣約 4 ms 的 burst，比封包遺失：靜止、20、40 km/h（K＝6 dB），與頻偏、直流、截波、相位雜訊、中途雜訊變大 | 42 | 約 1 分鐘（90 個 burst） |
-| `false_header.py` | A ⑥ | 純雜訊有沒有標頭被接受 | 一份 60 s 雜訊，可加份 | 約 20 秒 |
+| `false_header.py` | A ⑥ | 純雜訊有沒有標頭被接受 | 5（各 60 s 雜訊） | 約 20 秒 |
 | `two_nodes_udp.py` | B | 每級雙向各 1 萬包、內容逐位元比；傳輸中切 12／33 | 19 | **會起 node**；沒量過 |
 
 ```bash
 cd experiments/v6_link
-python burst_loss.py list | xargs -P 4 -I{} python burst_loss.py run {} --out results/loss
-python burst_loss.py report results/loss
-seq 0 4 | xargs -P 4 -I{} python false_header.py run {} --out results/noise
-python false_header.py report results/noise
-python two_nodes_udp.py list | xargs -P 2 -I{} python two_nodes_udp.py run {} --out results/nodes
-python two_nodes_udp.py report results/nodes
+python batch.py burst_loss.py --out results/loss --jobs 4
+python batch.py burst_loss.py --out results/loss1000 --jobs 2 --only kmh20-33v12 kmh40-33v12 -- --bursts 1000
+python batch.py false_header.py --out results/noise --jobs 4
+python batch.py two_nodes_udp.py --out results/nodes --only mcs33      # 先單獨一份，確認走得完、沒有殘留程序
+python batch.py two_nodes_udp.py --out results/nodes --jobs 4
+python burst_loss.py report results/loss                                # 另外兩支同樣有 report
 ```
+
+`batch.py` 可以隨時停（Ctrl-C，或對它送 SIGTERM）：先把進行中的幾份停掉（會起 node 的先停 node）再結束。同一行指令再下一次，只跑還沒有結果的；進行中被停的那幾份重頭跑。沒過的也算有結果，要重跑就刪掉它的 JSON。`--` 後面的選項（例如 `--bursts`）不寫在檔名裡，換選項要換資料夾。
 
 - 90 個 burst 夠看出門檻差約 1 dB。「MCS 33 在高 SNR 的遺失不到 MCS 12 的一半」要看千分之幾的遺失，`kmh20-33v12` 與 `kmh40-33v12` 用 `--bursts 1000`（約 12 分鐘）。
 - 60 s 沒有誤判證明不了「一天不到一次」，所以 `false_header.py` 另外由標頭嘗試次數與 CRC 算出每天的預期值與上限。

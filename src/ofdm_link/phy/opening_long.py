@@ -33,8 +33,9 @@ from .header_v5 import (
     sig_symbols,
 )
 from .ofdm import OfdmNumerology, modulate_ofdm, pilot_symbols
-from .opening import KnownCells, OpeningReception
+from .opening import OpeningReception
 from .payload_channel import InitialChannel
+from .payload_layout import KnownCells
 from .sync_long import (
     ACTIVE_CARRIERS,
     LONG_PREAMBLE_SAMPLES,

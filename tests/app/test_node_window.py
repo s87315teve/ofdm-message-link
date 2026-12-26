@@ -37,7 +37,7 @@ class FakeWorker:
         self.attached = "fake"
         return "fake radio"
 
-    def set_gain(self, direction, gain_db):
+    def set_gain(self, direction, gain_db, source=""):
         self.calls.append(("gain", direction, gain_db))
         return gain_db
 

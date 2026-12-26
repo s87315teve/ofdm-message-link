@@ -710,14 +710,16 @@ def test_the_started_sink_stops_at_once_in_an_open_run_and_sorts_uhds_reports(mo
 
         assert tx_stand_in.wait_for(lambda: counted() == (1, 1))
         assert sink.wait_until_drained(1.0)
-        assert sink.send(np.ones(50 * MS, dtype=np.complex64))
-        assert tx_stand_in.wait_for(lambda: usrp.taken == SPP + 2 + 50 * MS)
+        # The run closes itself, with one sample more, just before its air ends: long enough
+        # that a slow look at the counter still finds it open.
+        assert sink.send(np.ones(500 * MS, dtype=np.complex64))
+        assert tx_stand_in.wait_for(lambda: usrp.taken >= SPP + 2 + 500 * MS)
     finally:
         started = time.monotonic()
         sink.stop()
-    # The run had 50 ms to go; nothing more came and the block was stopped at once.
-    assert time.monotonic() - started < 0.04 and usrp.stopped == 1
-    assert usrp.taken == SPP + 2 + 50 * MS
+    # The run had 500 ms to go; nothing more came and the block was stopped at once.
+    assert time.monotonic() - started < 0.2 and usrp.stopped == 1
+    assert usrp.taken == SPP + 2 + 500 * MS
 
 
 @pytest.mark.gnuradio

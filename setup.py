@@ -90,7 +90,7 @@ setup(
                 "third_party/fmt_stub",
             ],
             language="c++",
-            extra_compile_args=[*NATIVE_FLAGS, *LDPC_FLAGS],
+            extra_compile_args=[*NATIVE_FLAGS, "-fno-trapping-math", *LDPC_FLAGS],
         ),
     ],
 )

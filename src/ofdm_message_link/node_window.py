@@ -354,7 +354,8 @@ class NodeWindow(QtWidgets.QWidget):
 
     def _change_rx_gain(self, gain_db: float) -> None:
         try:
-            readback = self._worker.set_gain("rx", self._panel.device_gain_db(gain_db))
+            readback = self._worker.set_gain("rx", self._panel.device_gain_db(gain_db),
+                                             "operator")
         except Exception as error:
             self._panel.show_status(f"gain change failed: {error}", error=True)
             return
@@ -368,7 +369,7 @@ class NodeWindow(QtWidgets.QWidget):
         if self._worker.attached is None:
             return
         try:
-            readback = self._worker.set_gain("tx", gain_db)
+            readback = self._worker.set_gain("tx", gain_db, why)
         except Exception as error:
             self._status.setText(f"TX gain change failed: {error}")
             return

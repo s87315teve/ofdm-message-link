@@ -51,12 +51,15 @@ _STEADY = 1e3
 # of its standard deviations before a model is chosen.
 _CHANGE_MARGIN = 0.5
 _TAPS = SMOOTHING_PRECURSOR_TAPS + CP_LENGTH
+# First minimum of J0 at the top speed, in symbols.
+_LONGEST_PAIR = 3.83 / (2.0 * np.pi * SPEEDS_KMH[-1] * _DOPPLER_PER_KMH * SYMBOL_SAMPLES)
 # Noise relative to the signal is never taken as smaller than this.
 _MIN_NOISE = 1e-6
 # What the ramp is expected to be before looking: 550 Hz of residual frequency
-# offset (radians per symbol) and 30 ppm of clock drift (radians per symbol and carrier).
+# offset (radians per symbol) and 7 ppm of clock drift (radians per symbol and
+# carrier; the radios' clocks are good to 2.5 ppm each).
 _FREQUENCY_SPREAD = 0.05
-_DRIFT_SPREAD = 2e-4
+_DRIFT_SPREAD = 5e-5
 # Common phase: at most 16 symbols averaged, on a kernel cut at +-16 symbols.
 _MAX_DECAY = 15.0 / 17.0
 _KERNEL_HALF = 16
@@ -173,7 +176,7 @@ def _delay_fits() -> tuple[NDArray[np.complex128], NDArray[np.complex128]]:
 def _phase_ramp(pilots: NDArray[np.complex128], snr: float) -> tuple[float, float]:
     """Phase per symbol, and phase per symbol and carrier, of the pilots (modulation removed).
 
-    Products of symbols ``lag`` apart cancel the channel, whatever it is.  The
+    Products of symbols ``lag`` apart cancel the channel, as far as it stands still.  The
     lag doubles up to a quarter to half of the payload, and each step only adds
     what the previous ones left, so no phase has to be unwrapped.  A payload too
     short to tell the ramp from noise gets less of it, down to none.
@@ -203,7 +206,11 @@ def _phase_ramp(pilots: NDArray[np.complex128], snr: float) -> tuple[float, floa
         if 4 * lag > symbols:
             break
         lag *= 2
-    variance = (1.0 / snr + 0.5 / snr**2) / (PILOT_CARRIERS.size * (symbols - lag) * lag**2)
+    # Error of one pilot's phase over ``lag``: noise, and fading at the top speed, which no
+    # averaging over the symbols removes and which looks like a tilt across the carriers.
+    fading = _FADING_SHARE * (1.0 - _fading_correlation(0.0, 1 << symbols.bit_length())[-1, lag])
+    variance = (1.0 / snr + 0.5 / snr**2) / (symbols - lag) + fading
+    variance /= PILOT_CARRIERS.size * lag**2
     frequency *= _FREQUENCY_SPREAD**2 / (_FREQUENCY_SPREAD**2 + variance)
     drift *= _DRIFT_SPREAD**2 / (_DRIFT_SPREAD**2 + variance / spread)
     return float(frequency), float(drift)
@@ -248,8 +255,8 @@ def _time_weights(
 
     For each speed the weights are the linear ones of least error.  Their error
     on a channel that really stands still, or moves at each of the speeds, is
-    known too; the mean change between neighbouring estimates, beyond what their
-    noise explains, says where between those the channel is.  The speed whose
+    known too; the mean change between the estimates, beyond what their noise
+    explains, says where between those the channel is.  The speed whose
     weights do best there is taken.
     """
 
@@ -257,6 +264,7 @@ def _time_weights(
     if count == 1:
         return np.ones((symbols, 1)), None
     size = 1 << symbols.bit_length()
+    moments = np.concatenate(([-first_lag], midamble_positions))  # when each estimate was made
     lags = np.abs(np.arange(symbols)[:, None] - midamble_positions)
     # Correlation (still, then each speed) of every symbol, and of every estimate, with every estimate.
     reach = np.empty((1 + len(SPEEDS_KMH), symbols, count))
@@ -278,15 +286,25 @@ def _time_weights(
     risk = _FADING_SHARE * (1.0 - 2.0 * crossed + spread)
     risk += (np.sum(trial**2, axis=1) @ noise / times)[:, None]
 
-    pair_noise = noise[1:] + noise[:-1]
-    weight = 1.0 / pair_noise
+    # Mean change between estimates.  Each pair is weighted by its change at the top speed against
+    # its noise, and less once that change is larger than the noise: then the close pairs suffice,
+    # and they are the ones that say what lies between two estimates.  Pairs further apart than
+    # the first minimum of J0 at that speed are left out: up to there a faster channel always
+    # changes more.
+    spacing = np.abs(np.subtract.outer(moments, moments))
+    pair_noise = noise[:, None] + noise
+    expected = 2.0 * _FADING_SHARE * (1.0 - among)
+    near = (spacing <= _LONGEST_PAIR) | (spacing <= np.min(spacing[spacing > 0]))
+    weight = near * expected[-1] / (pair_noise + expected[-1]) ** 3
     weight /= np.sum(weight)
-    change = np.mean(np.abs(np.diff(estimates, axis=0)) ** 2, axis=1) / power
-    # A pair's noise is a mean over 20 taps; neighbouring pairs share an estimate.
-    deviation = np.sqrt(1.5 / _TAPS * np.sum((weight * pair_noise) ** 2))
-    measured = weight @ (change - pair_noise) + _CHANGE_MARGIN * deviation
-    neighbour = np.arange(count - 1)
-    expected = 2.0 * _FADING_SHARE * (1.0 - among[:, neighbour, neighbour + 1]) @ weight
+    overlap = (estimates @ np.conj(estimates.T)).real / ACTIVE_CARRIERS.size / power
+    size_of = np.diag(overlap)
+    change = size_of[:, None] + size_of - 2.0 * overlap
+    # The sum is a quadratic form of the estimates; with noise alone, over 20 taps, it varies by:
+    form = 2.0 * (np.diag(np.sum(weight, axis=1)) - weight)
+    deviation = np.sqrt(noise @ form**2 @ noise / _TAPS)
+    measured = np.sum(weight * (change - pair_noise)) + _CHANGE_MARGIN * deviation
+    expected = np.sum(expected * weight, axis=(1, 2))
     chosen = int(np.argmin([np.interp(measured, expected, row) for row in risk]))
 
     weights = (_STEADY + _FADING_SHARE * reach[1 + chosen]) @ inverse[chosen]

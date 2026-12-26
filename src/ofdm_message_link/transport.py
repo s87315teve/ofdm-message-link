@@ -991,6 +991,13 @@ def _hold_running_sinks() -> list[UhdSampleSink]:
     return sinks
 
 
+# Added to the device time read after a gain change before it counts as in effect:
+# UHD may return before the radio chip took the register write, and the receive
+# filters delay the samples a little.  Both are tens of microseconds by design
+# (not measured); 1 ms leaves room.
+GAIN_SETTLE_S = 1e-3
+
+
 class UhdSampleSource:
     """Receive a continuous sample stream from a GNU Radio UHD flowgraph.
 
@@ -1062,6 +1069,7 @@ class UhdSampleSource:
         # IQ recording (iq_record), and the stream offset of the next chunk recv returns.
         self._iq_tap: Any | None = None
         self._recv_offset = 0
+        self._received_before_start = 0
         self.actual_sample_rate: float | None = None
 
     @property
@@ -1117,6 +1125,7 @@ class UhdSampleSource:
         rate = _actual_sample_rate(self._source_block, self._settings.sample_rate)
         self.actual_sample_rate = rate
         self._recv_offset = 0
+        self._received_before_start = self._samples_received
         self._gaps = RxTimeGapCounter(rate)
         self._ingest_multiple = (
             1
@@ -1257,6 +1266,40 @@ class UhdSampleSource:
         gaps = self._gaps
         return None if gaps is None else gaps.device_time_at(offset)
 
+    # The two ends of a gain change (NodeWorker.change_gain), on the control thread:
+    # a counter the sink thread writes, and one device-clock read; neither takes a
+    # lock the receive path holds for longer than a copy of the anchors.
+    def offset_received(self) -> int:
+        """Samples received since :meth:`start`, as a stream offset.
+
+        Samples still on their way (radio, USB, GNU Radio) come after it, so what is
+        done to the radio from now on shows at this offset or later.
+        """
+
+        return self._samples_received - self._received_before_start
+
+    def offset_now(self) -> int | None:
+        """A stream offset by which what was done to the radio until now shows; None if unknown.
+
+        The samples received so far do not tell: those the radio took meanwhile are
+        still on their way.  So the device clock is read (a USB round trip) and put on
+        the stream with the last ``rx_time`` anchor, plus :data:`GAIN_SETTLE_S`.
+        Samples lost since that anchor only make it later than it had to be.
+        """
+
+        gaps, block = self._gaps, self._source_block
+        anchors = () if gaps is None else gaps.anchors()[1]
+        if block is None or not anchors:
+            return None
+        try:
+            seconds = _device_time_now(block)
+        except Exception:  # the gain is set by then: only its record is incomplete
+            return None
+        offset, anchor_seconds, _lost = anchors[-1]
+        elapsed = seconds + GAIN_SETTLE_S - anchor_seconds
+        rate = self.actual_sample_rate or float(self._settings.sample_rate)
+        return max(self.offset_received(), offset + math.ceil(elapsed * rate))
+
     def snapshot(self) -> dict[str, object]:
         faults = (
             None
@@ -1393,12 +1436,12 @@ def _actual_sample_rate(block: Any, requested: float) -> float:
     return float(requested)
 
 
-def _device_time_now(sink_block: Any) -> float:
-    value = sink_block.get_time_now()
+def _device_time_now(block: Any) -> float:
+    value = block.get_time_now()
     seconds = value.get_real_secs() if hasattr(value, "get_real_secs") else value
     seconds = float(seconds)
     if not math.isfinite(seconds):
-        raise TransportError("UHD sink returned an invalid device time")
+        raise TransportError("UHD returned an invalid device time")
     return seconds
 
 

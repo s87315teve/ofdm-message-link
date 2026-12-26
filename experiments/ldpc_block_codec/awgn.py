@@ -35,7 +35,7 @@ from ofdm_link.phy.label_order import mapper_to_nr, nr_to_mapper  # noqa: E402
 from ofdm_link.phy.soft import soft_demap_symbols  # noqa: E402
 
 DATA_SUBCARRIERS = 96
-CURVE = ("bits_per_symbol", "rate_1024", "block_bytes", "base_graph", "copies", "decoder", "iterations")
+CURVE = ("bits_per_symbol", "rate_1024", "block_bytes", "base_graph", "copies", "decoder", "iterations", "scale")
 BATCH = 50
 
 
@@ -106,7 +106,8 @@ def run_point(decoder, plan: BlockCodePlan, args, rate: int, snr_db: float) -> t
             llrs = np.concatenate([
                 soft_demap_symbols(part, mode, noise_variance).llrs for part in np.split(symbols + noise, BATCH)
             ])
-            receptions.append(mapper_to_nr(llrs, plan.bits_per_symbol) * (1 - 2 * mask.astype(np.float32)))
+            llrs = mapper_to_nr(llrs, plan.bits_per_symbol) * (1 - 2 * mask.astype(np.float32))
+            receptions.append(args.scale * llrs)
         failed += decoder.failures(receptions, blocks)
         blocks_sent += BATCH
     return blocks_sent, failed
@@ -116,14 +117,15 @@ def run(args) -> None:
     done: dict[tuple, dict[float, dict]] = {}
     if args.out.exists():
         for line in args.out.read_text().splitlines():
-            point = json.loads(line)
+            point = {"scale": 1.0} | json.loads(line)
             done.setdefault(tuple(point[name] for name in CURVE), {})[point["snr_db"]] = point
     for qm, rate in args.rates:
         probe = BlockCodePlan.for_rate(args.block_bytes, rate / 1024, qm, (qm,), args.base_graph)
         symbols = DATA_SUBCARRIERS * math.ceil(
             probe.total_info_bits * 1024 / (rate * qm * DATA_SUBCARRIERS))
         plan = BlockCodePlan(args.block_bytes, probe.base_graph, qm, (symbols * qm,) * BATCH)
-        curve = (qm, rate, args.block_bytes, plan.base_graph, args.copies, args.decoder, args.iterations)
+        curve = (qm, rate, args.block_bytes, plan.base_graph, args.copies, args.decoder, args.iterations,
+                 args.scale)
         known = done.get(curve, {})
         decoder = None
         efficiency = plan.total_info_bits / symbols
@@ -163,7 +165,7 @@ def report(args) -> None:
     curves: dict[tuple, list[tuple[float, float]]] = {}
     for path in args.files:
         for line in path.read_text().splitlines():
-            point = json.loads(line)
+            point = {"scale": 1.0} | json.loads(line)
             key = tuple(point[name] for name in CURVE) + (point["output_bits"],)
             curves.setdefault(key, []).append((point["snr_db"], point["failed"] / point["blocks"]))
     print("| " + " | ".join((*CURVE, "E", "10 %", "1 %")) + " |")
@@ -195,6 +197,7 @@ def main() -> None:
     runner.add_argument("--copies", type=int, choices=(1, 2), default=1)
     runner.add_argument("--decoder", choices=("native", "sionna"), default="native")
     runner.add_argument("--iterations", type=int, default=20)
+    runner.add_argument("--scale", type=float, default=1.0, help="multiply the LLRs: a wrong noise estimate")
     runner.add_argument("--blocks", type=int, default=3000, help="most blocks per point")
     runner.add_argument("--errors", type=int, default=60, help="a point ends early at this many failed blocks")
     runner.add_argument("--start", type=float, help="first SNR, dB; default the Shannon limit")
