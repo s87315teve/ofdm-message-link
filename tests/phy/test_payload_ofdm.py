@@ -213,6 +213,28 @@ def test_noise_that_rises_within_a_segment_weakens_the_symbols_it_hits():
     assert min(np.mean(size[:71]), np.mean(size[149:])) > 15 * np.mean(size[89:131])
 
 
+def test_a_symbol_whose_phase_jumps_gets_its_own_phase_and_noise():
+    """This node's own signal coming on turns what it receives by 0.3 rad for 10 us (B210)."""
+
+    layout = PayloadLayout(200, 64, 3, 6)
+    bits = random_bits(layout)
+    received = through(modulate(bits, layout), TAPS, 10**-2.6)
+    row = 100
+    start = data_positions(layout)[row] * SYMBOL_SAMPLES
+    calm = demodulate(received, initial_channel(TAPS, 10**-2.6), layout)
+    turned = received.copy()
+    turned[start + 30 : start + 130] *= np.exp(0.4j)
+    hit = demodulate(turned, initial_channel(TAPS, 10**-2.6), layout)
+
+    ratio = hit.noise_variance / calm.noise_variance
+    assert ratio[row] > 4.0
+    np.testing.assert_allclose(np.delete(ratio, row), 1.0, atol=0.15)
+    # Where the hit symbol's bits come out wrong, they are not sure of it.
+    llrs = (hit.llrs * (1.0 - 2.0 * bits)).reshape(200, -1)
+    assert np.min(llrs[row]) > -12.0
+    assert np.min(np.delete(llrs, row, axis=0)) > -12.0
+
+
 def test_the_noise_window_is_cut_at_the_ends_and_filled_up_in_short_payloads():
     error = np.arange(1.0, 31.0)
     noise = _windowed_noise(error, 8.0, 1e6)

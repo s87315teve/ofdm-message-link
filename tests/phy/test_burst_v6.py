@@ -86,10 +86,11 @@ def test_only_the_hit_block_is_lost() -> None:
     blocks, burst = _burst(36, count=6, block_bytes=943)
     stream = _channel(_padded(burst), 28.0)
     layout = burst.plan.layout
-    # An interferer over the middle of the third block.
+    # An interferer over the middle of the third block, for a third of it: 1000 samples
+    # are not enough, the symbols they hit count for little (payload_ofdm, hit symbols).
     middle = 400 + burst.plan.opening_samples + int(layout.sample_count * 2.5 / 6)
     rng = np.random.default_rng(5)
-    stream[middle - 200 : middle + 200] += 3 * (rng.normal(size=400) + 1j * rng.normal(size=400))
+    stream[middle - 800 : middle + 800] += 3 * (rng.normal(size=1600) + 1j * rng.normal(size=1600))
     decoder = StreamingBurstDecoder()
     (received,) = decoder.feed(stream)
     assert received.blocks[2] is None
