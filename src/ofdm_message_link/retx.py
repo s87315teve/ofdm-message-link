@@ -27,6 +27,13 @@ receiver cannot tell: it has just started, or heard nothing for so long that the
 numbers may have gone round, or the STATUS had no room for all that is missing.
 Such bursts stay buffered and their timeout runs.
 
+A transmission nobody reports on counts as lost after a timeout.  It follows the time
+STATUS really take (:meth:`RetxSender._timeout_s`): a peer too busy to decode in time
+would otherwise get everything three times, and be busier still.  Once the timeout reaches
+``lifetime_s`` nothing would be sent again in time, and STATUS that go alone would only
+add to the peer's work: they are twice that apart then (``answers_late``), which still shows
+when the peer is quick again.
+
 Missing bursts alone do not call for a STATUS, only with reliable traffic in the last
 ``lifetime_s``.  A STATUS whose block failed looks like any other loss, so on a bad
 link two idle ends would otherwise answer each other for ever.
@@ -92,7 +99,7 @@ def _behind(newer: int, older: int) -> int:
 class RetxSettings:
     """``link.retx.*`` of the configuration in seconds, and the aggregation's burst air-time cap.
 
-    ``rto_s`` None: from the TX lead.
+    ``rto_s``: the shortest timeout.  None: from the TX lead.
     """
 
     max_retx: int = 2
@@ -106,8 +113,8 @@ class RetxSettings:
         if not 1 <= self.max_retx <= MAX_RETRANSMISSIONS:
             raise ValueError(f"max_retx must be in [1, {MAX_RETRANSMISSIONS}]")
 
-    def timeout_s(self, tx_lead_s: float, long_range: bool) -> float:
-        """How long a transmission may go without any report on it."""
+    def shortest_timeout_s(self, tx_lead_s: float, long_range: bool) -> float:
+        """How long a transmission may go without any report on it, at least."""
 
         if self.rto_s is not None:
             return self.rto_s
@@ -208,6 +215,7 @@ class _Block:
     data: object
     last_id: int  # the burst of its last transmission
     resent: int = 0
+    timeouts: int = 0
     wanted: bool = False  # known or presumed lost, to be sent again
 
 
@@ -245,7 +253,15 @@ class RetxSender:
         self._unanswered = self._reports = 0
         # Both in the order sent.
         self._bursts: dict[int, _Burst] = {}
-        self._flight: dict[int, tuple[float, _Burst, tuple[int, ...]]] = {}
+        # By how often the blocks timed out before: each time they wait twice as long.
+        self._flights: tuple[dict[int, tuple[float, _Burst, tuple[int, ...]]], ...] = tuple(
+            {} for _ in range(settings.max_retx + 1)
+        )
+        # For the timeout: when each burst number was last sent, when the newest one a STATUS
+        # has named was, and how long the STATUS took (mean and mean deviation).
+        self._sent_at: list[float | None] = [None] * BURST_ID_MODULUS
+        self._named_at = -math.inf
+        self._answer_s: tuple[float, float] | None = None
         self._airtimes: deque[tuple[float, float]] = deque()
         self._given_up: deque[GivenUp] = deque(maxlen=MAX_BUFFERED_BURSTS)
         self._counts: Counter[str] = Counter()
@@ -256,6 +272,7 @@ class RetxSender:
         """The transport took a v6 burst.  Every one is reported, whatever it carries."""
 
         self._newest = burst_id
+        self._sent_at[burst_id] = now
         self._advance(now)
         if isinstance(carried, FirstTransmission) and carried.blocks:
             burst = _Burst(
@@ -265,7 +282,7 @@ class RetxSender:
                 {number: _Block(data, burst_id) for number, data in carried.blocks.items()},
             )
             self._bursts[burst_id] = burst
-            self._flight[burst_id] = (now, burst, tuple(burst.blocks))
+            self._flights[0][burst_id] = (now, burst, tuple(burst.blocks))
             self._counts["blocks"] += len(burst.blocks)
             if len(self._bursts) > MAX_BUFFERED_BURSTS:
                 oldest = next(iter(self._bursts.values()))
@@ -283,9 +300,10 @@ class RetxSender:
                 block.resent += 1
                 block.last_id = burst_id
                 block.wanted = False
-            self._flight[burst_id] = (now, burst, numbers)
+            timeouts = max((burst.blocks[number].timeouts for number in numbers), default=0)
+            self._flights[timeouts][burst_id] = (now, burst, numbers)
 
-    def on_status(self, status: Status) -> None:
+    def on_status(self, status: Status, now: float) -> None:
         """Apply one STATUS, new, repeated or late."""
 
         self._unanswered = self._reports = 0
@@ -294,6 +312,7 @@ class RetxSender:
             self._counts["status_ignored"] += 1  # about a burst not sent yet: before a restart
             return
         self._counts["status"] += 1
+        self._measure(latest, now)
         listed = {entry.burst_id: entry for entry in status.entries}
         unknown_age = WINDOW_IDS
         if status.unknown_to is not None:
@@ -317,6 +336,12 @@ class RetxSender:
 
         if self._unanswered >= UNANSWERED_BURSTS:
             self._reports += 1
+
+    @property
+    def answers_late(self) -> bool:
+        """The timeout has reached ``lifetime_s``: nothing would be sent again in time."""
+
+        return self._timeout_s() >= self._settings.lifetime_s
 
     def next_retransmission(self, now: float, current: McsTableEntry) -> Retransmission | None:
         """What to send now ahead of new data, or None.  ``current``: the new data's format.
@@ -346,9 +371,10 @@ class RetxSender:
             block.wanted for burst in self._bursts.values() for block in burst.blocks.values()
         ):
             times.append(self._airtimes[0][0] + AIRTIME_WINDOW_S)
-        if self._flight:
-            sent_at, _, _ = next(iter(self._flight.values()))
-            times.append(sent_at + self._timeout_s())
+        for timeouts, flight in enumerate(self._flights):
+            if flight:
+                sent_at, _, _ = next(iter(flight.values()))
+                times.append(sent_at + self._timeout_s(timeouts))
         return min(times, default=None)
 
     def drain_given_up(self) -> tuple[GivenUp, ...]:
@@ -358,22 +384,45 @@ class RetxSender:
         self._given_up.clear()
         return drained
 
-    def snapshot(self) -> dict[str, int]:
-        """Counters, and what is kept now."""
+    def snapshot(self) -> dict[str, float]:
+        """Counters, the timeout, and what is kept now."""
 
         return {
             **self._counts,
+            "timeout_ms": round(1e3 * self._timeout_s(), 1),
             "buffered_bursts": len(self._bursts),
             "buffered_blocks": sum(len(burst.blocks) for burst in self._bursts.values()),
-            "in_flight": len(self._flight),
+            "in_flight": sum(len(flight) for flight in self._flights),
             "peer_silent": int(self._peer_silent()),
         }
 
     def _peer_silent(self) -> bool:
         return self._reports >= UNANSWERED_REPORTS
 
-    def _timeout_s(self) -> float:
-        return self._settings.timeout_s(self.tx_lead_s, self.long_range)
+    def _measure(self, latest: int, now: float) -> None:
+        """A STATUS names ``latest``.  Every transmission has a number of its own, so its time is
+        certain, also of blocks sent again.  A number named before says nothing new."""
+
+        sent_at = self._sent_at[latest]
+        if sent_at is None or sent_at <= self._named_at:
+            return
+        self._named_at = sent_at
+        took = now - sent_at
+        if self._answer_s is None:
+            self._answer_s = took, took / 2
+        else:  # the smoothing of TCP (RFC 6298)
+            mean, deviation = self._answer_s
+            deviation += (abs(took - mean) - deviation) / 4
+            self._answer_s = mean + (took - mean) / 8, deviation
+
+    def _timeout_s(self, timeouts: int = 0) -> float:
+        """For a transmission of blocks that timed out ``timeouts`` times before."""
+
+        timeout = self._settings.shortest_timeout_s(self.tx_lead_s, self.long_range)
+        if self._answer_s is not None:
+            mean, deviation = self._answer_s
+            timeout = max(timeout, mean + 4 * deviation)
+        return min(timeout * 2**timeouts, self._settings.lifetime_s)
 
     def _fitting(
         self, now: float, burst: _Burst, numbers: list[int], attempt: int, current: McsTableEntry
@@ -409,30 +458,37 @@ class RetxSender:
         while self._bursts:
             burst = next(iter(self._bursts.values()))
             if (
-                now <= burst.sent_at + self._settings.lifetime_s
+                now < burst.sent_at + self._settings.lifetime_s
                 and _behind(self._newest, burst.burst_id) < WINDOW_IDS
             ):
                 break
             self._give_up(burst, tuple(burst.blocks), "expired")
-        timeout = self._timeout_s()
-        while self._flight:
-            burst_id, (sent_at, burst, numbers) = next(iter(self._flight.items()))
-            overdue = now >= sent_at + timeout
-            if not overdue and _behind(self._newest, burst_id) < WINDOW_IDS:
-                break
-            del self._flight[burst_id]
-            waiting = [
-                number for number in numbers
-                if number in burst.blocks
-                and burst.blocks[number].last_id == burst_id
-                and not burst.blocks[number].wanted
-            ]
-            if waiting:
-                self._counts["timeouts"] += len(waiting)
-                self._unanswered += 1
-            if not self._peer_silent():  # else kept until too old: a STATUS may ask for them
-                for number in waiting:
-                    self._lost(burst, number)
+        for timeouts, flight in enumerate(self._flights):
+            timeout = self._timeout_s(timeouts)
+            while flight:
+                burst_id, (sent_at, burst, numbers) = next(iter(flight.items()))
+                overdue = now >= sent_at + timeout
+                if not overdue and _behind(self._newest, burst_id) < WINDOW_IDS:
+                    break
+                del flight[burst_id]
+                self._timed_out(burst_id, burst, numbers)
+
+    def _timed_out(self, burst_id: int, burst: _Burst, numbers: tuple[int, ...]) -> None:
+        waiting = [
+            number for number in numbers
+            if number in burst.blocks
+            and burst.blocks[number].last_id == burst_id
+            and not burst.blocks[number].wanted
+        ]
+        if not waiting:
+            return
+        self._counts["timeouts"] += len(waiting)
+        self._unanswered += 1
+        if self._peer_silent():
+            return  # kept until too old: a STATUS may ask for them
+        for number in waiting:
+            burst.blocks[number].timeouts += 1
+            self._lost(burst, number)
 
     def _lost(self, burst: _Burst, number: int) -> None:
         if burst.blocks[number].resent >= self._settings.max_retx:
@@ -526,13 +582,14 @@ class _Record:
 class RetxReceiver:
     """The receive side: drops duplicates, restores the order, and says what is missing.
 
-    ``long_range`` (this node's control bursts use the long-range opening) may be
-    changed at any time; STATUS are then further apart.
+    ``long_range`` (this node's control bursts use the long-range opening) and
+    ``answers_late`` (:attr:`RetxSender.answers_late` of this node) may be changed at any
+    time; STATUS that go alone are then further apart.
     """
 
     def __init__(self, settings: RetxSettings) -> None:
         self._settings = settings
-        self.long_range = False
+        self.long_range = self.answers_late = False
         self._latest: int | None = None
         self._heard_at = -math.inf
         # The number before the first one known, and when that one came.
@@ -802,6 +859,8 @@ class RetxReceiver:
     # -- STATUS
 
     def _status_interval_s(self) -> float:
+        if self.answers_late:
+            return 2 * self._settings.lifetime_s
         return STATUS_INTERVAL_LONG_S if self.long_range else STATUS_INTERVAL_S
 
     def _want_status(self, at: float) -> None:

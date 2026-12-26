@@ -82,7 +82,7 @@ def _again(receiver, now, burst_id, original, numbers, *blocks) -> tuple[int, ..
 def test_a_reported_block_goes_out_again_unchanged_and_only_max_retx_times() -> None:
     sender = _sender()
     sender.on_sent(5, 0.0, _first(0, 1, 2))
-    sender.on_status(Status(5, (_missing(5, 0, 2),)))
+    sender.on_status(Status(5, (_missing(5, 0, 2),)), 0.045)
     again = sender.next_retransmission(0.05, FAST)
     assert (again.original_burst_id, again.attempt, dict(again.blocks)) == (5, 1, {1: "block 1"})
     assert (again.base_graph, again.block_bytes, again.entry) == (1, BLOCK_BYTES, FAST)
@@ -91,14 +91,14 @@ def test_a_reported_block_goes_out_again_unchanged_and_only_max_retx_times() -> 
     sender.on_sent(6, 0.05, again)
     assert sender.next_retransmission(0.051, FAST) is None
     # The peer had not seen burst 6 yet: this is the old news once more.
-    sender.on_status(Status(5, (_missing(5, 0, 2),)))
+    sender.on_status(Status(5, (_missing(5, 0, 2),)), 0.055)
     assert sender.next_retransmission(0.06, FAST) is None
     # Now it has.
-    sender.on_status(Status(6, (_missing(5, 0, 2),)))
+    sender.on_status(Status(6, (_missing(5, 0, 2),)), 0.09)
     again = sender.next_retransmission(0.10, FAST)
     assert again.attempt == 2
     sender.on_sent(7, 0.10, again)
-    sender.on_status(Status(7, (_missing(5, 0, 2),)))
+    sender.on_status(Status(7, (_missing(5, 0, 2),)), 0.14)
     assert sender.next_retransmission(0.15, FAST) is None
     assert sender.drain_given_up() == (GivenUp(5, (1,), "max_retx"),)
     assert sender.drain_given_up() == ()
@@ -108,10 +108,10 @@ def test_a_reported_block_goes_out_again_unchanged_and_only_max_retx_times() -> 
 def test_good_news_counts_whatever_was_sent_since() -> None:
     sender = _sender()
     sender.on_sent(5, 0.0, _first(0, 1))
-    sender.on_status(Status(5, (_missing(5),)))
+    sender.on_status(Status(5, (_missing(5),)), 0.025)
     again = sender.next_retransmission(0.03, FAST)
     # An older copy did arrive: the queued one is dropped, also between asking and sending.
-    sender.on_status(Status(5, ()))
+    sender.on_status(Status(5, ()), 0.03)
     assert sender.next_retransmission(0.03, FAST) is None
     sender.on_sent(6, 0.03, again)
     assert sender.next_retransmission(0.15, FAST) is None
@@ -121,11 +121,11 @@ def test_good_news_counts_whatever_was_sent_since() -> None:
 def test_a_lost_retransmission_is_known_from_the_original_alone() -> None:
     sender = _sender()
     sender.on_sent(5, 0.0, _first(0))
-    sender.on_status(Status(5, (_missing(5),)))
+    sender.on_status(Status(5, (_missing(5),)), 0.025)
     sender.on_sent(6, 0.03, sender.next_retransmission(0.03, FAST))
     sender.on_sent(7, 0.04)  # a burst without reliable blocks
     unseen = _missing(6, state=BurstState.NOT_SEEN)
-    sender.on_status(Status(7, (_missing(5), unseen)))
+    sender.on_status(Status(7, (_missing(5), unseen)), 0.075)
     assert sender.next_retransmission(0.08, FAST).attempt == 2
 
 
@@ -138,6 +138,80 @@ def test_silence_counts_as_a_loss_after_the_timeout(long_range, timeout) -> None
     assert sender.wake_at(timeout - 0.001, FAST) == pytest.approx(timeout)
     assert tuple(sender.next_retransmission(timeout + 0.001, FAST).blocks) == (0, 1)
     assert sender.wake_at(timeout + 0.001, FAST) == timeout + 0.001
+
+
+def _answered(sender, first_id: int, begin: float, took: float, count: int = 30) -> float:
+    """Bursts without reliable blocks, each confirmed ``took`` later; when the last one was."""
+
+    for step in range(count):
+        sender.on_sent(first_id + step, begin + step * took)
+        sender.on_status(Status(first_id + step), begin + (step + 1) * took)
+    return begin + count * took
+
+
+def _repeated_at(sender, burst_id: int, now: float) -> list[float]:
+    """Milliseconds after its first sending when an unanswered burst goes out again."""
+
+    sender.on_sent(burst_id, now, _first(0))
+    times = []
+    for ms in range(1, 230):
+        again = sender.next_retransmission(now + ms * 1e-3 + 1e-6, FAST)
+        if again is not None:
+            sender.on_sent(burst_id + 1 + len(times), now + ms * 1e-3, again)
+            times.append(ms)
+    return times
+
+
+def test_the_timeout_follows_what_a_status_takes() -> None:
+    sender = _sender()
+    now = _answered(sender, 0, 0.0, 0.045)
+    assert _repeated_at(sender, 100, now) == [70]  # never earlier than the formula says
+    now = _answered(sender, 110, now + 1.0, 0.120)
+    (once,) = _repeated_at(sender, 200, now)
+    assert 120 <= once < 135
+    now = _answered(sender, 210, now + 1.0, 0.300)
+    assert _repeated_at(sender, 300, now) == []  # too slow to be of use
+    now = _answered(sender, 310, now + 1.0, 0.045, count=60)
+    assert _repeated_at(sender, 400, now) == [70]
+
+
+def test_status_that_come_too_late_are_told_apart() -> None:
+    sender = _sender()
+    now = _answered(sender, 0, 0.0, 0.120)
+    assert not sender.answers_late
+    now = _answered(sender, 30, now, 0.250)
+    assert sender.answers_late
+    _answered(sender, 60, now, 0.045)
+    assert not sender.answers_late
+
+
+def test_too_late_a_status_goes_alone_once_in_two_lifetimes() -> None:
+    receiver = RetxReceiver(RetxSettings())
+    receiver.answers_late = True
+    _take(receiver, 0.0, 0, _good(0))
+    assert receiver.status_due_at() == pytest.approx(0.002)  # after a pause: at once
+    receiver.on_status_sent(receiver.pending_status(0.002), 0.002)
+    _take(receiver, 0.010, 1, _good(1))
+    assert receiver.status_due_at() == pytest.approx(0.402)
+    assert receiver.pending_status(0.011).latest_burst_id == 1  # it may ride at any time
+    receiver.on_status_sent(receiver.pending_status(0.011), 0.011)
+    receiver.answers_late = False
+    _take(receiver, 0.020, 2, _good(2))
+    assert receiver.status_due_at() == pytest.approx(0.022)
+
+
+def test_a_block_that_timed_out_waits_twice_as_long() -> None:
+    sender = RetxSender(RetxSettings(), _airtime, v6_entries(), tx_lead_s=0.005)
+    assert _repeated_at(sender, 5, 0.0) == [40, 120]
+
+
+def test_only_the_first_status_that_names_a_burst_is_timed() -> None:
+    sender = _sender()
+    now = _answered(sender, 0, 0.0, 0.045)
+    for late in range(1, 50):
+        sender.on_status(Status(29), now + 0.01 * late)  # repeated
+        sender.on_status(Status(20), now + 0.01 * late)  # overtaken
+    assert sender.snapshot()["timeout_ms"] == 70.0
 
 
 def _unanswered(sender, bursts: int, reports: int) -> None:
@@ -157,9 +231,10 @@ def test_a_peer_that_reports_but_never_sends_a_status_gets_no_repeats() -> None:
     assert sender.next_retransmission(1.08, FAST) is None
     assert sender.snapshot()["peer_silent"] == 1 and sender.snapshot()["buffered_bursts"] == 1
     # A STATUS can still ask for what is kept, and timeouts count again after it.
-    sender.on_status(Status(20, (_missing(20),)))
+    sender.on_sent(21, 1.081)
+    sender.on_status(Status(21, (_missing(20),)), 1.085)
     assert sender.next_retransmission(1.09, FAST).original_burst_id == 20
-    sender.on_sent(21, 1.10, sender.next_retransmission(1.10, FAST))
+    sender.on_sent(22, 1.10, sender.next_retransmission(1.10, FAST))
     assert sender.next_retransmission(1.171, FAST).attempt == 2
     sender.next_retransmission(1.3, FAST)
     assert sender.snapshot()["buffered_bursts"] == sender.snapshot()["in_flight"] == 0
@@ -177,7 +252,7 @@ def test_reports_while_nothing_waits_for_a_status_do_not_count() -> None:
     sender = _sender()
     for number in range(20):
         sender.on_sent(number, 0.001 * number, _first(0))
-    sender.on_status(Status(19))
+    sender.on_status(Status(19), 0.03)
     assert sender.next_retransmission(0.3, FAST) is None  # all of them long overdue
     for _ in range(50):
         sender.on_report()
@@ -188,7 +263,7 @@ def test_reports_while_nothing_waits_for_a_status_do_not_count() -> None:
 def test_nothing_goes_out_again_after_its_lifetime() -> None:
     sender = _sender()
     sender.on_sent(5, 0.0, _first(0))
-    sender.on_status(Status(5, (_missing(5),)))
+    sender.on_status(Status(5, (_missing(5),)), 0.045)
     assert sender.next_retransmission(0.199, FAST) is not None
     assert sender.next_retransmission(0.201, FAST) is None
     assert sender.drain_given_up() == (GivenUp(5, (0,), "expired"),)
@@ -199,7 +274,8 @@ def test_what_the_peer_cannot_tell_stays_buffered() -> None:
     sender = _sender()
     for burst_id in range(60):
         sender.on_sent(burst_id, 0.001 * burst_id, _first(0))
-    sender.on_status(Status(59, (_missing(10, 0), _missing(11), _missing(59)), unknown_to=20))
+    listed = (_missing(10, 0), _missing(11), _missing(59))
+    sender.on_status(Status(59, listed, unknown_to=20), 0.06)
     # 21-58 are confirmed, and 10, which is listed although it is that old.
     assert sender.snapshot()["buffered_bursts"] == 21
     assert sender.next_retransmission(0.06, FAST).original_burst_id == 11
@@ -212,9 +288,9 @@ def test_what_the_peer_cannot_tell_stays_buffered() -> None:
 
 def test_a_status_about_bursts_not_sent_yet_is_ignored() -> None:
     sender = _sender()
-    sender.on_status(Status(700))
+    sender.on_status(Status(700), 0.0)
     sender.on_sent(5, 0.0, _first(0))
-    sender.on_status(Status(6))
+    sender.on_status(Status(6), 0.045)
     assert sender.snapshot()["status_ignored"] == 2
     assert sender.snapshot()["buffered_bursts"] == 1
 
@@ -224,7 +300,7 @@ def test_burst_numbers_wrap_and_are_void_after_half_a_turn() -> None:
     sender.on_sent(1022, 0.0, _first(0))
     sender.on_sent(1023, 0.0, _first(0))
     sender.on_sent(0, 0.0, _first(0))
-    sender.on_status(Status(0, (_missing(1022),)))
+    sender.on_status(Status(0, (_missing(1022),)), 0.005)
     assert sender.snapshot()["buffered_bursts"] == 1
     assert sender.next_retransmission(0.01, FAST).original_burst_id == 1022
     sender.on_sent((1022 + WINDOW_IDS - 1) % BURST_ID_MODULUS, 0.01)
@@ -247,7 +323,7 @@ def test_retransmissions_take_at_most_their_share_of_the_air() -> None:
     sender = _sender()
     for burst_id in range(100):
         sender.on_sent(burst_id, 0.0, _first(0, 1, entry=SLOW))
-    sender.on_status(Status(99, tuple(_missing(i) for i in range(60, 100))))
+    sender.on_status(Status(99, tuple(_missing(i) for i in range(60, 100))), 0.0)
     spent = 0.0
     for step in range(200):
         again = sender.next_retransmission(step * 1e-3, SLOW)
@@ -261,7 +337,7 @@ def test_retransmissions_take_at_most_their_share_of_the_air() -> None:
 def test_one_block_goes_out_however_small_the_share() -> None:
     sender = _sender(max_airtime_share=1e-4)
     sender.on_sent(5, 0.0, _first(0, 1))
-    sender.on_status(Status(5, (_missing(5),)))
+    sender.on_status(Status(5, (_missing(5),)), 0.005)
     again = sender.next_retransmission(0.01, FAST)
     assert tuple(again.blocks) == (0,)
     sender.on_sent(6, 0.01, again)
@@ -395,9 +471,9 @@ def test_a_receiver_that_just_started_confirms_only_what_it_saw(heard_first) -> 
     sender, receiver = _sender(), RetxReceiver(RetxSettings())
     for step in range(10):
         sender.on_sent((heard_first + step - 9) % BURST_ID_MODULUS, 0.001 * step, _first(0))
-    _take(receiver, 0.035, heard_first, _good(9))
-    status = receiver.pending_status(0.037)
-    sender.on_status(decode_status_lcp(decode_lcp(status_lcp(status, src_node=1))))
+    _take(receiver, 0.015, heard_first, _good(9))
+    status = receiver.pending_status(0.017)
+    sender.on_status(decode_status_lcp(decode_lcp(status_lcp(status, src_node=1))), 0.018)
     assert sender.snapshot()["buffered_bursts"] == 9
     again = sender.next_retransmission(0.0701, FAST)
     assert again.original_burst_id == (heard_first - 9) % BURST_ID_MODULUS
@@ -593,7 +669,7 @@ class _End:
             held = tuple(Packet(sequence % 65536, (life, sequence)) for life, sequence in packets)
             outcomes.append(BlockOutcome(True, True, held))
         if burst.status is not None and len(burst.blocks) - 1 not in failed:
-            self.sender.on_status(decode_status_lcp(decode_lcp(burst.status)))
+            self.sender.on_status(decode_status_lcp(decode_lcp(burst.status)), now)
         self._hand_up(
             self.receiver.on_burst(
                 ReceivedBurst(
@@ -606,6 +682,7 @@ class _End:
         )
 
     def tick(self, now: float) -> None:
+        self.receiver.answers_late = self.sender.answers_late  # as RetxNode does
         self._hand_up(self.receiver.release(now), now)
         kept, known = self.sender.snapshot(), self.receiver.snapshot()
         assert kept["buffered_bursts"] <= MAX_BUFFERED_BURSTS
@@ -628,6 +705,8 @@ class _Link:
         self.rng = random.Random(seed)
         self.on_air: list[deque] = [deque(), deque()]  # by receiving end
         self.down: set[int] = set()  # ends that neither hear nor send
+        self.takes_s = [0.0, 0.0]  # what one burst costs a receiver; 64 can wait
+        self.free_at = [0.0, 0.0]
         self.now = 0.0
         self.step = 0
 
@@ -643,9 +722,13 @@ class _Link:
                     while arriving and arriving[0][0] <= now:
                         arriving.popleft()
                     continue
-                while arriving and arriving[0][0] <= now:
+                while arriving and arriving[0][0] <= now and self.free_at[index] <= now:
                     _, burst, failed = arriving.popleft()
+                    self.free_at[index] = max(self.free_at[index], now - TICK_S) + (
+                        self.takes_s[index])
                     end.take(burst, failed, now)
+                while len(arriving) > 64 and arriving[64][0] <= now:
+                    del arriving[64]
                 end.tick(now)
                 if offer_every is not None and self.step % offer_every == 0:
                     end.offer()
@@ -764,6 +847,23 @@ def test_a_very_bad_link_neither_blocks_nor_talks_to_itself() -> None:
     link.finish()
     assert link.lost_share(0, sent_from=good_from) == 0.0
     assert link.lost_share(1, sent_from=good_from) == 0.0
+
+
+def test_a_receiver_too_slow_is_not_given_more_to_do() -> None:
+    link = _Link(_no_loss)
+    link.run(1.0)
+    link.takes_s[1] = 0.0045  # a burst every 4 ms comes in
+    link.run(3.0)
+    slow = link.now
+    end = link.ends[0]
+    assert sum(at > slow - 2.0 for at, _ in end.resent) < 10  # of 500 bursts
+    assert sum(at > slow - 2.0 for at in end.status_alone) <= 10
+    assert end.sender.answers_late
+    link.takes_s[1] = 0.0
+    link.run(2.0)
+    assert not end.sender.answers_late
+    link.finish()
+    assert link.lost_share(0, sent_from=slow + 0.2) == 0.0
 
 
 def test_after_a_second_of_silence_new_data_flows_at_once() -> None:

@@ -1101,12 +1101,16 @@ datagram 會重送，其他的和以前一樣：不重送，也不等。
 | `mode` | `off` | `arq`：重送整塊，收端不合併前後兩次的軟資訊 |
 | `max_retx` | 2 | 一塊最多再送幾次 |
 | `lifetime_ms` | 200 | 從第一次送出算起，超過就放棄 |
-| `rto_ms` | `null` | 對方多久沒消息就當作沒收到。`null` 是自動：2 × TX lead ＋ 30 ms，任一端用遠距 control 時再加 70 ms |
+| `rto_ms` | `null` | 等 STATUS 至少等多久才當作沒收到。`null` 是自動：2 × TX lead ＋ 30 ms，任一端用遠距 control 時是 2 × TX lead ＋ 70 ms。實際等多久見下 |
 | `max_airtime_share` | 0.25 | 重送最多占多少空中時間（每 200 ms 計） |
 | `reorder_hold_ms` | 150 | 收端等前面缺的封包最多多久，過了就先交付後面的 |
 
 - **可靠的和一般的 datagram 不放在同一塊**，各有自己的 sequence。塊的 delimiter 有一個位元（`0x8000`）標明是哪一類。
 - **收到**的意思是塊的 CRC 對，而且裡面每個 MPDU 的 CRC-32 都對。
+- **等多久才當作沒收到**：實測 STATUS 多久回來，取平均＋4 倍變動量（TCP 的算法），不短於 `rto_ms`、不長於 `lifetime_ms`。每個 burst 有自己的
+  編號，所以量的是哪一次很確定，重送的也能量。同一塊每多逾時一次，等的時間加倍。
+- **對方忙不過來時**（等的時間到了 `lifetime_ms`）：不會再有因逾時的重送，這端單獨發的 STATUS 也改成最多每 2 × `lifetime_ms` 一份；搭便車的不限。
+  對方恢復後自己回到平常。
 - **送的順序**：到期的 STATUS、重送、新的 data。STATUS 等 2 ms 看有沒有 burst 可以搭，沒有就自己送一個 control burst；兩份之間至少
   10 ms（遠距 30 ms），不管掉了多少。
 - **重送的 burst** 有自己的 `burst_id`，SIG 後面多一個 SIG2（短開頭 240 samples、遠距 1440），寫明是哪個 burst 的哪幾塊、第幾次。
@@ -1124,6 +1128,7 @@ datagram 會重送，其他的和以前一樣：不重送，也不等。
 | `tx.blocks`、`tx.retransmitted_blocks`、`tx.retransmitted_bursts` | 第一次送出的可靠塊；重送的塊與 burst |
 | `tx.confirmed_blocks`、`tx.given_up_*` | 對方收到的；放棄的（原因在名稱裡） |
 | `tx.timeouts`、`tx.status`、`tx.status_ignored` | 等不到消息的 burst；收到的 STATUS；裡面講的是還沒送過的編號，沒用的 |
+| `tx.timeout_ms` | 現在等多久才當作沒收到；到 `lifetime_ms` 表示對方忙不過來 |
 | `tx.peer_silent` | 1：對方有回報但不回 STATUS，逾時的重送停著 |
 | `tx.airtime_share` | 重送占全部送出 samples 的比例，從啟動算起 |
 | `rx.recovered_blocks`、`rx.duplicate_blocks`、`rx.duplicate_packets` | 靠重送補回來的塊；多送的塊；隔了一段靜默才又來一次的封包（都不會再交付） |

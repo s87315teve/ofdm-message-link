@@ -344,7 +344,7 @@ class RetxConfig:
 
     ``mode`` ``arq``: packets from the reliable ingress are sent again when they are
     lost.  Only bursts of the new air format can be, so it needs ``phy.v6.enabled_tx``.
-    ``rto_ms`` None: from the TX lead.
+    ``rto_ms``: the shortest timeout; None: from the TX lead.
     """
 
     mode: str = "off"

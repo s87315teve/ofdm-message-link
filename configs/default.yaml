@@ -166,8 +166,9 @@ link:
     max_retx: 2
     # From the first transmission on; later the packet is given up.
     lifetime_ms: 200
-    # How long to wait when no report comes at all; null: twice the TX lead plus 30 ms
-    # (70 ms while the control bursts are in the long-range format).
+    # The shortest wait for a report before a block counts as lost; null: twice the TX lead
+    # plus 30 ms (70 ms while the control bursts are in the long-range format).  The wait
+    # follows the time reports really take, up to lifetime_ms.
     rto_ms: null
     # Of any 200 ms, for retransmissions.
     max_airtime_share: 0.25

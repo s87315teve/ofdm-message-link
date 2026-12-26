@@ -141,7 +141,7 @@ class DecodedControl:
 class Retransmitter(Protocol):
     """What ``retx_node.RetxNode`` learns from the controller.  Called without its lock."""
 
-    def on_status(self, status: Status) -> None: ...
+    def on_status(self, status: Status, now: float) -> None: ...
 
     def on_report(self) -> None: ...
 
@@ -711,7 +711,7 @@ class LinkController:
             if decoded.flags & FLAG_CONTROL_ONLY and context.mcs_index is not None:
                 self._retx.set_long_range(peer=mcs_entry(context.mcs_index).opening == "long")
             if decoded.status is not None:
-                self._retx.on_status(decoded.status)
+                self._retx.on_status(decoded.status, self._clock())
             elif decoded.feedback is not None:
                 self._retx.on_report()
         self._emit(events, notify=notify)

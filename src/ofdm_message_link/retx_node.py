@@ -133,9 +133,10 @@ class RetxNode:
         with self._lock:
             return self._receiver.release(now)
 
-    def on_status(self, status: Status) -> None:
+    def on_status(self, status: Status, now: float) -> None:
         with self._lock:
-            self._sender.on_status(status)
+            self._sender.on_status(status, now)
+            self._receiver.answers_late = self._sender.answers_late
         self.wake()
 
     def on_report(self) -> None:

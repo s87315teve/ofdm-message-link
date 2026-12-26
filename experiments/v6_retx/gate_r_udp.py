@@ -20,6 +20,9 @@ of a USRP does, and spoils some.  Every case runs with ``link.retx.mode`` ``arq`
     restart1  15 % lost; node 1, which sends most, is gone from 6 s to 9 s
     restart2  15 % lost; the same with node 2
     alone     15 % lost; only node 1 has link.retx
+    slow      nothing is lost on the way, 40 s; for 25 of them node 2 takes 4.5 times as long as
+              it should for every burst it receives: with ``off`` it just keeps up
+    overload  the same with 6.5 times: with ``off`` it does not keep up either
 
 Traffic, both kinds at once, MCS 33: node 1 sends 80 reliable packets a second of 60-900 bytes
 and 40 ordinary ones; node 2 40 and 20 (none in ``status``).  With ``off`` the node takes them
@@ -46,7 +49,7 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 for _name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
@@ -74,6 +77,9 @@ LEAD_S = 0.020
 RUN_S = 15.0
 QUIET_S = 1.5
 RESTART = (6.0, 9.0)
+SLOW = {"slow": 4.5, "overload": 6.5}
+SLOW_RUN_S = 40.0
+SLOW_S = (5.0, 30.0)
 AFTER_RESTART_S = 1.0  # packets are counted again from here on
 HEADER = struct.Struct(">IHH")  # of a datagram of the UDP transport: burst, number, count
 SILENCE = np.zeros(1000, np.complex64).tobytes()
@@ -81,6 +87,7 @@ PACKET = struct.Struct("!BBI")  # source, reliable, number
 RATES = {1: {1: 80, 0: 40}, 2: {1: 40, 0: 20}}  # node -> reliable? -> packets a second
 CASES = [f"{fault}-{mode}" for fault in (
     "clean", "blocks", "bursts", "outage", "status", "stall", "restart1", "restart2", "alone",
+    "slow", "overload",
 ) for mode in ("arq", "off")]
 # What a RetxNode may keep (docs/01): bursts at the sender, numbers and packets at the receiver.
 LIMITS = {"buffered_bursts": 256, "known_bursts": 512, "held_packets": 2048}
@@ -89,6 +96,32 @@ LIMITS = {"buffered_bursts": 256, "known_bursts": 512, "held_packets": 2048}
 def content(source: int, reliable: int, number: int) -> bytes:
     rng = random.Random(SEED * 1_000_003 + source * 200_000_007 + reliable * 100_000_007 + number)
     return PACKET.pack(source, reliable, number) + rng.randbytes(rng.randint(54, 894))
+
+
+@dataclass(frozen=True)
+class SlowReceiver(UdpDuplexFactory):
+    """The receive thread also sleeps, ``factor`` times what a burst costs it, from ``between[0]``
+    to ``between[1]`` (monotonic).  So the bursts queue as they would on a computer too slow, the
+    same in every run and whatever else this one does."""
+
+    factor: float = 0.0
+    between: tuple[float, float] = (0.0, 0.0)
+
+    def __call__(self):
+        endpoint = super().__call__()
+        source = endpoint.source
+        recv = source.recv
+
+        def slow(timeout: float):
+            chunk = recv(timeout)
+            idle = chunk is None or not chunk.any()
+            if not idle and self.between[0] <= time.monotonic() < self.between[1]:
+                # Measured: 1.0-1.1 ms for a control burst, 1.4 and 1.6 for 480 and 900 bytes.
+                time.sleep(self.factor * (1e-3 + 0.42 * chunk.size / 5e6))
+            return chunk
+
+        source.recv = slow
+        return endpoint
 
 
 class Relay:
@@ -201,7 +234,7 @@ class Traffic:
             thread.start()
 
     def _send(self, key: tuple[int, int]) -> None:
-        rng = random.Random(repr(key))
+        rng = random.Random(f"{SEED} {key}")
         due = time.monotonic()
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as out:
             while self._sending.is_set():
@@ -238,6 +271,7 @@ class Traffic:
 
 def run(case: str, out: Path) -> bool:
     fault, mode = case.split("-")
+    run_s = SLOW_RUN_S if fault in SLOW else RUN_S
     modes = {1: mode, 2: "off" if fault == "alone" else mode}
     started = time.perf_counter()
     config = load_link_config(str(ROOT / "configs/default.yaml"), [str(ROOT / o) for o in OVERLAYS])
@@ -249,6 +283,7 @@ def run(case: str, out: Path) -> bool:
     workers: dict[int, ProcessNodeWorker] = {}
     writers: list[EventLogWriter] = []
     stats: dict[int, list[dict]] = {1: [], 2: []}
+    slow = tuple(begin[0] + 3.0 + at for at in SLOW_S)  # about SLOW_S from the first packet
     with tempfile.TemporaryDirectory() as folder:
 
         def start(node: int, life: int) -> None:
@@ -274,7 +309,11 @@ def run(case: str, out: Path) -> bool:
             worker = workers[node] = ProcessNodeWorker(replace(profile), spec, listener,
                                                        decode_workers=1)
             worker.start()
-            worker.attach_from(UdpDuplexFactory(host="127.0.0.1", tx_port=to, rx_port=listen))
+            factory = UdpDuplexFactory(host="127.0.0.1", tx_port=to, rx_port=listen)
+            if fault in SLOW and node == 2:
+                factory = SlowReceiver(host="127.0.0.1", tx_port=to, rx_port=listen,
+                                       factor=SLOW[fault], between=slow)
+            worker.attach_from(factory)
 
         def end(node: int) -> None:
             worker = workers.pop(node)
@@ -299,7 +338,7 @@ def run(case: str, out: Path) -> bool:
                 for at, act in zip(RESTART, (end, lambda node: start(node, 1)), strict=True):
                     time.sleep(max(0.0, begin[0] + at - time.monotonic()))
                     act(node)
-            time.sleep(max(0.0, begin[0] + RUN_S - time.monotonic()))
+            time.sleep(max(0.0, begin[0] + run_s - time.monotonic()))
             traffic.stop_sending()
             time.sleep(QUIET_S)
         finally:
@@ -314,7 +353,7 @@ def run(case: str, out: Path) -> bool:
         events = {(node, life): read_events(str(path)) for node in ports for life in (0, 1)
                   if (path := Path(folder) / f"{node}-{life}.events").exists()}
     result = {
-        "case": case, "seed": SEED, "seconds_of_traffic": RUN_S,
+        "case": case, "seed": SEED, "seconds_of_traffic": run_s,
         "relay": {f"{node}->{3 - node}": {
             "bursts": relay.bursts, "lost": relay.lost, "damaged": relay.damaged}
             for node, relay in relays.items()},
@@ -367,6 +406,11 @@ def run(case: str, out: Path) -> bool:
         kept = {**last[-1]["retx"]["tx"], **last[-1]["retx"]["rx"]}
         problems += [f"node {node} still has {kept[key]} {key} at the end"
                      for key in ("buffered_bursts", "in_flight", "held_packets") if kept[key]]
+    if fault in SLOW:
+        result["slow"] = _slowed(traffic, slow, begin[0],
+                                 [row for row in events[1, 0] if row["k"] == "sent"], profile)
+        if result["slow"]["normal_again_after_s"] > 1.0:
+            problems.append("not normal 1 s after the slow time")
     result |= {"problems": problems, "passed": not problems,
                "seconds": round(time.perf_counter() - started, 1)}
     write_result(out, case, result)
@@ -419,6 +463,41 @@ def _direction(sent: list[float], got: list[tuple[int, float]], begin: float,
         back = [at for number, at in got if number >= after]
         result["first_delivered_after_restart_s"] = (
             round(min(back) - begin - RESTART[1], 2) if back else None)
+    return result
+
+
+def _slowed(traffic: Traffic, slow: tuple[float, float], begin: float, rows: list[dict],
+            profile) -> dict:
+    """What node 1 sent while node 2 was slow, and when things were normal again: the last
+    ordinary packet lost, or later than 60 ms."""
+
+    result: dict = {"from_s": round(slow[0] - begin, 2), "to_s": round(slow[1] - begin, 2)}
+    for name, reliable in (("ordinary", 0), ("reliable", 1)):
+        sent, got = traffic.sent[1, reliable], dict(traffic.got[1, reliable])
+        during = [n for n, at in enumerate(sent) if slow[0] <= at < slow[1]]
+        result[name] = {
+            "sent": len(during), "lost": sum(n not in got for n in during),
+            "lost_pct": round(100 * sum(n not in got for n in during) / len(during), 2),
+            "lost_by_5_s": [sum(int((sent[n] - slow[0]) // 5) == part for n in during
+                                if n not in got) for part in range(5)],
+            "delay_ms": _spread([got[n] - sent[n] for n in during if n in got])}
+        if not reliable:
+            bad = [at for n, at in enumerate(sent)
+                   if at >= slow[1] and (n not in got or got[n] - at > 0.060)]
+            result["normal_again_after_s"] = round(max(bad, default=slow[1]) - slow[1], 2)
+    # Blocks are not in the events; nearly every burst here has one reliable block at most.
+    first, again, control = [0] * 8, [0] * 8, [0] * 8
+    for row in rows:
+        part = int((row["mono"] - slow[0]) // 5)
+        if row.get("rel") and 0 <= part < 8:
+            first[part] += 1
+        elif (row.get("try") or 1) > 1 and 0 <= part < 8:
+            again[part] += 1
+        elif row["control_only"] and 0 <= part < 8:
+            control[part] += 1
+    result["node_1_sent"] = _air([row for row in rows if slow[0] <= row["mono"] < slow[1]],
+                                 profile)
+    result["bursts_by_5_s"] = {"first": first, "again": again, "control": control}
     return result
 
 
@@ -498,6 +577,22 @@ def report(folder: Path) -> None:
                 print(f"| {case[:-4]} | {name[:4]} | "
                       f"{spread(d['again']['first_to_last_sending_ms'])} "
                       f"| {' + '.join(map(str, d['again'].get('longest', ())))} |")
+    if any("slow" in r for r in found.values()):
+        print("\nWhile node 2 was slow, 1->2 (delays: median / 95 % / longest, ms); sent again: "
+              "bursts in each 5 s from the start of it, of the reliable ones in the same time\n")
+        print("| case | ordinary: lost % | delay | reliable: lost % | delay | sent again "
+              "| normal again after, s | passed |")
+        print("|---|---:|---|---:|---|---|---:|---|")
+        for case, r in found.items():
+            if "slow" in r:
+                d = r["slow"]
+                bursts = d["bursts_by_5_s"]
+                again = ", ".join(f"{a}/{f}" for a, f in zip(bursts["again"], bursts["first"],
+                                                            strict=True))
+                print(f"| {case} | {d['ordinary']['lost_pct']} "
+                      f"| {spread(d['ordinary']['delay_ms'])} | {d['reliable']['lost_pct']} "
+                      f"| {spread(d['reliable']['delay_ms'])} | {again} "
+                      f"| {d['normal_again_after_s']} | {'yes' if r['passed'] else 'NO'} |")
     print("\nOrdinary packets, and air time (ms) of both nodes together\n")
     print("| case | lost % 1->2 | delay 1->2 | data | control | control with STATUS "
           "(bursts; % of the time, node 1 / 2) | sent again | all | against off "
@@ -523,6 +618,7 @@ def report(folder: Path) -> None:
 
 
 def main() -> int:
+    global SEED
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawTextHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -530,11 +626,13 @@ def main() -> int:
     one = commands.add_parser("run")
     one.add_argument("case", choices=CASES, metavar="CASE")
     one.add_argument("--out", type=Path, required=True)
+    one.add_argument("--seed", type=int, default=SEED, help="another draw of losses and traffic")
     commands.add_parser("report").add_argument("folder", type=Path)
     args = parser.parse_args()
     if args.command == "list":
         print("\n".join(CASES))
     elif args.command == "run":
+        SEED = args.seed
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # through run()'s cleanup
         return 0 if run(args.case, args.out) else 1
     else:

@@ -603,6 +603,7 @@ def test_a_status_wakes_both_sleeping_transmit_threads(pair) -> None:
 
 def test_nobody_answers_and_nothing_hangs(pair) -> None:
     one, two = pair()
+    one.retx.set_tx_lead(0.005)  # timeouts after 40 and 80 ms: both repeats fit
     two.lost = lambda number: True
     one.lost = lambda number: number < 2  # the burst with all three, and its first repeat
     for value in range(3):
@@ -624,13 +625,13 @@ def test_a_peer_without_retransmission_soon_gets_no_repeats(v6) -> None:
     report = feedback_lcp(link_report(1, 0.0), 2, 1)
     one.worker.start()
     one.worker.attach(one)
-    for value in range(12):
+    for value in range(16):
         one.worker.submit("t", b"%d" % value, reliable=True)
         time.sleep(0.1)
         one.controller.on_control(report, ControlContext(0.0, 24, None, 0))
     time.sleep(0.3)
     one.worker.stop()
-    assert [_ordinary(item) for item in one.peer.got] == [b"%d" % v for v in range(12)]
+    assert [_ordinary(item) for item in one.peer.got] == [b"%d" % v for v in range(16)]
     again = [n for n, burst in enumerate(one.reported) if burst.is_retransmission]
     counts = one.retx.snapshot()["tx"]
     assert counts["peer_silent"] == 1 and counts["buffered_bursts"] == 0
@@ -679,6 +680,18 @@ def test_every_burst_is_reported_whatever_it_carries(pair, control_mode) -> None
         for burst in one.reported:
             if burst.is_retransmission:
                 assert all(any(unpack_block(b).reliable) for b in burst.carried.blocks.values())
+
+
+def test_a_node_whose_answers_come_late_sends_few_status(v6) -> None:
+    node = _Node(1, v6)
+    for step in range(40):
+        burst = node.transmitter.encode_datagrams(
+            _pieces(node.transmitter, b"x"), reliable={0})
+        node.retx.on_sent(burst, 0.3 * step)
+        node.retx.on_status(retx.Status(burst.burst_id), 0.3 * step + 0.3)
+    assert node.retx._receiver.answers_late
+    assert node.retx.snapshot()["tx"]["timeout_ms"] == 200.0
+    node.receiver.close()
 
 
 def test_a_status_only_burst_starts_no_exchange(pair) -> None:
