@@ -16,7 +16,9 @@ whose header decoded is dropped, and so is one whose own header fails.
 
 An unexpected exception costs one candidate, or, on the detector's thread, the samples
 that thread had not searched: a new detector goes on from there.  ``errors`` counts both.
-Only :data:`MAX_FAILURES_IN_A_ROW` detectors that each failed early end it.
+After :data:`MAX_FAILURES_IN_A_ROW` detectors that each failed early the search pauses:
+every :data:`RETRY_S` one more is tried, which begins with the samples of that moment and
+knows nothing of those before.  ``state`` is ``failed`` until one has lasted.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ import weakref
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from time import monotonic
 
 import numpy as np
 from numpy.typing import NDArray
@@ -38,12 +41,11 @@ from .sync_long import LongCandidate, LongSyncWorker, start_long_sync
 _MAX_HELD_SAMPLES = 2_500_000
 _SPANS_KEPT = 64
 MAX_FAILURES_IN_A_ROW = 5
-# A detector that searched this much (1 s at 10 MS/s) before it failed starts a new row.
-_WORKED_SAMPLES = 10_000_000
-
-
-class LongStreamError(RuntimeError):
-    """The detector failed too often in a row; the stream is not searched any more."""
+# A detector that searched for this long before it failed starts a new row.
+WORKED_S = 1.0
+# The pause before the next try.  It does not grow: a try that fails costs a thread and a
+# scan or so, while the peer is not heard at all for as long as the pause outlasts the fault.
+RETRY_S = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,11 +76,13 @@ class LongStream:
     ) -> None:
         self._config = config
         self._new_detector = new_detector
-        self._use(detector)
-        self._searched = (0, 0)  # by this detector: from, to
+        self._detector: LongSyncWorker | None = None  # None: paused, until _retry_at
+        self._retry_at = 0.0
+        self._use(detector, 0)
+        self.state = "on"
         self.errors = 0
         self.last_error: str | None = None
-        self.restarts = 0
+        self.news: str | None = None  # what the user is to be told; the reader clears it
         self._failures_in_a_row = 0
         self._dropped_before = 0  # by the detectors before this one
         self._settled = 0
@@ -92,9 +96,10 @@ class LongStream:
 
     @property
     def dropped_samples(self) -> int:
-        """Samples not searched because the detector was too far behind, or failed."""
+        """Samples not searched: the detector was too far behind, or failed, or none ran."""
 
-        return self._dropped_before + self._detector.dropped_samples
+        running = 0 if self._detector is None else self._detector.dropped_samples
+        return self._dropped_before + running
 
     @property
     def settled(self) -> int:
@@ -109,6 +114,12 @@ class LongStream:
     def append(self, samples: NDArray[np.complex64], start: int) -> None:
         """The stream's next samples, from absolute offset ``start``; copied once."""
 
+        if self._detector is None and monotonic() >= self._retry_at:
+            self._start_detector(start)
+        if self._detector is None:
+            self._end = self._settled = start + samples.size
+            self._dropped_before += samples.size
+            return
         chunk = np.array(samples, dtype=np.complex64)
         self._chunks.append((start, chunk))
         self._end = start + chunk.size
@@ -120,14 +131,19 @@ class LongStream:
         self._spans.append((start, end))
 
     def take(self) -> list[LongBurst]:
-        """What became complete, by start.  :class:`LongStreamError` once it gives up."""
+        """What became complete, by start."""
 
+        if self._detector is None:
+            return []
         try:
             found, settled = self._detector.take()
         except Exception as error:
             found, settled = [], self._replace_detector(error)
         settled = max(settled, self._searched[0])
         self._searched = (self._searched[0], settled)
+        if self.state == "failed" and self._detector is not None and self._worked():
+            self.state = "on"
+            self.news = "listening for the long-range opening again"
         self._waiting += (hit for hit in found if hit.start >= self._cut)
         self._waiting.sort(key=lambda hit: hit.start)
         done: list[LongBurst] = []
@@ -142,51 +158,82 @@ class LongStream:
             self._needed = self._burst_end = None
         self._settled = max(self._settled, self._waiting[0].start if self._waiting else settled)
         self._release(self._settled)
+        if self._detector is None:  # the samples these wait for are not kept
+            self._forget()
         return done
 
     def wait(self, timeout: float | None) -> bool:
-        """Wait until the detector has seen every sample so far; False on timeout."""
+        """Wait until the detector has seen every sample so far; False on timeout, or paused."""
 
-        return self._detector.wait_idle(timeout)
+        return self._detector is not None and self._detector.wait_idle(timeout)
 
     def restart(self) -> None:
         """The stream was cut: bursts not taken yet are forgotten."""
 
-        self._detector.flush()
+        if self._detector is not None:
+            self._detector.flush()
         self._cut = self._settled = self._end
-        self._chunks.clear()
-        self._waiting.clear()
         self._spans.clear()
-        self._needed = self._burst_end = None
+        self._forget()
 
     def close(self) -> None:
         self._closer()
 
-    def _use(self, detector: LongSyncWorker) -> None:
+    def _forget(self) -> None:
+        self._chunks.clear()
+        self._waiting.clear()
+        self._needed = self._burst_end = None
+
+    def _use(self, detector: LongSyncWorker, start: int) -> None:
         self._detector = detector
+        self._searched = (start, start)  # by this detector: from, to
+        self._began = monotonic()
         # A receiver that is dropped without close() must not leave the thread behind.
         self._closer = weakref.finalize(self, detector.close)
 
+    def _worked(self) -> bool:
+        """Whether this detector searched something, and has lasted."""
+
+        first, last = self._searched
+        return last > first and monotonic() - self._began >= WORKED_S
+
     def _replace_detector(self, error: Exception) -> int:
-        """Go on with a new detector from the next samples; the offset it starts at."""
+        """Go on with a new detector from the next samples, or pause; the offset of that."""
 
         self.note_error(error)
-        first, last = self._searched
-        self._failures_in_a_row = (
-            1 if last - first >= _WORKED_SAMPLES else self._failures_in_a_row + 1
-        )
-        self._dropped_before += self._end - last
+        self._failures_in_a_row = 1 if self._worked() else self._failures_in_a_row + 1
         self.close()
-        detector = (
-            None if self._failures_in_a_row >= MAX_FAILURES_IN_A_ROW else self._new_detector()
-        )
-        if detector is None:
-            raise LongStreamError(self.last_error) from error
-        self.restarts += 1
-        self._dropped_before += self._detector.dropped_samples
-        self._use(detector)
-        self._searched = (self._end, self._end)
+        self._dropped_before += self._end - self._searched[1] + self._detector.dropped_samples
+        self._detector = None
+        if self._failures_in_a_row < MAX_FAILURES_IN_A_ROW:
+            self._start_detector(self._end)
+        else:
+            self._pause()
+        if self._detector is not None:
+            self.news = f"the long-range detector was restarted: {self.last_error}"
         return self._end
+
+    def _start_detector(self, start: int) -> None:
+        """Search from absolute offset ``start`` on; pause if no detector can be had."""
+
+        try:
+            detector = self._new_detector()
+        except Exception as error:  # no thread to be had, for one
+            self.note_error(error)
+            detector = None
+        if detector is None:
+            self._pause()
+        else:
+            self._use(detector, start)
+
+    def _pause(self) -> None:
+        self._retry_at = monotonic() + RETRY_S
+        if self.state != "failed":  # said once, not at every try
+            self.state = "failed"
+            self.news = (
+                "not listening for the long-range opening, "
+                f"trying again every {RETRY_S:g} s: {self.last_error}"
+            )
 
     def _judge(self, candidate: LongCandidate) -> tuple[bool, LongBurst | None]:
         """Whether the candidate's fate is known, and its burst if it is one."""
