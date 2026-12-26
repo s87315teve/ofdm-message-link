@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from typing import Protocol
 
@@ -54,9 +54,11 @@ from .link import (
     OutgoingBurst,
     RateMeter,
     control_mpdu_length,
+    sequence_runs,
 )
 from .plots import PlotBuffers, SpectrumPlot, TrendPlot
 from .radio_panel import RadioPanel
+from .retx import Retransmission, Status
 from .rx_app import _stats_log_backups, _stats_log_max_mb, open_stats_log
 from .transport import set_transport_gain, set_transport_tx_lead
 from .tx_health import tx_health
@@ -136,7 +138,7 @@ class SentRecord:
     message_count: int
     subframe_count: int
     sample_count: int
-    first_sequence: int
+    first_sequence: int | None
     mcs_index: int
     mcs_label: str
     # Only with a BurstPolicy: CONTROL frames in the burst, and whether it
@@ -159,6 +161,10 @@ class SentRecord:
     # the transmit thread; None unless the worker has ``events``.
     mono: float | None = None
     wall: float | None = None
+    # With a Retransmitter only, for the "sent" line: the v6 burst number, the attempt
+    # (2: first retransmission), the burst sent again, the reliable sequences as
+    # link.sequence_runs, and whether a STATUS is in it.
+    retx: dict[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,6 +228,24 @@ class BurstPolicy(Protocol):
     # Never called on udp or Pluto.
 
 
+class Retransmitter(Protocol):
+    """What the transmit worker asks and tells ``retx_node.RetxNode``."""
+
+    wake: Callable[[], None]
+
+    def status(self, now: float, *, control_only: bool) -> tuple[Status, bytes] | None: ...
+
+    def status_due(self, now: float) -> bool: ...
+
+    def next_retransmission(
+        self, now: float, current: McsTableEntry
+    ) -> Retransmission | None: ...
+
+    def wait_s(self, now: float, current: McsTableEntry) -> float | None: ...
+
+    def on_sent(self, burst: OutgoingBurst, now: float) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class _Submitted:
     """One message as it was handed to the worker."""
@@ -229,6 +253,7 @@ class _Submitted:
     source: str
     payload: bytes
     submitted_at: float
+    reliable: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,6 +352,11 @@ class TransmitWorker:
     reported as a ``tx_dropped`` dict (``reason`` ``encode_failed`` or
     ``send_failed``, ``first_sequence`` and ``subframes`` of its datagrams).
     No decision of the worker reads any of it.
+
+    ``retx`` (``node_app`` with ``link.retx``; None, the default, changes nothing) sends
+    lost blocks again.  Then a due STATUS goes first, a retransmission next and new data
+    last, every accepted burst is reported to it, and it can :meth:`wake` the worker out
+    of its wait for data or for a fuller burst.
     """
 
     def __init__(
@@ -340,6 +370,7 @@ class TransmitWorker:
         policy: BurstPolicy | None = None,
         events: Callable[[str, dict], None] | None = None,
         max_queue_wait_s: float | None = None,
+        retx: Retransmitter | None = None,
     ) -> None:
         if max_queue_wait_s is not None and not (
             math.isfinite(max_queue_wait_s) and max_queue_wait_s > 0.0
@@ -348,6 +379,10 @@ class TransmitWorker:
         self._max_queue_wait_s = max_queue_wait_s
         self._transmitter = transmitter
         self._policy = policy
+        self._retx = retx
+        self._woken = False  # guarded by the queue's mutex
+        if retx is not None:
+            retx.wake = self.wake
         self._events = events
         # Logging only (SentRecord): the MCS the latest _fill sized with,
         # the send attempt of the burst in hand, bursts accepted so far.
@@ -446,8 +481,10 @@ class TransmitWorker:
         if sink is not None:
             sink.stop()
 
-    def submit(self, source: str, payload: bytes) -> bool:
+    def submit(self, source: str, payload: bytes, *, reliable: bool = False) -> bool:
         """Queue one message; False (the caller counts it) when the queue is full.
+
+        ``reliable``: it is sent again if it is lost (with ``retx``).
 
         With ``max_queue_wait_s`` also False while the oldest queued message has
         waited longer than that: the worker is not keeping up, and a new message
@@ -463,10 +500,33 @@ class TransmitWorker:
                 self.rejected_queue_wait += 1
                 return False
         try:
-            self._queue.put_nowait(_Submitted(source, payload, now))
+            self._queue.put_nowait(_Submitted(source, payload, now, reliable))
             return True
         except queue.Full:
             return False
+
+    def wake(self) -> None:
+        """From another thread: ``retx`` has something to send, or will earlier than it said."""
+
+        with self._queue.mutex:
+            self._woken = True
+            self._queue.not_empty.notify()
+
+    def _take(self, timeout: float) -> _Submitted | None:
+        """The next message; None after ``timeout``, or as soon as :meth:`wake` is called."""
+
+        try:
+            if self._retx is None:
+                return self._queue.get(timeout=timeout)
+            with self._queue.not_empty:
+                if not self._queue.queue and not self._woken:
+                    self._queue.not_empty.wait(timeout)
+                if self._woken:
+                    self._woken = False
+                    return None
+            return self._queue.get_nowait()
+        except queue.Empty:
+            return None
 
     def _run(self) -> None:
         pending: deque[_Pending] = deque()
@@ -491,18 +551,20 @@ class TransmitWorker:
                 self._stop.wait(0.1)
                 continue
             try:
+                if unsent is None and self._retx is not None:
+                    unsent = self._encode_retx()
                 if unsent is None:
                     if not pending:
-                        try:
-                            first = self._queue.get(timeout=self._idle_timeout())
-                        except queue.Empty:
+                        first = self._take(self._idle_timeout())
+                        if first is None:
                             unsent = self._encode_idle_control()
                             if unsent is None:
                                 continue
                         else:
                             self._admit(pending, first)
                     if unsent is None:
-                        self._fill(pending)
+                        if not self._fill(pending):
+                            continue  # something goes before the data
                         unsent = self._encode_next(pending)
                 # Logging only: which hand-over of this burst this is.
                 if unsent is not tried:
@@ -546,6 +608,8 @@ class TransmitWorker:
                         self.on_air_forgotten += 1
                 self._last_burst_at = handed_at
                 self._plot_buffers.set_samples(unsent.burst.samples)
+                if self._retx is not None:
+                    self._retx.on_sent(unsent.burst, self._clock())
                 self._report(unsent, accepted_at)
                 if self._policy is not None:
                     self._policy_call("on_sent", None, self._policy.on_sent,
@@ -773,8 +837,10 @@ class TransmitWorker:
     def _subframe_cap(self) -> int:
         return self._limits.max_subframes if self._limits.enabled else 1
 
-    def _fill(self, pending: deque[_Pending]) -> None:
+    def _fill(self, pending: deque[_Pending]) -> bool:
         """Move queued messages into ``pending`` until a burst could be full.
+
+        False if ``retx`` has something to send first; what was moved stays there.
 
         Messages are fragmented only once they are about to be planned, so a
         long queue does not turn into a long list of datagrams here, and the
@@ -790,7 +856,7 @@ class TransmitWorker:
                 break
             self._admit(pending, item)
         if not self._limits.enabled or not pending:
-            return
+            return True
         # The effective deadline is the later of the max-wait one and the
         # minimum burst interval since the previous burst; the loop below
         # ends early as soon as the burst cannot take more.
@@ -800,7 +866,7 @@ class TransmitWorker:
         if self._limits.min_burst_interval_s > 0.0 and self._last_burst_at is not None:
             deadlines.append(self._last_burst_at + self._limits.min_burst_interval_s)
         if not deadlines:
-            return
+            return True
         deadline = max(deadlines)
         # Sized at the entry the burst will get: a policy's, not the
         # transmitter's active one (node_app never changes that one).
@@ -811,19 +877,29 @@ class TransmitWorker:
             self._planned_mcs = planned.index
         while len(pending) < cap and not self._stop.is_set():
             datagrams = [piece.datagram for piece in pending]
-            if self._transmitter.plan_burst(datagrams, self._limits, entry) < len(datagrams):
-                return  # already more than one burst holds; waiting gains nothing
-            remaining = deadline - self._clock()
+            if self._transmitter.plan_burst(
+                datagrams, self._limits, entry, **self._classes(pending)
+            ) < len(datagrams):
+                return True  # already more than one burst holds; waiting gains nothing
+            now = self._clock()
+            remaining = deadline - now
             if remaining <= 0.0:
-                return
-            try:
-                item = self._queue.get(timeout=self._poll_wait(remaining))
-            except queue.Empty:
+                return True
+            if self._retx is not None:
+                wait = self._retx.wait_s(now, self._last_entry())
+                if wait is not None and not self._policy_failed:
+                    if wait <= 0.0:
+                        return False
+                    remaining = min(remaining, wait)
+            item = self._take(self._poll_wait(remaining))
+            if item is None:
                 if self._in_flight:
                     self._poll_on_air(self.sink)
-                    continue
-                return
+                elif self._retx is None:
+                    return True
+                continue
             self._admit(pending, item)
+        return True
 
     def _fill_entry(self) -> McsTableEntry | None:
         """The entry ``_fill`` sizes the burst with; None means the active one.
@@ -845,6 +921,29 @@ class TransmitWorker:
         if isinstance(entry, McsTableEntry) and why_not_sendable(entry, v6_tx=True) is None:
             return entry
         return None
+
+    def _last_entry(self) -> McsTableEntry:
+        """The format of the data now: what a retransmission must not be faster than."""
+
+        return self._fill_entry() or self._transmitter.active_mcs_entry
+
+    def _encode_retx(self) -> _Encoded | None:
+        """What goes before new data: a STATUS that is due, then blocks to send again."""
+
+        now = self._clock()
+        if self._policy is not None and self._retx.status_due(now):
+            plan = self._policy_call(
+                "control_plan", ControlPlan(), self._policy.control_plan, now, idle=True
+            )
+            encoded = self._policy_call(
+                "control_entry", None, self._encode_control, plan.payloads
+            )
+            if encoded is not None:
+                return encoded
+        again = self._retx.next_retransmission(now, self._last_entry())
+        if again is None:
+            return None
+        return _Encoded(self._transmitter.encode_retransmission(again), ())
 
     def _encode_next(self, pending: deque[_Pending]) -> _Encoded:
         """Plan and encode the next burst from the head of ``pending``.
@@ -883,12 +982,14 @@ class TransmitWorker:
             self._limits,
             entry,
             extra_mpdu_lengths=[control_mpdu_length(payload) for payload in payloads],
+            **self._classes(pending),
         )
         pieces = tuple(pending.popleft() for _ in range(take))
         before = None if self._events is None else self._next_sequence()
         try:
             burst = self._transmitter.encode_datagrams(
-                [piece.datagram for piece in pieces], entry=entry, control_payloads=payloads
+                [piece.datagram for piece in pieces], entry=entry, control_payloads=payloads,
+                **self._classes(pieces), **self._status(control_only=False),
             )
         except Exception:
             # Encoding is deterministic: the same pieces would fail again on
@@ -932,7 +1033,11 @@ class TransmitWorker:
         if self._policy_failed:
             self._policy_failed = False
             return _ERROR_BACKOFF_S
-        wait = self._policy_call("idle_wait_s", None, self._policy.idle_wait_s, self._clock())
+        now = self._clock()
+        wait = self._policy_call("idle_wait_s", None, self._policy.idle_wait_s, now)
+        if self._retx is not None:
+            retx_wait = self._retx.wait_s(now, self._last_entry())
+            wait = min((w for w in (wait, retx_wait) if w is not None), default=None)
         # At least 1 ms, so a policy that stays due without a plan cannot spin.
         return self._poll_wait(0.1 if wait is None else min(0.1, max(0.001, float(wait))))
 
@@ -955,9 +1060,36 @@ class TransmitWorker:
     def _encode_control(self, payloads: tuple[bytes, ...]) -> _Encoded:
         assert self._policy is not None
         burst = self._transmitter.encode_datagrams(
-            (), entry=self._policy.control_entry(), control_payloads=tuple(payloads)
+            (), entry=self._policy.control_entry(), control_payloads=tuple(payloads),
+            **self._status(control_only=True),
         )
         return _Encoded(burst, ())
+
+    # What ``retx`` adds to the transmitter's arguments; nothing without it.
+
+    def _classes(self, pieces: Iterable[_Pending]) -> dict[str, frozenset[int]]:
+        if self._retx is None:
+            return {}
+        return {"reliable": frozenset(
+            index for index, piece in enumerate(pieces) if piece.message.reliable
+        )}
+
+    def _status(self, *, control_only: bool) -> dict[str, tuple[Status, bytes] | None]:
+        if self._retx is None:
+            return {}
+        return {"status": self._retx.status(self._clock(), control_only=control_only)}
+
+    def _retx_fields(self, burst: OutgoingBurst) -> dict[str, object] | None:
+        if self._retx is None:
+            return None
+        again = burst.carried if burst.is_retransmission else None
+        return {
+            "bid": burst.burst_id,
+            "try": 1 if again is None else 1 + again.attempt,
+            "orig_bid": None if again is None else again.original_burst_id,
+            "rel": sequence_runs(burst.sequences[index] for index in burst.reliable),
+            "status": burst.status is not None,
+        }
 
     def _report(self, sent: _Encoded, accepted_at: tuple[float, float] | None = None) -> None:
         burst = sent.burst
@@ -966,7 +1098,7 @@ class TransmitWorker:
         if not sent.pieces:
             self._bridge.sent.emit(
                 SentRecord(
-                    source="control",
+                    source="control" if burst.control_only else "retx",
                     text="",
                     byte_count=0,
                     message_count=0,
@@ -976,13 +1108,14 @@ class TransmitWorker:
                     mcs_index=burst.mcs_index,
                     mcs_label=describe_mcs_entry(mcs_entry(burst.mcs_index)),
                     control_subframes=len(burst.control_sequences),
-                    control_only=True,
+                    control_only=burst.control_only,
                     control_sequence=control_sequence,
                     standalone=sent.standalone,
                     attempt=self._attempt,
                     n=self._accepted_bursts,
                     mono=mono,
                     wall=wall,
+                    retx=self._retx_fields(burst),
                 )
             )
             return
@@ -1005,6 +1138,7 @@ class TransmitWorker:
                 n=self._accepted_bursts,
                 mono=mono,
                 wall=wall,
+                retx=self._retx_fields(burst),
             )
         )
 

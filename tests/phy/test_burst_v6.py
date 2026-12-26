@@ -7,7 +7,12 @@ import pytest
 
 from ofdm_link.phy.burst import BurstConfig, BurstDecodeError
 from ofdm_link.phy.burst_v5 import encode_burst_v5
-from ofdm_link.phy.burst_v6 import DecodedBlocksBurst, encode_burst_v6, read_v6_header
+from ofdm_link.phy.burst_v6 import (
+    DecodedBlocksBurst,
+    encode_burst_v6,
+    plan_received,
+    read_v6_header,
+)
 from ofdm_link.phy.header_v6 import V6Header
 from ofdm_link.phy.mcs_table import mcs_entry, v6_entries
 from ofdm_link.phy.streaming import StreamingBurstDecoder, decode_burst_segment
@@ -126,7 +131,7 @@ def test_a_receiver_says_what_it_does_not_support() -> None:
         (V6Header(24, 32, 1053, 1, 0), "exceeds"),
     ):
         with pytest.raises(BurstDecodeError, match=message):
-            read_v6_header(header.to_body())
+            plan_received(read_v6_header(header.to_body()))
 
 
 def test_a_burst_brings_a_sample_of_its_constellation() -> None:

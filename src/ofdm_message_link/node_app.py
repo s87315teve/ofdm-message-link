@@ -292,6 +292,8 @@ class NodeMonitor:
                     "received": la.get("feedback_received"),
                     "stale": la.get("feedback_stale"),
                 },
+                # Only with link.retx: what was sent again, given up, held back.
+                **({"retx": stats["retx"]} if "retx" in stats else {}),
                 "cpu": stats.get("cpu"),
                 "device": stats.get("device"),
                 "dropped_events": stats.get("dropped_display_events"),
@@ -581,6 +583,8 @@ def build_spec(args, setup: node_options.NodeSetup) -> NodeSpec:
         robust_mcs=setup.resolved.config.la.robust_mcs,
         robust_mcs_long=setup.resolved.config.la.robust_mcs_long,
         control_mode=ControlModeSettings(**asdict(setup.resolved.config.la.control)),
+        retx=setup.resolved.config.retx,
+        reliable_ingress_port=setup.reliable_ingress_port,
     )
 
 
@@ -757,6 +761,7 @@ def open_events(args, setup: node_options.NodeSetup, spec: NodeSpec, factory):
         # la.control.mode when control bursts follow it (v6_tx), else null.
         "control_mode": spec.control_mode.mode if spec.v6_tx else None,
         "robust_mcs_long": spec.robust_mcs_long if spec.v6_tx else None,
+        "retx_mode": spec.retx.mode,
         "long_rx": (setup.resolved.config.phy.v6.long_rx
                     and native_backend.long_rx_problem() is None),
         "ldpc_module": native_backend.new_format_modules(transmit=False)[0],

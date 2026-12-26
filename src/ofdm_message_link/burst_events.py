@@ -85,8 +85,9 @@ HEADER_OUTCOMES = ("ok", "fail", "invalid")
 PAYLOAD_OUTCOMES = ("ok", "fcs_fail", "fail", "abandoned", "dropped", None)
 #: ``kind`` of a decoded payload: ``data`` (at least one of our DATA frames),
 #: ``control`` (control frames only), ``own`` (this node's own transmitter,
-#: dropped), ``foreign`` (CRC-valid frames that are not ours), ``other``.
-KINDS = ("data", "control", "own", "foreign", "other", None)
+#: dropped), ``foreign`` (CRC-valid frames that are not ours), ``retx`` (a
+#: retransmission), ``other``.
+KINDS = ("data", "control", "own", "foreign", "retx", "other", None)
 
 
 class BurstEvent(NamedTuple):
@@ -124,7 +125,10 @@ BURST_FIELDS = BurstEvent._fields[:-1]
 #: 0-1023), ``try`` (1: first transmission), ``orig_bid`` (of a retransmission),
 #: ``blk_n``, ``blk_ok``, ``blk_comb`` (blocks sent, decoded, and decoded only by combining),
 #: ``mid`` (data symbols between midambles) and ``sinr_db`` (SNR over the whole burst, on
-#: the scale of ``snr_db``).
+#: the scale of ``snr_db``).  One with reliable packets also has ``rel``: their sequences,
+#: ``[[first, count], ...]``.  With ``link.retx`` the ``sent`` lines have ``bid``, ``try``,
+#: ``orig_bid``, ``rel`` and ``status`` too, so a packet's first transmission, the one that arrived and
+#: those that never did can be told apart afterwards.
 V6_FIELDS = ("fmt", "pre", "bid", "try", "orig_bid", "blk_n", "blk_ok", "blk_comb", "mid",
              "sinr_db")
 
@@ -631,6 +635,7 @@ class EventLogWriter:
             "control_only": control_only,
             "standalone": bool(record.standalone),
             "attempt": record.attempt,
+            **(record.retx or {}),
         }, mono=mono, wall=record.wall)
 
     def _readback(self, stats: dict[str, Any]) -> None:

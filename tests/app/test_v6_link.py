@@ -11,7 +11,7 @@ import pytest
 from stream_fixtures import MEASUREMENT, deliver, profile, v5_stream
 from test_v5_link import _Bridge, _RecordingSink, _wait_for
 
-from ofdm_link.phy.ampdu import pack_blocks, subframe_length, unpack_blocks
+from ofdm_link.phy.ampdu import pack_blocks, subframe_length, unpack_block
 from ofdm_link.phy.mcs_table import mcs_entry
 from ofdm_message_link.aggregation import AggregationLimits, block_layouts, plan_blocks
 from ofdm_message_link.burst_events import (
@@ -53,10 +53,11 @@ def test_blocks_hold_whole_packets_and_give_them_back(seed) -> None:
         for layout in block_layouts(tuple(sizes)):
             blocks = pack_blocks(mpdus, layout.block_bytes, layout.counts)
             assert {len(block) for block in blocks} == {layout.block_bytes}
-            assert unpack_blocks(blocks).mpdus == tuple(mpdus)
-            # A lost block costs exactly its own packets.
-            first = layout.counts[0]
-            assert unpack_blocks((None, *blocks[1:])).mpdus == tuple(mpdus[first:])
+            contents = [unpack_block(block) for block in blocks]
+            # So a lost block costs exactly its own packets.
+            assert [len(content.mpdus) for content in contents] == list(layout.counts)
+            assert [mpdu for content in contents for mpdu in content.mpdus] == mpdus
+            assert all(content.complete for content in contents)
 
 
 def test_a_short_control_frame_does_not_take_a_block_of_its_own() -> None:

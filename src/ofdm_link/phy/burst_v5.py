@@ -52,7 +52,7 @@ from .burst import (
     _require_config,
     realignment_shifts,
 )
-from .burst_v6 import DecodedBlocksBurst, decode_v6_payload, read_v6_header
+from .burst_v6 import DecodedBlocksBurst, decode_v6_payload, plan_received, read_v6_header
 from .channel import (
     _TRAINING_BPSK_V1,
     SMOOTHING_RESIDUAL_LIMIT,
@@ -555,7 +555,10 @@ def probe_v5_burst(
     except (V5HeaderDecodeError, ValueError) as error:
         raise BurstDecodeError(f"fixed signaling header decode failed: {error}") from error
     if sig_format_version(body) == V6_FORMAT_VERSION:
-        required = stf_start + read_v6_header(body)[1].sample_count
+        header = read_v6_header(body)
+        if header.has_sig2:  # the full decoder reads the second header
+            return None
+        required = stf_start + plan_received(header).sample_count
         return required if required > values.size else None
     header = _v5_header(body, rx.max_psdu_bytes)
     entry = mcs_entry(header.mcs_index)

@@ -121,6 +121,7 @@
 | `radio` | `adapter`（`uhd` 才能用 `--transport uhd`）、預設 gain 與 antenna、clock source |
 | `acceleration` | `decode_workers`、`cpu_cores`、`rx_min_feed_samples`、`rx_max_merge_wait_ms`：decode worker 數、NumPy 的 thread 數與接收端 feed 的大小，見下 |
 | `duplex` | 只有 `node_app` 讀（選用）：`mode`、`control_mcs_index`、`nodes`，見下 |
+| `link` | 只有 `node_app` 讀（選用）：`retx`，掉了的塊要不要再送（[7.13 節](#713-自動重送linkretx)） |
 | `la` | 只有 `node_app` 讀（選用）：`robust_mcs`（預設 8），「一定到得了」的 MCS。每個 symbol 的 bit 數在它的 1.75 倍以內都算穩：設 8 時是 8、9（和新格式的 24、27），設 24 也是。Data 比這快時，feedback 每 100 ms 至少另外走一次穩的 burst（7.8 節）。`robust_mcs_long` 與 `control` 只在 `phy.v6.enabled_tx` 開著時有用，見 7.12 節 |
 
 `simulation` 區段是 PHY 測試用的 channel 模型參數。`node`、`network` 與 `mac` 的其他欄位是設定 schema
@@ -568,6 +569,7 @@ process 默默分流。
 | `--events-lock-timeout S` | 配合 `--events`：串流時間連續 S 秒沒有收到 peer 的 header 就算失鎖，預設 1.0 |
 | `--ready-file PATH` | 兩個方向都在跑時建立，停止時刪除 |
 | `--ingress-port` / `--egress-host` / `--egress-port` | 覆寫依 node 的預設 |
+| `--reliable-ingress-port` | 掉了要重送的 datagram 從這裡進來，預設 52215（node 2 是 52225）；只有 `link.retx.mode: arq` 時才開（[7.13 節](#713-自動重送linkretx)） |
 | `--udp-listen-port` / `--udp-peer-port` | `--transport udp` 的 sample ports，預設自己與 peer 的 base+4 |
 | `--enable-rf` / `--acknowledgement` | `--transport pluto` 與 `uhd` 必要，和 `tx_app` 相同 |
 | Aggregation | `--aggregation`、`--aggregation-max-subframes`、`--aggregation-max-wait-ms`、`--min-burst-interval-ms`、`--max-burst-airtime-ms`，與 `tx_app` 相同（7.1 節） |
@@ -917,7 +919,7 @@ listener callback（見 `node_engine.ProcessNodeWorker`），或在自己的程�
 | `peak`、`clip` | burst 的 samples 裡最大的 `|I|` 或 `|Q|`（header 失敗時只看 fixed header 那一段）；`clip = peak ≥ 1900/2048`（與 `rx_app` 相同） |
 | `hdr` | `ok`（CRC 檢查過的 header）、`fail`（header 解碼失敗）、`invalid`（找到 preamble，但因為其他原因沒有可用的 header） |
 | `pl` | `ok`、`fcs_fail`（v5 PSDU 的 FCS 失敗，CRC 正確的 subframes 仍會交付）、`fail`（沒有 payload）、`abandoned`（過載保護放棄）、`dropped`（過載保護沒有解）、`null`（header 不是 `ok`，沒有嘗試 payload） |
-| `kind` | payload 解出來時：`data`（至少一個自己 link 的 DATA frame）、`control`（只有 control frame）、`own`（自己 TX 的洩漏，被丟掉）、`foreign`（CRC 正確但不是我們的）、`other` |
+| `kind` | payload 解出來時：`data`（至少一個自己 link 的 DATA frame）、`control`（只有 control frame）、`own`（自己 TX 的洩漏，被丟掉）、`foreign`（CRC 正確但不是我們的）、`retx`（重送的 burst，7.13 節）、`other` |
 | `mcs`、`seq`、`sf_ok`、`sf_bad`、`lost`、`fcs` | burst 的 MCS、第一個 DATA sequence、CRC 正確與錯誤的 subframes、這個 burst 之前不見的 DATA sequence 數、PSDU 的 FCS 是否通過。header 失敗或 payload 沒解出來時是 `null`（MCS 也是，header 的 MCS 沒有往外送） |
 | `nv_sig`、`nv_dec` | v2.3.0 之後：decoder 本來就量的兩個雜訊變異數，和 `noise_var` 同單位（每個 sample，線性），4 位有效數字。LLR 用的雜訊（預設 `llr_noise_source: max`）是 `nv_sig` 與 channel smoothing 合併後的 LTF 雜訊兩者較大的那個；`nv_dec` 是合併**前**的原始 L1 − L2，不是 LLR 直接用的值。`nv_sig` 是 SIG 解出來之後，它的 144 個已知 BPSK symbol 的決策導向誤差（等化前），含 LTF 差值看不到的通道估計誤差、TX 失真、IQ 不平衡，所以乾淨的鏈路上通常比 `noise_var` 高一點；`nv_dec` 是和 `noise_var` 同一個 L1 − L2 公式，但兩個 FFT window 跟 decoder 一樣提早 `start` 行的 `fft_backoff_samples` 個 sample。用途：`noise_var` 突然變高時，`nv_dec` 也高表示 L1、L2 本身不一樣（不是 FFT window 晚了吃到下一個 symbol）；`nv_sig` 跟著高表示 SIG 也受到影響，只有 LTF 受影響時 `nv_sig` 只會經過通道估計漏進一部分（合成訊號上，多出來的量約是 `noise_var` 多出來的 0.2 倍，蓋到 SIG 時約 1.4 倍）。只有 v5、payload 有交出 burst（`pl` 是 `ok` 或 `fcs_fail`）時有值，其他是 `null`；量出來不是正的有限數時也是 `null`（只是診斷值，不影響 burst 交不交付）。`nv_dec` 的解讀前提是 `snr_fft_advance_samples` 是 0；它等於 `fft_backoff_samples` 時 `nv_dec` 和 `noise_var` 完全相同。不需要額外計算：兩個值本來就在 decoder 裡算好，只是多傳出來。每行多約 38 bytes：demo 負載下（約 27–31 burst/s）每秒約 1–1.2 kB，高負載 65–67 burst/s 約 2.5 kB/s。**這兩欄加入時沒有升版本號**（v2.3.0 之後、v2.4.0 之前的 main 寫的檔，`package_version` 仍是 2.3.0；`package_version`
 2.4.0 起的檔一定有），分辨 2.3.0 的新舊檔要看 `start` 行有沒有 `fft_backoff_samples`（或 `burst_fields` 有沒有 `nv_sig`），或 `burst` 行有沒有 `nv_*` key |
@@ -929,7 +931,8 @@ listener callback（見 `node_engine.ProcessNodeWorker`），或在自己的程�
 |---|---|
 | `fmt`、`pre` | `v6`；開頭種類 `short` 或 `long`（MCS 20–23）。`long` 的標頭沒解出來時也有這一行，只有這兩個欄位 |
 | `bid` | SIG 的 burst 編號 0–1023，每個新格式 burst 加一 |
-| `try`、`orig_bid`、`blk_comb` | 第幾次傳送、重送時原本的編號、合併後才解出的塊數。還沒有重送，固定是 1、`null`、0 |
+| `try`、`orig_bid`、`blk_comb` | 第幾次傳送（1 是第一次）、重送時原本的編號、合併後才解出的塊數（還沒有合併，固定是 0） |
+| `rel` | 裡面有可靠封包（7.13 節）時才有：它們的 sequence，`[[第一個, 幾個], …]` |
 | `blk_n`、`blk_ok` | 塊數與解對的塊數 |
 | `mid` | 每幾個資料 symbol 一個中間訓練符號 |
 | `sinr_db` | 整個 burst（SIG、pilot、中間符號）量到的 SNR，和 `snr_db` 同一個刻度；比它低很多表示 preamble 看不到的誤差（移動、截波、中途的干擾） |
@@ -967,6 +970,9 @@ burst 與 lead time，`node_app` 的 `--tx-lead-ms`，預設 50 ms）；Pluto �
 | `sample_count` | burst 的 samples，含前後 guard |
 | `control_only`、`standalone` | 只有 CONTROL frame；`standalone` 是 policy 為了 feedback 在排隊的 data 之前先送的 control-only burst（閒置時的 control burst 是 `false`） |
 | `attempt` | 第幾次交給 transport 時被接受：1 是第一次；大於 1 表示前面的 send 失敗而保留重送（`retry_failed_send` 的 transport），或 radio 在接受它之前被 detach，換了 radio 後再送。重送的是同一份 samples、同樣的 sequence 與 MCS，所以一個 burst 仍只有一行 `sent` |
+
+開著 `link.retx` 時 `sent` 多五個欄位：`bid`（舊格式是 `null`）、`try`、`orig_bid`、`rel` 的意思同 `burst` 行，`status` 是裡面有沒有 STATUS。重送的 burst 的
+`first_sequence` 是 `null`、`subframes` 是 0。兩端的檔案用 `rel` 對起來，就能分出第一次就到、重送才到與最後仍不見的封包。
 
 `tx_dropped` 的欄位：`reason`（`encode_failed` 或 `send_failed`）、`first_sequence`、`subframes`、`control_subframes`、
 `control_sequence`、`mcs`、`attempt`（`send_failed` 是最後一次失敗的 attempt；`encode_failed` 是 0）。`encode_failed` 的
@@ -1042,7 +1048,7 @@ symbol。長度由 `phy/burst_plan.py` 從 SIG 的欄位算出，TX、RX 與 air
 | 21:15 | `scrambler_seed` | 1–127；兩個 node 仍各用一半 |
 | 14:13 | payload format | 0 |
 | 12:11 | 中間訓練符號 | 0、32、64、128 |
-| 10 | 後面有沒有 SIG2 | 重送用。欄位已定義，RX 目前拒絕 |
+| 10 | 後面有沒有 SIG2 | 重送的 burst（7.13 節） |
 | 9:0 | `burst_id` | 每個新格式 burst 加一 |
 
 **塊**：payload 是 1–32 個一樣長的塊，每塊自己一個 LDPC（TS 38.212）與 CRC，壞一塊只丟那一塊。一塊是一個小 A-MPDU
@@ -1075,5 +1081,47 @@ NR 是一段接一段。
 
 統計：`rx.decoder` 多 `detected_long_candidates`、`long_rx_dropped_samples`（遠距偵測來不及看的 samples）、`bursts_v6`、`v6_blocks_ok`、`v6_blocks_failed`；有壞塊的 burst 記在 `crc_failures` 與
 `psdu_fcs_failures`。視窗的 constellation 對新格式的 burst 是等化後 symbol 的抽樣，每個 burst 最多 512 個。
+
+## 7.13 自動重送（`link.retx`）
+
+`node_app` 的收端告訴發端哪些塊沒收到（STATUS，一種 CONTROL payload），發端再送一次。**預設關**；關著時送出的 samples、事件與
+統計和沒有這個功能時一樣。要送新格式（`phy.v6.enabled_tx: true`）才能開，兩端都要開。只有從 `--reliable-ingress-port` 進來的
+datagram 會重送，其他的和以前一樣：不重送，也不等。
+
+| `link.retx` 的 Key | 預設 | 說明 |
+|---|---|---|
+| `mode` | `off` | `arq`：重送整塊，收端不合併前後兩次的軟資訊 |
+| `max_retx` | 2 | 一塊最多再送幾次 |
+| `lifetime_ms` | 200 | 從第一次送出算起，超過就放棄 |
+| `rto_ms` | `null` | 對方多久沒消息就當作沒收到。`null` 是自動：2 × TX lead ＋ 30 ms，任一端用遠距 control 時再加 70 ms |
+| `max_airtime_share` | 0.25 | 重送最多占多少空中時間（每 200 ms 計） |
+| `reorder_hold_ms` | 150 | 收端等前面缺的封包最多多久，過了就先交付後面的 |
+
+- **可靠的和一般的 datagram 不放在同一塊**，各有自己的 sequence。塊的 delimiter 有一個位元（`0x8000`）標明是哪一類。
+- **收到**的意思是塊的 CRC 對，而且裡面每個 MPDU 的 CRC-32 都對。
+- **送的順序**：到期的 STATUS、重送、新的 data。STATUS 等 2 ms 看有沒有 burst 可以搭，沒有就自己送一個 control burst；兩份之間至少
+  10 ms（遠距 30 ms）。
+- **重送的 burst** 有自己的 `burst_id`，SIG 後面多一個 SIG2（短開頭 240 samples、遠距 1440），寫明是哪個 burst 的哪幾塊、第幾次。
+  塊的內容一個 byte 都不變，MCS 不高於第一次，也不高於當時的 data。
+- **統計只看第一次傳送**：`sequence_gaps`、`missing_bursts`、`bursts_decoded`、給 link adaptation 的 `BurstReport` 都不含重送。
+- 用舊格式的 MCS（8–17）送 data 時照常傳送，只是不能重送。
+- **不保證送達、極少數會重複**：超過次數或期限就放棄；收端程式重啟後，舊程式交付過、還沒回報的封包可能再交付一次。
+
+**Stats**（`"retx"`，只有開著才有）：`mode`，以及
+
+| 欄位 | 意思 |
+|---|---|
+| `tx.blocks`、`tx.retransmitted_blocks`、`tx.retransmitted_bursts` | 第一次送出的可靠塊；重送的塊與 burst |
+| `tx.confirmed_blocks`、`tx.given_up_*` | 對方收到的；放棄的（原因在名稱裡） |
+| `tx.timeouts`、`tx.status`、`tx.status_ignored` | 等不到消息的 burst；收到的 STATUS；裡面講的是還沒送過的編號，沒用的 |
+| `tx.airtime_share` | 重送占全部送出 samples 的比例，從啟動算起 |
+| `rx.recovered_blocks`、`rx.duplicate_blocks` | 靠重送補回來的塊；多送的 |
+| `rx.missed_bursts`、`rx.skipped_packets`、`rx.late_packets` | 沒聽到的 burst 編號；等不到而跳過的封包；跳過之後才來、仍然交付的 |
+| `rx.status_sent`、`rx.restarts` | 送出的 STATUS；認出對方重啟的次數 |
+| `buffered_*`、`in_flight`、`known_bursts`、`open_bursts`、`held_packets` | 現在留著的東西。上限：發端 256 個 burst，收端 512 個編號、2048 個封包 |
+
+程式裡用：`RetxNode`（`retx_node.py`）同時交給 `MessageReceiver(retx=)`、`TransmitWorker(retx=)` 與 `LinkController(retx=)`，可靠的
+訊息用 `submit(source, payload, reliable=True)`。`ReceivedMessage.attempt` 是第幾次傳送才到。兩個 node 經 UDP 的測試在
+`experiments/v6_retx/`。
 
 回到 [README](../README.md)。

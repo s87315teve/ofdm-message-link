@@ -339,6 +339,23 @@ class LaConfig:
 
 
 @dataclass(frozen=True)
+class RetxConfig:
+    """The optional ``link.retx`` section, read by node_app (``ofdm_message_link.retx``).
+
+    ``mode`` ``arq``: packets from the reliable ingress are sent again when they are
+    lost.  Only bursts of the new air format can be, so it needs ``phy.v6.enabled_tx``.
+    ``rto_ms`` None: from the TX lead.
+    """
+
+    mode: str = "off"
+    max_retx: int = 2
+    lifetime_ms: float = 200.0
+    rto_ms: float | None = None
+    max_airtime_share: float = 0.25
+    reorder_hold_ms: float = 150.0
+
+
+@dataclass(frozen=True)
 class LinkConfig:
     schema_version: int
     node: NodeConfig
@@ -351,6 +368,7 @@ class LinkConfig:
     acceleration: AccelerationConfig
     duplex: DuplexConfig | None = None
     la: LaConfig = LaConfig()
+    retx: RetxConfig = RetxConfig()
 
     def to_dict(self) -> dict[str, Any]:
         """Return a serializable copy suitable for logs and diagnostics."""
@@ -391,7 +409,7 @@ def validate_config(raw: Mapping[str, Any]) -> LinkConfig:
             "acceleration",
         },
         "configuration",
-        optional={"duplex", "la"},
+        optional={"duplex", "la", "link"},
     )
 
     schema_version = _integer(root, "schema_version", "configuration")
@@ -709,6 +727,7 @@ def validate_config(raw: Mapping[str, Any]) -> LinkConfig:
         acceleration=acceleration,
         duplex=duplex,
         la=_la_section(root, phy),
+        retx=_retx_section(root, phy),
     )
 
 
@@ -1057,6 +1076,35 @@ def _la_control_section(la_raw: Mapping[str, Any]) -> LaControlConfig:
     if control.silent_s <= 0 or control.exit_hold_s < 0:
         raise ConfigError("la.control.silent_s must be positive and exit_hold_s not negative")
     return control
+
+
+def _retx_section(root: Mapping[str, Any], phy: PhyConfig) -> RetxConfig:
+    """Validate the optional ``link.retx`` block; absent keys take the defaults."""
+
+    if "link" not in root:
+        return RetxConfig()
+    link = _mapping(root.get("link"), "link")
+    _only_keys(link, set(), "link", optional={"retx"})
+    if "retx" not in link:
+        return RetxConfig()
+    raw = _mapping(link.get("retx"), "link.retx")
+    names = {"max_retx", "lifetime_ms", "rto_ms", "max_airtime_share", "reorder_hold_ms"}
+    _only_keys(raw, set(), "link.retx", optional={"mode", *names})
+    values: dict[str, Any] = {
+        name: _positive_number(raw, name, "link.retx")
+        for name in names & raw.keys()
+        if name != "max_retx" and not (name == "rto_ms" and raw[name] is None)
+    }
+    if "max_retx" in raw:
+        values["max_retx"] = _bounded_int(raw, "max_retx", "link.retx", 1, 3)
+    if "mode" in raw:
+        values["mode"] = _choice(raw, "mode", "link.retx", {"off", "arq"})
+    retx = RetxConfig(**values)
+    if retx.max_airtime_share > 1.0:
+        raise ConfigError("link.retx.max_airtime_share must be at most 1")
+    if retx.mode != "off" and not phy.v6.enabled_tx:
+        raise ConfigError("link.retx.mode needs phy.v6.enabled_tx: only the new format can")
+    return retx
 
 
 def _check_mcs(index: int, phy: PhyConfig, location: str) -> None:

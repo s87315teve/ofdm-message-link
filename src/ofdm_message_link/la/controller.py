@@ -47,6 +47,7 @@ from ofdm_link.phy.mcs_table import (
 )
 
 from ..line_writer import CLOSE_TIMEOUT_S, BackgroundLineWriter
+from ..retx import Status
 from .api import (
     BurstReport,
     Decision,
@@ -127,6 +128,15 @@ class DecodedControl:
     dst_node: int
     flags: int
     feedback: FeedbackReport | None = None
+    status: Status | None = None
+
+
+class Retransmitter(Protocol):
+    """What ``retx_node.RetxNode`` learns from the controller.  Called without its lock."""
+
+    def on_status(self, status: Status) -> None: ...
+
+    def set_long_range(self, *, own: bool | None = None, peer: bool | None = None) -> None: ...
 
 
 class ControlCodec(Protocol):
@@ -181,7 +191,8 @@ class _ControlModuleCodec:
                 feedback = None
             if feedback is None:
                 return None
-        return DecodedControl(header.src_node, header.dst_node, header.flags, feedback)
+        status = self._c.decode_status_lcp(lcp)
+        return DecodedControl(header.src_node, header.dst_node, header.flags, feedback, status)
 
 
 def _log_line(line: Mapping[str, Any]) -> str:
@@ -215,6 +226,7 @@ class LinkController:
         v6_tx: bool = False,
         control_mode: ControlModeSelector | None = None,
         long_control_entry: McsTableEntry | None = None,
+        retx: Retransmitter | None = None,
     ) -> None:
         if mode not in {"auto", "fixed"}:
             raise ValueError("mode must be 'auto' or 'fixed'")
@@ -235,6 +247,7 @@ class LinkController:
         self._long_control_entry = long_control_entry
         self._control_mode = control_mode
         self._control_state: tuple[str, str] | None = None  # last decision
+        self._retx = retx
         self._robust_efficiency = (
             ROBUST_RATE_FACTOR * mcs_entry(robust_mcs).spectral_efficiency
         )
@@ -476,6 +489,9 @@ class LinkController:
         events: list[tuple[str, dict[str, Any]]] = []
         with self._lock:
             plan = self._plan_control(now, idle, events)
+            long_range = self._control_entry.opening == "long"
+        if self._retx is not None:
+            self._retx.set_long_range(own=long_range)
         self._emit(events)
         return plan
 
@@ -542,6 +558,13 @@ class LinkController:
         return min(max(0.0, float(due_at) - now), float(period))
 
     def on_sent(self, burst: Any, now: float) -> None:
+        if getattr(burst, "is_retransmission", False):
+            # The peer hears it, but it says nothing about the rate of the data.
+            with self._lock:
+                if self._control_mode is not None:
+                    self._control_mode.on_sent(now)
+                self._reports_on_the_way.pop(id(burst), None)
+            return
         sequences = tuple(getattr(burst, "sequences", ()) or ())
         datagrams = tuple(getattr(burst, "datagrams", ()) or ())
         samples = getattr(burst, "sample_count", None)
@@ -664,6 +687,11 @@ class LinkController:
                     self._last_feedback_event_t = now
                 if notify or self._la_log is not None:
                     events.append(("feedback", self._feedback_record(report, now)))
+        if self._retx is not None:
+            if decoded.flags & FLAG_CONTROL_ONLY and context.mcs_index is not None:
+                self._retx.set_long_range(peer=mcs_entry(context.mcs_index).opening == "long")
+            if decoded.status is not None:
+                self._retx.on_status(decoded.status)
         self._emit(events, notify=notify)
         return ControlVerdict.ACCEPT
 

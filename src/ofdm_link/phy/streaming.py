@@ -26,6 +26,7 @@ from .long_stream import LongBurst, LongStream
 from .mcs_table import V5_WIRE_VERSION, V6_WIRE_VERSION
 from .ofdm import OfdmNumerology
 from .opening_long import measure_long_preamble
+from .opening_sig2 import LongerHeaderError
 from .sync import (
     PreambleMeasurement,
     acquire_all,
@@ -267,6 +268,8 @@ class StreamingBurstDecoder:
         self._required_sample_count: int | None = None
         self._next_candidate_start: int | None = None
         self._header_validated = False
+        # A retransmission's opening has a second header, which the first one tells.
+        self._v6_header_samples = V5_FIXED_LENGTH
         self._detected_burst_candidates = 0
         self._header_decode_success = 0
         self._header_decode_failure = 0
@@ -550,6 +553,9 @@ class StreamingBurstDecoder:
                     input_noise_variance=self._input_noise_variance,
                     assume_finite=True,
                 )
+            except LongerHeaderError as error:
+                self._v6_header_samples = error.required_sample_count
+                continue
             except BurstDecodeError as error:
                 if error.required_sample_count is not None and (
                     error.required_sample_count > segment_end
@@ -844,6 +850,9 @@ class StreamingBurstDecoder:
                         input_noise_variance=self._input_noise_variance,
                         assume_finite=True,
                     )
+                except LongerHeaderError as error:
+                    self._v6_header_samples = error.required_sample_count
+                    continue
                 except BurstDecodeError as error:
                     if error.required_sample_count is not None and (
                         error.required_sample_count > probe_end
@@ -896,6 +905,7 @@ class StreamingBurstDecoder:
             None if len(candidates) < 2 else candidates[1].preamble_start - discarded
         )
         self._pending_acquisition = first
+        self._v6_header_samples = V5_FIXED_LENGTH
         self._header_validated = False
         self._note_acquisition(first)
         return True
@@ -930,7 +940,7 @@ class StreamingBurstDecoder:
     @property
     def _fixed_sample_count(self) -> int:
         if isinstance(self._pending_acquisition, V5Acquisition):
-            return V5_FIXED_LENGTH
+            return self._v6_header_samples
         block_length = (
             self._config.numerology.fft_size + self._config.numerology.cp_length
         )

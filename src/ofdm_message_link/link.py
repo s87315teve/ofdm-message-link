@@ -21,9 +21,10 @@ stay contiguous.  The hooks for that are optional and default to off, so
 Loss is therefore real and visible.  :class:`MessageReceiver` reports it from
 gaps in the PHY frame sequence number, which cannot distinguish a burst whose
 preamble was never detected from one that failed its CRC; both are counted as
-missing.  There is no mechanism here that could recover either.  Inside a v5
-burst every frame keeps its own CRC-32 and sequence number, so a damaged
-subframe costs only itself and shows up as a one-frame gap.
+missing.  Only a node with ``link.retx`` recovers any: it sends blocks of its
+reliable traffic again (:mod:`.retx`, :mod:`.retx_node`), and still counts loss on
+first transmissions alone.  Inside a v5 burst every frame keeps its own CRC-32 and
+sequence number, so a damaged subframe costs only itself and shows up as a one-frame gap.
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ import math
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
@@ -53,11 +54,13 @@ from ofdm_link.phy import (
 )
 from ofdm_link.phy.ampdu import (
     DELIMITER_BYTES,
+    BlockContent,
     ampdu_body_length,
     pack_ampdu,
     pack_blocks,
+    subframe_length,
     unpack_ampdu,
-    unpack_blocks,
+    unpack_block,
 )
 from ofdm_link.phy.burst import DecodedBurst
 from ofdm_link.phy.burst_v5 import AnyDecodedBurst, encode_burst_v5
@@ -68,7 +71,7 @@ from ofdm_link.phy.codec import (
     map_symbols,
     serialize_frame,
 )
-from ofdm_link.phy.header_v6 import BURST_ID_MODULUS, MAX_BLOCK_BYTES
+from ofdm_link.phy.header_v6 import BURST_ID_MODULUS, MAX_BLOCK_BYTES, V6Sig2
 from ofdm_link.phy.mcs_table import (
     V5_WIRE_VERSION,
     McsTableEntry,
@@ -88,9 +91,18 @@ from ofdm_link.runtime.segment_decode_pool import DecodePoolError
 
 from . import datagram
 from .aggregation import AggregationLimits, BlockLayout, plan_aggregate, plan_blocks
-from .datagram import Datagram, ReassembledMessage, Reassembler
 from .burst_events import CLIPPING_LEVEL
+from .control import is_status
+from .datagram import Datagram, ReassembledMessage, Reassembler
 from .la.api import BurstReport
+from .retx import (
+    BlockOutcome,
+    FirstTransmission,
+    Packet,
+    ReceivedBurst,
+    Retransmission,
+    Status,
+)
 
 DEFAULT_FRAME_PAYLOAD_BYTES = 996
 # Serialized frame overhead around a datagram: 7-byte header + CRC-32.
@@ -340,16 +352,26 @@ class OutgoingBurst:
     # v6 bursts only: the SIG's burst number and the blocks (``psdu_bytes`` in all).
     burst_id: int | None = None
     block_count: int | None = None
+    # With ``link.retx`` only.  Which of the datagrams are reliable: their
+    # ``sequences`` count on their own.  What can be sent again of this burst, or what it
+    # sends again (it then has no datagrams).  The STATUS among its CONTROL frames.
+    reliable: tuple[int, ...] = ()
+    carried: FirstTransmission | Retransmission | None = None
+    status: Status | None = None
 
     @property
-    def sequence(self) -> int:
+    def sequence(self) -> int | None:
         """First DATA sequence number (the control one for a control-only burst)."""
 
-        return self.sequences[0] if self.sequences else self.control_sequences[0]
+        return next(iter(self.sequences or self.control_sequences), None)
+
+    @property
+    def is_retransmission(self) -> bool:
+        return isinstance(self.carried, Retransmission)
 
     @property
     def control_only(self) -> bool:
-        return not self.datagrams
+        return not self.datagrams and not self.is_retransmission
 
     @property
     def subframe_count(self) -> int:
@@ -367,6 +389,40 @@ class OutgoingBurst:
 
 
 _NO_LIMITS = AggregationLimits(enabled=False)
+
+
+def _control_frame(entry: McsTableEntry, sequence: int, payload: bytes) -> bytes:
+    return serialize_frame(
+        Frame(
+            protocol_version=CURRENT_PROTOCOL_VERSION,
+            kind=FrameKind.CONTROL,
+            mcs=entry.modulation,
+            sequence=sequence,
+            payload=payload,
+        )
+    )
+
+
+def _class_breaks(controls: int, datagrams: int, reliable: Collection[int]) -> tuple[int, ...]:
+    """The MPDUs that open a block because the one before is of the other class.
+
+    CONTROL frames, which come first, share a block with either.
+    """
+
+    if not reliable:
+        return ()
+    return tuple(
+        controls + index
+        for index in range(1, datagrams)
+        if (index in reliable) != (index - 1 in reliable)
+    )
+
+
+def _fits_last_block(lengths: Sequence[int], layout: BlockLayout, mpdu_bytes: int) -> bool:
+    """Whether one more MPDU fits what the last block's fill takes."""
+
+    used = ampdu_body_length(lengths[len(lengths) - layout.counts[-1] :])
+    return used + -used % DELIMITER_BYTES + subframe_length(mpdu_bytes) <= layout.block_bytes
 
 
 class MessageTransmitter:
@@ -406,6 +462,7 @@ class MessageTransmitter:
         self._scrambler = profile.scrambler if scrambler is None else bool(scrambler)
         self._codec_lock = threading.Lock()
         self._sequence = itertools.count()
+        self._reliable_sequence = itertools.count()
         # The DATA sequence the next datagram gets (``next_sequence``); set
         # from the numbers each encode assigns, so it never steers them.
         self._next_sequence = 0
@@ -483,22 +540,39 @@ class MessageTransmitter:
         limits: AggregationLimits,
         *,
         minimum: int,
+        breaks: Sequence[int] = (),
     ) -> BlockLayout:
-        v6 = self._burst_config.v6
-        interval = v6.midamble_symbols_long if entry.opening == "long" else v6.midamble_symbols
         return plan_blocks(
             lengths,
-            lambda block_bytes, count: v6_burst_samples_with_guards(
-                entry,
-                block_bytes,
-                count,
-                interval,
-                self._profile.guard_pre_samples,
-                self._profile.guard_post_samples,
-            ),
+            lambda block_bytes, count: self._v6_samples(entry, block_bytes, count),
             self._profile.sample_rate,
             limits,
             minimum=minimum,
+            breaks=breaks,
+        )
+
+    def _v6_samples(
+        self, entry: McsTableEntry, block_bytes: int, count: int, base_graph: int | None = None
+    ) -> int:
+        v6 = self._burst_config.v6
+        return v6_burst_samples_with_guards(
+            entry,
+            block_bytes,
+            count,
+            v6.midamble_symbols_long if entry.opening == "long" else v6.midamble_symbols,
+            self._profile.guard_pre_samples,
+            self._profile.guard_post_samples,
+            base_graph,
+        )
+
+    def retransmission_airtime_s(
+        self, entry: McsTableEntry, block_bytes: int, block_count: int, base_graph: int
+    ) -> float:
+        """Air time of a burst that sends blocks again, guards included."""
+
+        return (
+            self._v6_samples(entry, block_bytes, block_count, base_graph)
+            / self._profile.sample_rate
         )
 
     def plan_burst(
@@ -508,12 +582,14 @@ class MessageTransmitter:
         entry: McsTableEntry | None = None,
         *,
         extra_mpdu_lengths: Sequence[int] = (),
+        reliable: Collection[int] = (),
     ) -> int:
         """How many leading ``datagrams`` the next burst should carry (FIFO).
 
         ``extra_mpdu_lengths`` are MPDUs that go first in the burst (CONTROL
         frames); they count against every cap.  At least one datagram is
-        still taken from a non-empty queue, as without extras.
+        still taken from a non-empty queue, as without extras.  ``reliable`` as for
+        :meth:`encode_datagrams`.
         """
 
         chosen = self.active_mcs_entry if entry is None else entry
@@ -522,7 +598,10 @@ class MessageTransmitter:
             if not datagrams:
                 return 0
             lengths = [*extras, *(mpdu_length(piece) for piece in datagrams)]
-            layout = self._plan_blocks(chosen, lengths, limits, minimum=len(extras) + 1)
+            layout = self._plan_blocks(
+                chosen, lengths, limits, minimum=len(extras) + 1,
+                breaks=_class_breaks(len(extras), len(datagrams), reliable),
+            )
             return layout.mpdu_count - len(extras)
         take = plan_aggregate(
             [*extras, *(mpdu_length(piece) for piece in datagrams)],
@@ -540,6 +619,8 @@ class MessageTransmitter:
         *,
         entry: McsTableEntry | None = None,
         control_payloads: Sequence[bytes] = (),
+        reliable: Collection[int] = (),
+        status: tuple[Status, bytes] | None = None,
     ) -> OutgoingBurst:
         """Encode ``datagrams`` as the subframes of one burst, in order.
 
@@ -553,10 +634,18 @@ class MessageTransmitter:
         ``control_payloads`` become CONTROL frames ahead of the data, each
         numbered from the separate control sequence; ``datagrams`` may then
         be empty (a control-only burst).
+
+        ``reliable``: the indices of the datagrams that may have to be sent again.  In a
+        v6 burst they get blocks and sequence numbers of their own; a v5 burst has no
+        number to ask for it by, and carries them like the others.  ``status``, with its
+        control payload, goes out if there are no datagrams, or if a v6 burst's last
+        block has room for it; see :attr:`OutgoingBurst.status`.
         """
 
         pieces = tuple(datagrams)
         controls = tuple(control_payloads)
+        if status is not None and not pieces:
+            controls += (status[1],)
         if not pieces and not controls:
             raise ValueError("a burst needs at least one datagram or control payload")
         if any(type(payload) is not bytes for payload in controls):
@@ -567,29 +656,27 @@ class MessageTransmitter:
             else require_tx_entry(entry, v6_tx=self._profile.v6_tx)
         )
         v6 = chosen.family == "v6"
+        marked = tuple(sorted(reliable)) if v6 else ()
         with self._codec_lock:
             control_sequences = tuple(
                 next(self._control_sequence) % _SEQUENCE_MODULUS for _ in controls
             )
-            sequences = tuple(next(self._sequence) % _SEQUENCE_MODULUS for _ in pieces)
-            if sequences:
-                self._next_sequence = (sequences[-1] + 1) % _SEQUENCE_MODULUS
+            sequences = tuple(
+                next(self._reliable_sequence if index in marked else self._sequence)
+                % _SEQUENCE_MODULUS
+                for index in range(len(pieces))
+            )
+            if len(marked) < len(pieces):
+                last = max(index for index in range(len(pieces)) if index not in marked)
+                self._next_sequence = (sequences[last] + 1) % _SEQUENCE_MODULUS
             seed = (
-                next(self._seed_counter) % self._seed_count + self._seed_low
+                self._next_seed()
                 if self._scrambler or v6  # a v6 SIG cannot say "no scrambler"
                 else 0
             )
-            burst_id = next(self._burst_ids) % BURST_ID_MODULUS if v6 else None
+            burst_id = self._next_burst_id() if v6 else None
         mpdus = [
-            serialize_frame(
-                Frame(
-                    protocol_version=CURRENT_PROTOCOL_VERSION,
-                    kind=FrameKind.CONTROL,
-                    mcs=chosen.modulation,
-                    sequence=sequence,
-                    payload=payload,
-                )
-            )
+            _control_frame(chosen, sequence, payload)
             for sequence, payload in zip(control_sequences, controls, strict=True)
         ]
         mpdus += [
@@ -604,28 +691,54 @@ class MessageTransmitter:
             )
             for sequence, piece in zip(sequences, pieces, strict=True)
         ]
+        carried = None
+        sent_status = status is not None and not pieces
         if v6:
             layout = self._plan_blocks(
-                chosen, [len(mpdu) for mpdu in mpdus], _NO_LIMITS, minimum=len(mpdus)
+                chosen, [len(mpdu) for mpdu in mpdus], _NO_LIMITS, minimum=len(mpdus),
+                breaks=_class_breaks(len(controls), len(pieces), marked),
             )
+            counts = layout.counts
+            if status is not None and pieces and _fits_last_block(
+                [len(mpdu) for mpdu in mpdus], layout, control_mpdu_length(status[1])
+            ):
+                with self._codec_lock:
+                    sequence = next(self._control_sequence) % _SEQUENCE_MODULUS
+                mpdus.append(_control_frame(chosen, sequence, status[1]))
+                control_sequences += (sequence,)
+                counts = (*counts[:-1], counts[-1] + 1)
+                sent_status = True
+            reliable_mpdus = {len(controls) + index for index in marked}
+            blocks = pack_blocks(mpdus, layout.block_bytes, counts, reliable_mpdus)
             encoded = encode_burst_v6(
-                pack_blocks(mpdus, layout.block_bytes, layout.counts),
+                blocks,
                 chosen,
                 self._burst_config,
                 scrambler_seed=seed,
                 burst_id=burst_id,
             )
-            payload_bytes = layout.block_bytes * len(layout.counts)
+            payload_bytes = layout.block_bytes * len(counts)
+            if marked:
+                ends = list(itertools.accumulate(counts))
+                carried = FirstTransmission(
+                    chosen,
+                    encoded.plan.codes.base_graph,
+                    layout.block_bytes,
+                    {
+                        number: block
+                        for number, (block, end, count) in enumerate(
+                            zip(blocks, ends, counts, strict=True)
+                        )
+                        if reliable_mpdus & set(range(end - count, end))
+                    },
+                )
         else:
             encoded = encode_burst_v5(
                 pack_ampdu(mpdus), chosen, self._burst_config, scrambler_seed=seed
             )
             payload_bytes = encoded.header.psdu_length
-        samples = np.concatenate(
-            (self._guard_pre, encoded.samples, self._guard_post)
-        ).astype(np.complex64, copy=False)
         return OutgoingBurst(
-            samples=samples,
+            samples=self._with_guards(encoded.samples),
             sequences=sequences,
             datagrams=pieces,
             mcs_index=chosen.index,
@@ -636,6 +749,53 @@ class MessageTransmitter:
             scrambler_seed=seed,
             burst_id=burst_id,
             block_count=len(layout.counts) if v6 else None,
+            reliable=marked,
+            carried=carried,
+            status=status[0] if sent_status else None,
+        )
+
+    def encode_retransmission(self, again: Retransmission) -> OutgoingBurst:
+        """The blocks of ``again``, byte for byte, in a burst with a number of its own."""
+
+        with self._codec_lock:
+            seed, burst_id = self._next_seed(), self._next_burst_id()
+        encoded = encode_burst_v6(
+            tuple(again.blocks.values()),
+            again.entry,
+            self._burst_config,
+            scrambler_seed=seed,
+            burst_id=burst_id,
+            sig2=V6Sig2(
+                original_burst_id=again.original_burst_id,
+                blocks=tuple(again.blocks),
+                rv=0,
+                retransmission=again.attempt,
+                base_graph=again.base_graph,
+            ),
+        )
+        return OutgoingBurst(
+            samples=self._with_guards(encoded.samples),
+            sequences=(),
+            datagrams=(),
+            mcs_index=again.entry.index,
+            modulation=again.entry.modulation,
+            wire_version=again.entry.wire_version,
+            psdu_bytes=again.block_bytes * len(again.blocks),
+            scrambler_seed=seed,
+            burst_id=burst_id,
+            block_count=len(again.blocks),
+            carried=again,
+        )
+
+    def _next_seed(self) -> int:
+        return next(self._seed_counter) % self._seed_count + self._seed_low
+
+    def _next_burst_id(self) -> int:
+        return next(self._burst_ids) % BURST_ID_MODULUS
+
+    def _with_guards(self, samples: NDArray[np.complex64]) -> NDArray[np.complex64]:
+        return np.concatenate((self._guard_pre, samples, self._guard_post)).astype(
+            np.complex64, copy=False
         )
 
     def encode_message(self, message: bytes) -> tuple[OutgoingBurst, ...]:
@@ -780,6 +940,8 @@ class ReceivedMessage:
     latency_s: float | None
     same_clock_domain: bool
     mcs_index: int | None = None
+    # 1: it came in its first transmission; 2, 3: in the first, second one after that.
+    attempt: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -797,6 +959,7 @@ class _BurstContext:
     # A burst that starts later was accepted before it (a long-range one, see
     # StreamingBurstDecoder).
     late: bool = False
+    attempt: int = 1
 
 
 @dataclass
@@ -876,6 +1039,26 @@ class ControlVerdict(enum.Enum):
     DROP_BURST = 1
 
 
+class Retransmitter(Protocol):
+    """Puts reliable packets back in order and answers for them (``retx_node.RetxNode``)."""
+
+    def on_burst(self, burst: ReceivedBurst, now: float) -> tuple[Packet, ...]:
+        """Take in one v6 burst of the peer; the packets to deliver now."""
+        ...
+
+    def release(self, now: float) -> tuple[Packet, ...]:
+        """The packets that have waited long enough for an earlier one."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class _Reliable:
+    """``Packet.content``: a datagram, and the burst it came in."""
+
+    datagram: Datagram
+    context: _BurstContext
+
+
 class ControlHandler(Protocol):
     """Receives the payload of every CRC-valid CONTROL frame, on the RX thread.
 
@@ -910,6 +1093,10 @@ class MessageReceiver:
     most this many samples is decoded on the calling thread when no burst is
     with the workers (:class:`SegmentDecodePool` ``inline_max_samples``); the
     results, their order and the counters are those of the workers.
+
+    ``retx`` takes the reliable packets of v6 bursts and says which to deliver when.
+    Without it they are delivered as they come and retransmissions are ignored.  Loss,
+    burst reports and ``bursts_decoded`` are of first transmissions either way.
     """
 
     def __init__(
@@ -925,6 +1112,7 @@ class MessageReceiver:
         clock=time.monotonic,
         overload: OverloadProtection | None = None,
         inline_decode_max_samples: int = 0,
+        retx: Retransmitter | None = None,
     ) -> None:
         if not isinstance(profile, PhyProfile):
             raise TypeError("profile must be a PhyProfile")
@@ -958,6 +1146,9 @@ class MessageReceiver:
         self._reassembler = Reassembler(max_pending=max_pending_messages)
         self._own_seed_range = own_seed_range
         self._tracker = _SequenceTracker(max_gap=max_sequence_gap)
+        self._retx = retx
+        self._reliable_tracker = _SequenceTracker(max_gap=max_sequence_gap)
+        self._reliable_seen: list[int] = []  # sequences in the burst in hand
         self._origin = datagram.local_origin()
         self._stats = ReceiveStats()
         self._observations: deque[BurstObservation] = deque(maxlen=max_observations)
@@ -1027,11 +1218,15 @@ class MessageReceiver:
     def stats(self) -> ReceiveStats:
         return replace(
             self._stats,
-            sequence_gaps=self._tracker.gaps,
-            missing_bursts=self._tracker.missing,
-            sequence_resyncs=self._tracker.resyncs,
+            sequence_gaps=self._tracker.gaps + self._reliable_tracker.gaps,
+            missing_bursts=self._missing,
+            sequence_resyncs=self._tracker.resyncs + self._reliable_tracker.resyncs,
             incomplete_messages_dropped=self._reassembler.incomplete_dropped,
         )
+
+    @property
+    def _missing(self) -> int:
+        return self._tracker.missing + self._reliable_tracker.missing
 
     def drain_observations(self) -> tuple[BurstObservation, ...]:
         """Take every burst decoded since the last call, oldest first.
@@ -1121,7 +1316,18 @@ class MessageReceiver:
             self._stats,
             samples_consumed=self._stats.samples_consumed + int(np.asarray(samples).size),
         )
-        return self._decode(np.asarray(samples), assume_finite)
+        delivered = self._decode(np.asarray(samples), assume_finite)
+        return delivered if self._retx is None else delivered + self.release()
+
+    def release(self) -> tuple[ReceivedMessage, ...]:
+        """The messages of packets that no longer wait for an earlier one.
+
+        :meth:`feed` does this too; call it when no samples come.
+        """
+
+        if self._retx is None:
+            return ()
+        return tuple(self._hand_up(self._retx.release(self._clock())))
 
     def _decode(
         self, values: NDArray[np.complex64], assume_finite: bool
@@ -1287,6 +1493,8 @@ class MessageReceiver:
             kind = "control"
         elif after.foreign_bursts > before.foreign_bursts:
             kind = "foreign"
+        elif getattr(burst, "sig2", None) is not None:
+            kind = "retx"
         else:
             kind = "other"
         if legacy:
@@ -1306,7 +1514,8 @@ class MessageReceiver:
             None if report is None else report.first_sequence, sf_ok, sf_bad,
             None if report is None else report.subframes_lost, fcs,
             nv_sig=diagnostics.header_noise_variance, nv_dec=diagnostics.ltf_noise_variance,
-            v6=v6_event_fields(burst) if isinstance(burst, DecodedBlocksBurst) else None,
+            v6=(v6_event_fields(burst, self._reliable_seen)
+                if isinstance(burst, DecodedBlocksBurst) else None),
         )
         return delivered
 
@@ -1364,7 +1573,19 @@ class MessageReceiver:
             )
             return []
         v6 = isinstance(burst, DecodedBlocksBurst)
-        parsed = unpack_blocks(burst.blocks) if v6 else unpack_ampdu(burst.body)
+        # A retransmission counts for nothing that describes the link: those numbers are
+        # of first transmissions.  What is not reliable in it is old, and dropped.
+        again = v6 and burst.sig2 is not None
+        if v6:
+            blocks = [None if block is None else unpack_block(block) for block in burst.blocks]
+            bad_delimiters = sum(
+                block is not None and not block.complete for block in blocks
+            )
+            resyncs = 0
+        else:
+            parsed = unpack_ampdu(burst.body)
+            blocks = [BlockContent(parsed.mpdus, (False,) * len(parsed.mpdus), True)]
+            bad_delimiters, resyncs = parsed.bad_delimiters, parsed.resyncs
         fcs_ok = _payload_ok(burst)
         context = _BurstContext(
             wire_version=burst.diagnostics.wire_version,
@@ -1375,41 +1596,82 @@ class MessageReceiver:
             effective_snr_db=quality[1],
             burst_start=getattr(burst, "burst_start", None),
             late=self._is_late(getattr(burst, "burst_start", None)),
+            attempt=1 + burst.sig2.retransmission if again else 1,
         )
         delivered: list[ReceivedMessage] = []
+        outcomes: list[BlockOutcome] = []
+        self._reliable_seen = []
+        only_status = not again
         good = bad = 0
         first_sequence: int | None = None
         first_control: int | None = None
         first_data: int | None = None
         data_ok = 0
         any_ours = False
-        missing_before = self._tracker.missing
-        for mpdu in parsed.mpdus:
-            try:
-                frame = deserialize_frame(mpdu)
-            except FrameDecodeError:
-                bad += 1
+        missing_before = self._missing
+        for block in blocks:
+            if block is None:
+                outcomes.append(BlockOutcome(decoded=False))
                 continue
-            good += 1
-            if frame.kind == FrameKind.CONTROL:
-                verdict = self._accept_control(frame, context)
-                if good == 1 and verdict is ControlVerdict.DROP_BURST:
-                    self._stats = replace(
-                        self._stats, dropped_bursts=self._stats.dropped_bursts + 1
-                    )
-                    return []
-                if first_control is None:
-                    first_control = frame.sequence
-                continue
-            if first_sequence is None:
-                first_sequence = frame.sequence
-            messages, is_ours = self._accept_frame(frame, context)
-            if is_ours:
-                data_ok += 1
-                if first_data is None:
-                    first_data = frame.sequence
-            any_ours = any_ours or is_ours
-            delivered.extend(messages)
+            packets: list[Packet] = []
+            bad_before = bad
+            for mpdu, reliable in zip(block.mpdus, block.reliable, strict=True):
+                try:
+                    frame = deserialize_frame(mpdu)
+                except FrameDecodeError:
+                    bad += 1
+                    continue
+                good += 1
+                if frame.kind == FrameKind.CONTROL:
+                    if again:
+                        continue
+                    only_status = only_status and v6 and is_status(frame.payload)
+                    verdict = self._accept_control(frame, context)
+                    if good == 1 and verdict is ControlVerdict.DROP_BURST:
+                        self._stats = replace(
+                            self._stats, dropped_bursts=self._stats.dropped_bursts + 1
+                        )
+                        return []
+                    if first_control is None:
+                        first_control = frame.sequence
+                    continue
+                only_status = False
+                if again and not reliable:
+                    continue
+                if first_sequence is None:
+                    first_sequence = frame.sequence
+                if reliable:
+                    piece = self._accept_reliable(frame, context)
+                    is_ours = piece is not None
+                    if is_ours:
+                        packets.append(Packet(frame.sequence, _Reliable(piece, context)))
+                else:
+                    messages, is_ours = self._accept_frame(frame, context)
+                    delivered.extend(messages)
+                if is_ours:
+                    data_ok += 1
+                    if first_data is None:
+                        first_data = frame.sequence
+                any_ours = any_ours or is_ours
+            packets_ok = block.complete and bad == bad_before
+            outcomes.append(BlockOutcome(True, packets_ok, tuple(packets)))
+        if v6 and self._retx is not None:
+            handed_up = self._retx.on_burst(
+                ReceivedBurst(
+                    burst_id=burst.header.burst_id,
+                    blocks=tuple(outcomes),
+                    original_burst_id=burst.sig2.original_burst_id if again else None,
+                    block_numbers=burst.sig2.blocks if again else (),
+                    status_only=only_status and all(outcome.received for outcome in outcomes),
+                    late=context.late,
+                ),
+                self._clock(),
+            )
+            delivered.extend(self._hand_up(handed_up))
+        elif not again:
+            delivered.extend(
+                self._hand_up(packet for outcome in outcomes for packet in outcome.packets)
+            )
         if first_sequence is None:
             first_sequence = first_control
         self._note_peer_snr(context)
@@ -1419,14 +1681,14 @@ class MessageReceiver:
             psdus_fcs_failed=self._stats.psdus_fcs_failed + (0 if fcs_ok else 1),
             subframes_ok=self._stats.subframes_ok + good,
             subframes_bad=self._stats.subframes_bad + bad,
-            bad_delimiters=self._stats.bad_delimiters + parsed.bad_delimiters,
-            delimiter_resyncs=self._stats.delimiter_resyncs + parsed.resyncs,
+            bad_delimiters=self._stats.bad_delimiters + bad_delimiters,
+            delimiter_resyncs=self._stats.delimiter_resyncs + resyncs,
         )
         if first_sequence is not None:
             self._observe(context, first_sequence, is_ours=any_ours, subframes=good)
         # A v6 burst with failed blocks and no DATA is reported too: how it was
         # received tells the peer's link adaptation why.
-        if first_data is not None or (v6 and not fcs_ok):
+        if not again and (first_data is not None or (v6 and not fcs_ok)):
             self._report_burst(
                 context,
                 first_data,
@@ -1481,7 +1743,7 @@ class MessageReceiver:
                 mcs_index=context.mcs_index,
                 snr_db=self._snr_at(context.burst_start),
                 subframes_ok=subframes_ok,
-                subframes_lost=self._bounded_lost(self._tracker.missing - missing_before),
+                subframes_lost=self._bounded_lost(self._missing - missing_before),
                 fcs_ok=fcs_ok,
                 sinr_data_db=sinr_data_db,
                 clipped=clipped,
@@ -1536,8 +1798,34 @@ class MessageReceiver:
     ) -> tuple[list[ReceivedMessage], bool]:
         """Account for one CRC-valid frame; returns (messages, is_ours)."""
 
+        parsed = self._read_datagram(frame)
+        if parsed is None:
+            return [], False
+        self._count_frame(self._tracker, frame, parsed, context)
+        return self._reassemble(parsed, frame.sequence, context), True
+
+    def _accept_reliable(self, frame: Frame, context: _BurstContext) -> Datagram | None:
+        """Account for one CRC-valid reliable frame; it is delivered in its turn."""
+
+        parsed = self._read_datagram(frame)
+        if parsed is not None:
+            self._reliable_seen.append(frame.sequence)
+            if context.attempt == 1:
+                self._count_frame(self._reliable_tracker, frame, parsed, context)
+        return parsed
+
+    def _hand_up(self, packets: Iterable[Packet]) -> list[ReceivedMessage]:
+        return [
+            message
+            for packet in packets
+            for message in self._reassemble(
+                packet.content.datagram, packet.sequence, packet.content.context
+            )
+        ]
+
+    def _read_datagram(self, frame: Frame) -> Datagram | None:
         try:
-            parsed = datagram.decode(frame.payload)
+            return datagram.decode(frame.payload)
         except datagram.DatagramError:
             # A CRC-valid frame that is not one of ours: another
             # application on the same channel, not a link error.
@@ -1545,18 +1833,24 @@ class MessageReceiver:
                 self._stats,
                 foreign_bursts=self._stats.foreign_bursts + 1,
             )
-            return [], False
+            return None
 
-        self._tracker.observe(frame.sequence, late=context.late)
+    def _count_frame(
+        self, tracker: _SequenceTracker, frame: Frame, parsed: Datagram, context: _BurstContext
+    ) -> None:
+        tracker.observe(frame.sequence, late=context.late)
         self._stats = replace(
             self._stats,
             bursts_decoded=self._stats.bursts_decoded + 1,
             payload_bytes_decoded=self._stats.payload_bytes_decoded + len(parsed.payload),
         )
 
+    def _reassemble(
+        self, parsed: Datagram, sequence: int, context: _BurstContext
+    ) -> list[ReceivedMessage]:
         message = self._reassembler.accept(parsed)
         if message is None:
-            return [], True
+            return []
         self._stats = replace(
             self._stats,
             messages_delivered=self._stats.messages_delivered + 1,
@@ -1567,7 +1861,7 @@ class MessageReceiver:
         return [
             ReceivedMessage(
                 message=message,
-                sequence=frame.sequence,
+                sequence=sequence,
                 wire_version=context.wire_version,
                 modulation=context.modulation,
                 payload_symbols=context.payload_symbols,
@@ -1576,8 +1870,9 @@ class MessageReceiver:
                 latency_s=self._latency_for(message),
                 same_clock_domain=message.origin == self._origin,
                 mcs_index=context.mcs_index,
+                attempt=context.attempt,
             )
-        ], True
+        ]
 
     def _latency_for(self, message: ReassembledMessage) -> float | None:
         """One-way latency, or None when the clocks are not comparable.
@@ -1618,24 +1913,40 @@ def _payload_ok(burst) -> bool:
     return bool(burst.result.fcs_ok)
 
 
-def v6_event_fields(burst: DecodedBlocksBurst) -> dict[str, object]:
+def sequence_runs(sequences: Iterable[int]) -> list[list[int]]:
+    """``[first, count]`` of each run of consecutive 16-bit sequences."""
+
+    runs: list[list[int]] = []
+    for sequence in sequences:
+        if runs and (sequence - sum(runs[-1])) % _SEQUENCE_MODULUS == 0:
+            runs[-1][1] += 1
+        else:
+            runs.append([sequence, 1])
+    return runs
+
+
+def v6_event_fields(
+    burst: DecodedBlocksBurst, reliable: Sequence[int] = ()
+) -> dict[str, object]:
     """What a ``burst`` event line says about a v6 burst besides the common fields.
 
-    There are no retransmissions yet, so ``try`` is 1, ``orig_bid`` null and
-    ``blk_comb`` (blocks that needed combining) 0.
+    Nothing is combined yet, so ``blk_comb`` (blocks that needed it) is 0.  ``rel``, the
+    ``reliable`` sequences in it as :func:`sequence_runs`, only where there are any.
     """
 
+    sig2 = burst.sig2
     return {
         "fmt": "v6",
         "pre": mcs_entry(burst.mcs_index).opening,
         "bid": burst.header.burst_id,
-        "try": 1,
-        "orig_bid": None,
+        "try": 1 if sig2 is None else 1 + sig2.retransmission,
+        "orig_bid": None if sig2 is None else sig2.original_burst_id,
         "blk_n": len(burst.blocks),
         "blk_ok": burst.blocks_ok,
         "blk_comb": 0,
         "mid": burst.header.midamble_interval,
         "sinr_db": round(burst.diagnostics.sinr_data_db, 3),
+        **({"rel": sequence_runs(reliable)} if reliable else {}),
     }
 
 

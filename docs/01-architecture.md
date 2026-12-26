@@ -210,7 +210,9 @@ decode 分到 thread 上幾乎不會變快；分到 process 才能真的用到�
 | `node_engine.py` | 雙向 node 的子 process：TX 與 RX 共用一個 radio、TX duty cap、link controller |
 | `node_window.py` | 雙向 node 的視窗：TX、RX、LA 三排 cards 與 MCS 軌跡 |
 | `burst_events.py` | `node_app --events` 的逐 burst 接收事件（[7.11 節](07-reference.md#711-逐-burst-的接收事件--events)） |
-| `control.py` | CONTROL frame 的 payload（LCP）：header 與 FEEDBACK body |
+| `control.py` | CONTROL frame 的 payload（LCP）：header、FEEDBACK 與 STATUS body |
+| `retx.py` | 自動重送的規則，兩端各一個物件：發端決定哪些塊再送一次，收端排序、去重複、寫 STATUS。沒有 I/O、時鐘、執行緒，也不知道空中格式 |
+| `retx_node.py` | 把上面兩個物件放進跑著的 node：一把鎖、STATUS 的 bytes、叫醒發送 thread。只有 `link.retx.mode` 不是 `off` 時才建立（[7.13 節](07-reference.md#713-自動重送linkretx)） |
 | `la/` | `LinkController`、可替換的 `LinkAdaptation`（`olla`、`fixed`、`arf`）與 `FeedbackReporter`、loader、threshold 表 |
 | `udp_send.py` / `udp_recv.py` | 最小的 socket 生產者／消費者範例 |
 
@@ -238,6 +240,7 @@ PHY library，在 `src/ofdm_link/`：
 | `phy/streaming.py` | 從連續的 sample stream 裡找出一個個 burst |
 | `phy/mcs_table.py` | MCS 的定義：舊格式 0–7、v5 8–17、新格式 20–46 |
 | `phy/opening.py` | Preamble、training 與 SIG 的收發，v5 與新格式共用；一種開頭一個實作（目前只有一般開頭） |
+| `phy/opening_sig2.py` | 重送的 burst 多一個標頭（SIG2），用開頭已量到的 channel 解；兩種開頭共用 |
 | `phy/header_v6.py` / `phy/burst_plan.py` | 新格式的 SIG 欄位（唯一知道 bit 位置的地方）／由欄位算出整個 burst 的長度與每塊的 bit 數 |
 | `phy/payload_ofdm.py`、`payload_channel.py`、`payload_layout.py` / `phy/block_codec.py` | 新格式的 128 點 OFDM payload／LDPC 塊編解碼 |
 | `phy/burst_v6.py` | 把上面幾個串成新格式的 burst，以及反過來 |
@@ -254,9 +257,9 @@ PHY library，在 `src/ofdm_link/`：
 ## 1.9 這個範例刻意不做的事
 
 - **TCP**：TCP 的 handshake 與 ACK 需要反向路徑，單向 link 做不起來。
-- **ARQ / TDD**：需要 MAC layer 來排程誰在什麼時候發射與重送，這裡沒有。雙向只有 FDD 的
-  `node_app`（兩個頻率，各自發射），語意仍是 UDP：掉了的 burst 不會重送。LTE RLC AM 式的 ARQ 只有
-  [提案](../experiments/duplex_fdd/README.md#5-arq-提案沒有實作)。
+- **TDD**：需要 MAC layer 來排程誰在什麼時候發射，這裡沒有。雙向只有 FDD 的 `node_app`（兩個頻率，各自發射）。
+- **保證送達**：語意是 UDP，掉了的 burst 預設不會重送。`node_app` 可以開自動重送（`link.retx`，
+  [7.13 節](07-reference.md#713-自動重送linkretx)），但最多 2 次、200 ms，之後就放棄。
 - **完整的 channel model**：`--snr-db` 只加 AWGN，沒有 fading、CFO 或 sample clock offset。
   （`ofdm_link.radio.simulation` 有比較完整的模型，測試會用到，但 GUI 沒有接上它。）
 

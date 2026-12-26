@@ -115,12 +115,15 @@ class BlockLayout:
 
 
 @lru_cache(maxsize=4096)
-def block_layouts(lengths: tuple[int, ...]) -> tuple[BlockLayout, ...]:
+def block_layouts(
+    lengths: tuple[int, ...], breaks: tuple[int, ...] = ()
+) -> tuple[BlockLayout, ...]:
     """The ways worth considering to put exactly these MPDUs in equal blocks.
 
     A block is at least the longest subframe.  Longer blocks that hold the first
     2, 3, ... subframes are considered too: with only the longest one, the short
     CONTROL frame in front of every burst would take a whole block of its own.
+    ``breaks``: see :func:`plan_blocks`.
     """
 
     longest = max(subframe_length(length) for length in lengths)
@@ -137,7 +140,7 @@ def block_layouts(lengths: tuple[int, ...]) -> tuple[BlockLayout, ...]:
         sizes.add(max(size, longest))
     layouts = []
     for size in sorted(sizes):
-        counts = split_into_blocks(lengths, size)
+        counts = split_into_blocks(lengths, size, breaks)
         if len(counts) <= MAX_BLOCK_COUNT:
             layouts.append(BlockLayout(size, counts))
     return tuple(layouts)
@@ -150,6 +153,7 @@ def plan_blocks(
     limits: AggregationLimits,
     *,
     minimum: int = 1,
+    breaks: Sequence[int] = (),
 ) -> BlockLayout:
     """The next v6 burst: how many leading MPDUs, in which blocks.
 
@@ -158,12 +162,13 @@ def plan_blocks(
     blocks; of the layouts of the same MPDUs the shortest burst wins.  At least
     ``minimum`` MPDUs (the CONTROL frames and one datagram) go whatever the caps
     say.  The number is found by bisection: more MPDUs mean a longer burst.
+    MPDUs whose index is in ``breaks`` open a new block.
     """
 
     def best(count: int) -> tuple[int, BlockLayout] | None:
         options = [
             (burst_samples(layout.block_bytes, len(layout.counts)), layout)
-            for layout in block_layouts(tuple(lengths[:count]))
+            for layout in block_layouts(tuple(lengths[:count]), tuple(breaks))
         ]
         return min(options, key=lambda option: option[0], default=None)
 

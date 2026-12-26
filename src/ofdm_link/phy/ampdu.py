@@ -35,7 +35,7 @@ every delimiter is the packer's own.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 
 DELIMITER_BYTES = 4
@@ -85,8 +85,8 @@ def ampdu_body_length(mpdu_lengths: Sequence[int]) -> int:
     return total
 
 
-def _delimiter(length: int) -> bytes:
-    field = length.to_bytes(2, "big")
+def _delimiter(length: int, flags: int = 0) -> bytes:
+    field = (flags | length).to_bytes(2, "big")
     return field + bytes((delimiter_crc8(field), DELIMITER_SIGNATURE))
 
 
@@ -122,8 +122,11 @@ class AmpduParseResult:
     resyncs: int
 
 
-def _delimiter_length_at(body: bytes, position: int) -> int | None:
-    """MPDU length of a valid delimiter at ``position``, else ``None``."""
+def _delimiter_length_at(body: bytes, position: int, flags: int = 0) -> int | None:
+    """MPDU length of a valid delimiter at ``position``, else ``None``.
+
+    ``flags``: the reserved bits that may be set.
+    """
     if position + DELIMITER_BYTES > len(body):
         return None
     if body[position + 3] != DELIMITER_SIGNATURE:
@@ -131,7 +134,7 @@ def _delimiter_length_at(body: bytes, position: int) -> int | None:
     field = body[position : position + 2]
     if delimiter_crc8(field) != body[position + 2]:
         return None
-    length = int.from_bytes(field, "big")
+    length = int.from_bytes(field, "big") & ~flags
     if length & 0xC000 or not MIN_MPDU_BYTES <= length:
         return None
     if position + DELIMITER_BYTES + length > len(body):
@@ -179,7 +182,12 @@ def unpack_ampdu(body: bytes) -> AmpduParseResult:
 # exactly the MPDUs in it.  What is left of the block is filled with delimiters
 # of length 0, and fewer than 4 last bytes with zeros.
 
+#
+# The first reserved bit of the delimiter marks the reliable class, whose blocks are
+# sent again when they are lost.
+
 _FILL = _delimiter(0)
+_RELIABLE = 0x8000
 
 
 def subframe_length(mpdu_length: int) -> int:
@@ -189,17 +197,22 @@ def subframe_length(mpdu_length: int) -> int:
     return DELIMITER_BYTES + mpdu_length
 
 
-def split_into_blocks(mpdu_lengths: Sequence[int], block_bytes: int) -> tuple[int, ...] | None:
-    """How many of the MPDUs, in order, go in each block; None if one is longer than a block."""
+def split_into_blocks(
+    mpdu_lengths: Sequence[int], block_bytes: int, breaks: Collection[int] = ()
+) -> tuple[int, ...] | None:
+    """How many of the MPDUs, in order, go in each block; None if one is longer than a block.
+
+    MPDUs whose index is in ``breaks`` open a new block even where they would fit.
+    """
 
     counts: list[int] = []
     position = block_bytes + 1  # the first MPDU opens a block
-    for length in mpdu_lengths:
+    for index, length in enumerate(mpdu_lengths):
         size = subframe_length(length)
         if size > block_bytes:
             return None
         start = position + _padding(position)
-        if start + size > block_bytes:
+        if start + size > block_bytes or index in breaks:
             counts.append(0)
             start = 0
         counts[-1] += 1
@@ -208,14 +221,27 @@ def split_into_blocks(mpdu_lengths: Sequence[int], block_bytes: int) -> tuple[in
 
 
 def pack_blocks(
-    mpdus: Sequence[bytes], block_bytes: int, counts: Sequence[int]
+    mpdus: Sequence[bytes],
+    block_bytes: int,
+    counts: Sequence[int],
+    reliable: Collection[int] = (),
 ) -> tuple[bytes, ...]:
-    """The blocks holding ``mpdus`` as :func:`split_into_blocks` divided them."""
+    """The blocks holding ``mpdus`` as :func:`split_into_blocks` divided them.
+
+    MPDUs whose index is in ``reliable`` are marked as the class that is sent again.
+    """
 
     blocks = []
     first = 0
     for count in counts:
         block = bytearray(pack_ampdu(mpdus[first : first + count]))
+        position = 0
+        for index in range(first, first + count):
+            length = len(mpdus[index])
+            if index in reliable:
+                block[position : position + DELIMITER_BYTES] = _delimiter(length, _RELIABLE)
+            position += DELIMITER_BYTES + length
+            position += _padding(position)
         first += count
         if len(block) > block_bytes:
             raise ValueError(f"{len(block)} bytes of subframes do not fit {block_bytes}")
@@ -225,29 +251,38 @@ def pack_blocks(
     return tuple(blocks)
 
 
-def unpack_blocks(blocks: Sequence[bytes | None]) -> AmpduParseResult:
-    """MPDU candidates of a burst's blocks; a block that failed (None) contributes nothing.
+@dataclass(frozen=True, slots=True)
+class BlockContent:
+    """The MPDU candidates of one block, and whether each is marked reliable.
 
-    The others passed their CRC, so there is nothing to resynchronize to: a block
-    is read up to its fill.  ``offsets`` count from the start of the first block.
+    ``complete``: there is at least one, and they follow each other from the start of
+    the block to its fill.  Their CRC-32 is the caller's job.
+    """
+
+    mpdus: tuple[bytes, ...]
+    reliable: tuple[bool, ...]
+    complete: bool
+
+
+def unpack_block(block: bytes) -> BlockContent:
+    """What a block that passed its CRC holds, up to its fill.
+
+    There is nothing to resynchronize to: what comes after a bad delimiter is left.
     """
 
     mpdus: list[bytes] = []
-    offsets: list[int] = []
-    bad = base = 0
-    for block in blocks:
-        if block is None:
-            continue
-        position = 0
-        while position + DELIMITER_BYTES <= len(block):
-            length = _delimiter_length_at(block, position)
-            if length is None:
-                bad += block[position : position + DELIMITER_BYTES] != _FILL
-                break
-            start = position + DELIMITER_BYTES
-            mpdus.append(block[start : start + length])
-            offsets.append(base + start)
-            position = start + length
-            position += _padding(position)
-        base += len(block)
-    return AmpduParseResult(tuple(mpdus), tuple(offsets), bad, 0)
+    reliable: list[bool] = []
+    position = 0
+    intact = True
+    while position + DELIMITER_BYTES <= len(block):
+        marked = bool(block[position] & _RELIABLE >> 8)
+        length = _delimiter_length_at(block, position, flags=_RELIABLE)
+        if length is None:
+            intact = block[position : position + DELIMITER_BYTES] == _FILL
+            break
+        start = position + DELIMITER_BYTES
+        mpdus.append(block[start : start + length])
+        reliable.append(marked)
+        position = start + length
+        position += _padding(position)
+    return BlockContent(tuple(mpdus), tuple(reliable), intact and bool(mpdus))

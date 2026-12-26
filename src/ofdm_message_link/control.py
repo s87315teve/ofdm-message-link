@@ -516,6 +516,13 @@ def decode_status_lcp(lcp: Lcp) -> Status | None:
     return decode_status(lcp.body)
 
 
+def is_status(payload: bytes) -> bool:
+    """Whether a CONTROL payload is a STATUS that can be read."""
+
+    lcp = decode_lcp(payload)
+    return lcp is not None and decode_status_lcp(lcp) is not None
+
+
 __all__ = [
     "CUSTOM_TLV_FIRST",
     "FEEDBACK_ENTRY_BYTES",
@@ -544,6 +551,7 @@ __all__ = [
     "encode_lcp",
     "encode_status",
     "feedback_lcp",
+    "is_status",
     "lcp_version",
     "link_header",
     "status_lcp",

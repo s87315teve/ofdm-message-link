@@ -239,6 +239,9 @@ class ReceiveWorker:
                 continue
             chunk = self._next_chunk(source)
             if chunk is None:
+                release = getattr(self._receiver, "release", None)
+                if release is not None:
+                    self._deliver(release())
                 continue
             now = time.monotonic()
             if now - self._last_level > 0.25:

@@ -156,6 +156,23 @@ simulation:
     - [0.18, 0.08]
     - [0.06, -0.04]
 
+# node_app: send again what was lost, for the packets that come in at the second,
+# reliable ingress port (--reliable-ingress-port).  The first port is never touched
+# by it.  arq needs phy.v6.enabled_tx, and both nodes have to run it.
+link:
+  retx:
+    mode: "off"
+    max_retx: 2
+    # From the first transmission on; later the packet is given up.
+    lifetime_ms: 200
+    # How long to wait when no report comes at all; null: twice the TX lead plus 30 ms
+    # (70 ms while the control bursts are in the long-range format).
+    rto_ms: null
+    # Of any 200 ms, for retransmissions.
+    max_airtime_share: 0.25
+    # A packet waits this long at the receiver for the ones before it.
+    reorder_hold_ms: 150
+
 gui:
   enabled: false
 

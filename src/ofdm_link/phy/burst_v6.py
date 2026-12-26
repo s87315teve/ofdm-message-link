@@ -26,11 +26,12 @@ from .burst import BurstConfig, BurstDecodeError, BurstValidationError, _require
 from .burst_plan import MAX_BURST_SAMPLES, BurstPlan, plan_for_header
 from .codec import MCS
 from .header_v5 import V5HeaderDecodeError
-from .header_v6 import BURST_ID_MODULUS, V6Header
+from .header_v6 import BURST_ID_MODULUS, V6Header, V6Sig2
 from .label_order import mapper_to_nr, nr_to_mapper
 from .mcs_table import V6_WIRE_VERSION, McsTableEntry, McsTableError, mcs_entry, v6_entries
 from .opening import OpeningReception, opening_for
 from .opening_long import LONG_OPENING, receive_long_sig
+from .opening_sig2 import receive_sig2
 from .payload_layout import KnownCells
 from .payload_ofdm import demodulate, modulate
 from .scrambler import descramble_llrs, scramble_bits
@@ -91,6 +92,8 @@ class DecodedBlocksBurst:
     diagnostics: V6Diagnostics
     # Some of the equalized data symbols, for the constellation only.
     payload_symbols: NDArray[np.complex64]
+    # What a retransmission repeats; None in a first transmission.
+    sig2: V6Sig2 | None = None
 
     @property
     def mcs_index(self) -> int:
@@ -132,8 +135,9 @@ def encode_burst_v6(
     *,
     scrambler_seed: int,
     burst_id: int,
+    sig2: V6Sig2 | None = None,
 ) -> EncodedBurstV6:
-    """Encode equally long ``blocks`` as one v6 burst (first transmission)."""
+    """Encode equally long ``blocks`` as one v6 burst; with ``sig2`` a retransmission."""
 
     settings = _require_config(config)
     header = V6Header(
@@ -146,8 +150,9 @@ def encode_burst_v6(
             settings.v6.midamble_symbols_long if entry.opening == "long"
             else settings.v6.midamble_symbols
         ),
+        has_sig2=sig2 is not None,
     )
-    plan = plan_for_header(header)
+    plan = plan_for_header(header, sig2)
     if plan.sample_count > MAX_BURST_SAMPLES:
         raise BurstValidationError(
             f"the burst would be {plan.sample_count} samples, over {MAX_BURST_SAMPLES}"
@@ -155,14 +160,15 @@ def encode_burst_v6(
     coded = _codec(settings.v6.fec_max_iterations).encode(blocks, plan.codes)
     coded = to_air_order(coded, plan.codes)
     bits = nr_to_mapper(scramble_bits(coded, scrambler_seed), entry.bits_per_symbol)
-    opening = opening_for(plan.opening).transmit((header.to_body(),), settings)
+    bodies = (header.to_body(),) if sig2 is None else (header.to_body(), sig2.to_body())
+    opening = opening_for(plan.opening).transmit(bodies, settings)
     samples = np.concatenate((opening, modulate(bits, plan.layout)))
     samples.setflags(write=False)
     return EncodedBurstV6(samples, header, plan)
 
 
-def read_v6_header(body: int, opening: str = "short") -> tuple[V6Header, BurstPlan]:
-    """The header of an opening and the burst it announces, checked as a receiver must.
+def read_v6_header(body: int, opening: str = "short") -> V6Header:
+    """The header of an opening, checked as a receiver must.
 
     An MCS that is not sent with the ``opening`` it came in means a false detection.
     """
@@ -173,14 +179,35 @@ def read_v6_header(body: int, opening: str = "short") -> tuple[V6Header, BurstPl
             raise V5HeaderDecodeError(
                 f"SIG mcs_index {header.mcs_index} is not a v6 entry with the {opening} opening"
             )
-        if header.has_sig2:
-            raise V5HeaderDecodeError("retransmissions (SIG2) are not supported yet")
-        plan = plan_for_header(header)
-    except (V5HeaderDecodeError, McsTableError, ValueError) as error:
+    except V5HeaderDecodeError as error:
+        raise BurstDecodeError(f"fixed signaling header decode failed: {error}") from error
+    return header
+
+
+def plan_received(header: V6Header, sig2: V6Sig2 | None = None) -> BurstPlan:
+    """The burst that a received header announces."""
+
+    try:
+        plan = plan_for_header(header, sig2)
+    except (McsTableError, ValueError) as error:
         raise BurstDecodeError(f"fixed signaling header decode failed: {error}") from error
     if plan.sample_count > MAX_BURST_SAMPLES:
         raise BurstDecodeError(f"signaled burst exceeds {MAX_BURST_SAMPLES} samples")
-    return header, plan
+    return plan
+
+
+def _read_headers(
+    values: NDArray[np.complex64],
+    acquisition: V5Acquisition | LongCandidate,
+    settings: BurstConfig,
+    opening: OpeningReception,
+) -> tuple[V6Header, V6Sig2 | None, BurstPlan, OpeningReception]:
+    """Both headers of a received opening, and the opening up to the payload."""
+
+    header, sig2 = read_v6_header(opening.body, opening.kind), None
+    if header.has_sig2:
+        sig2, opening = receive_sig2(values, header, opening, acquisition, settings)
+    return header, sig2, plan_received(header, sig2), opening
 
 
 def probe_long_burst(
@@ -191,8 +218,13 @@ def probe_long_burst(
     :class:`BurstDecodeError` if there is no header, as for a short opening.
     """
 
-    body = receive_long_sig(values, candidate, settings).body
-    return candidate.start + read_v6_header(body, "long")[1].sample_count
+    sig = receive_long_sig(values, candidate, settings)
+    header = read_v6_header(sig.body, "long")
+    if not header.has_sig2:
+        return candidate.start + plan_received(header).sample_count
+    opening = LONG_OPENING.receive(values, candidate, settings, sig)
+    plan = _read_headers(values, opening.acquisition or candidate, settings, opening)[2]
+    return candidate.start + plan.sample_count
 
 
 def decode_long_burst(
@@ -213,8 +245,8 @@ def decode_v6_payload(
 ) -> DecodedBlocksBurst:
     """Decode the burst whose opening is already received."""
 
-    header, plan = read_v6_header(opening.body, opening.kind)
     acquisition = opening.acquisition or acquisition
+    header, sig2, plan, opening = _read_headers(values, acquisition, settings, opening)
     start = opening.payload_start
     end = start + plan.layout.sample_count
     if end > values.size:
@@ -256,6 +288,7 @@ def decode_v6_payload(
             peak=float(max(np.max(np.abs(part)) for part in (received.real, received.imag))),
         ),
         payload_symbols=_shown(payload.symbols),
+        sig2=sig2,
     )
 
 

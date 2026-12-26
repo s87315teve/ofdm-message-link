@@ -105,10 +105,14 @@ def v6_burst_samples_with_guards(
     midamble_interval: int,
     guard_pre: int,
     guard_post: int,
+    base_graph: int | None = None,
 ) -> int:
-    """Samples one v6 burst occupies on the air, guards included."""
+    """Samples one v6 burst occupies on the air, guards included.
 
-    plan = burst_plan(entry.index, block_bytes, block_count, midamble_interval)
+    ``base_graph`` given means a retransmission, which has a second header.
+    """
+
+    plan = burst_plan(entry.index, block_bytes, block_count, midamble_interval, base_graph)
     return guard_pre + plan.sample_count + guard_post
 
 

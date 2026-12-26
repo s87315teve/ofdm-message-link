@@ -10,12 +10,15 @@ has two gains (``--tx-gain`` and ``--rx-gain``).
 Ports, ``base = 52200 + 10 * node_id`` (no clash with the one-way apps'
 52001/52002, the scripts' 52012/52022, or the UDP sample transport 52101):
 
-======  =======  ======  =======  ====================
-node    ingress  egress  control  UDP sample transport
-======  =======  ======  =======  ====================
-1       52211    52212   52213    52214
-2       52221    52222   52223    52224
-======  =======  ======  =======  ====================
+======  =======  ======  =======  ====================  ================
+node    ingress  egress  control  UDP sample transport  reliable ingress
+======  =======  ======  =======  ====================  ================
+1       52211    52212   52213    52214                 52215
+2       52221    52222   52223    52224                 52225
+======  =======  ======  =======  ====================  ================
+
+The reliable ingress is open only with ``link.retx.mode: arq``: what is lost of the
+packets that come in there is sent again.
 
 ``egress`` is where this node delivers what it received; with ``--transport
 udp`` a node sends its samples to the peer's sample port, which makes a
@@ -76,13 +79,15 @@ class NodePorts:
     egress: int
     control: int
     udp_sample: int
+    reliable_ingress: int
 
 
 def node_ports(node_id: int) -> NodePorts:
     if node_id not in NODE_IDS:
         raise ValueError(f"node id must be one of {NODE_IDS}")
     base = PORT_BASE + 10 * node_id
-    return NodePorts(ingress=base + 1, egress=base + 2, control=base + 3, udp_sample=base + 4)
+    return NodePorts(ingress=base + 1, egress=base + 2, control=base + 3, udp_sample=base + 4,
+                     reliable_ingress=base + 5)
 
 
 def peer_id(node_id: int) -> int:
@@ -414,6 +419,9 @@ def build_parser() -> argparse.ArgumentParser:
                              "time is a lost lock (default 1.0)"))
     files.add_argument("--ingress-port", type=_port, default=None,
                        help="localhost UDP port with bytes to send (default: per node)")
+    files.add_argument("--reliable-ingress-port", type=_port, default=None,
+                       help=("localhost UDP port with bytes to send, and to send again if they "
+                             "are lost; open only with link.retx.mode arq (default: base+5)"))
     files.add_argument("--egress-host", default="127.0.0.1",
                        help="host received datagrams go to (default: 127.0.0.1)")
     files.add_argument("--egress-port", type=_port, default=None,
@@ -444,6 +452,7 @@ class NodeSetup:
     rx_frequency: float
     ports: NodePorts
     ingress_port: int
+    reliable_ingress_port: int
     egress: tuple[str, int]
     control_port: int
     udp_listen_port: int
@@ -561,6 +570,10 @@ def resolve_node(args: argparse.Namespace) -> NodeSetup:
         rx_frequency=rx,
         ports=ports,
         ingress_port=ports.ingress if args.ingress_port is None else args.ingress_port,
+        reliable_ingress_port=(
+            ports.reliable_ingress if args.reliable_ingress_port is None
+            else args.reliable_ingress_port
+        ),
         egress=(args.egress_host,
                 ports.egress if args.egress_port is None else args.egress_port),
         control_port=ports.control if args.control_port is None else args.control_port,

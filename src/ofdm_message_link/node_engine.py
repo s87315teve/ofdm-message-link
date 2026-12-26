@@ -26,6 +26,7 @@ engine.py itself does not change.
 
 from __future__ import annotations
 
+import functools
 import math
 import os
 import threading
@@ -34,6 +35,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
+from ofdm_link.config import RetxConfig
 from ofdm_link.runtime.gc_tuning import settle_after_startup
 
 from .engine import (
@@ -454,6 +456,10 @@ class NodeSpec:
     robust_mcs: int = 8
     robust_mcs_long: int = 20
     control_mode: ControlModeSettings = ControlModeSettings()
+    # link.retx of the configuration, and the UDP port of the packets it is for; both are
+    # used only when its mode is not off.
+    retx: RetxConfig = RetxConfig()
+    reliable_ingress_port: int = 0
 
 
 def la_context(spec: NodeSpec, sample_rate: float):
@@ -556,6 +562,8 @@ class NodeWorker:
         self._failed = failed or (lambda message: None)
         # The IQ recording (control socket iq_start); a detach ends it.
         self.iq: IqRecorder | None = None
+        # Called after every attach, with the sink.
+        self.after_attach: Callable[[Any], None] | None = None
         # Called after every detach (node_app --events flushes its last records).
         self.after_detach: Callable[[], None] | None = None
 
@@ -578,6 +586,8 @@ class NodeWorker:
             endpoint.close()
             raise
         self.endpoint = endpoint
+        if self.after_attach is not None:
+            self.after_attach(endpoint.sink)
         snapshot = endpoint.snapshot()
         if snapshot is not None and snapshot.get("ensm_mode") not in (None, "", "fdd"):
             self._failed(f"the Pluto's ensm_mode is {snapshot['ensm_mode']!r}, not 'fdd'")
@@ -667,6 +677,18 @@ def _node_main(profile, spec: NodeSpec, ui_fps, decode_workers, aggregation, cpu
     transmitter = MessageTransmitter(
         profile, mcs_entry=mcs_entry(spec.mcs_index), seed_range=tuple(spec.seed_range)
     )
+    retx = None
+    if spec.retx.mode != "off":
+        from .aggregation import AggregationLimits
+        from .retx_node import RetxNode, retx_settings
+
+        limits = aggregation or AggregationLimits()
+        retx = RetxNode(
+            retx_settings(spec.retx, limits.max_burst_airtime_s),
+            transmitter,
+            node_id=spec.node_id,
+            peer_id=spec.peer_id,
+        )
     controller = LinkController(
         node_id=spec.node_id,
         peer_id=spec.peer_id,
@@ -690,6 +712,7 @@ def _node_main(profile, spec: NodeSpec, ui_fps, decode_workers, aggregation, cpu
         v6_tx=spec.v6_tx,
         control_mode=ControlModeSelector(spec.control_mode) if spec.v6_tx else None,
         long_control_entry=mcs_entry(spec.robust_mcs_long) if spec.v6_tx else None,
+        retx=retx,
     )
     controller.set_tx_gain(spec.tx_gain_db)
     counters = TxCounters()
@@ -704,6 +727,7 @@ def _node_main(profile, spec: NodeSpec, ui_fps, decode_workers, aggregation, cpu
         # burst (here, in the child), and "tx_dropped" for lost datagrams.
         events=sink.put if spec.burst_events else None,
         max_queue_wait_s=spec.tx_queue_max_wait_s,
+        retx=retx,
     )
     receiver = MessageReceiver(
         profile,
@@ -711,6 +735,7 @@ def _node_main(profile, spec: NodeSpec, ui_fps, decode_workers, aggregation, cpu
         control_handler=controller,
         own_seed_range=tuple(spec.seed_range),
         inline_decode_max_samples=spec.rx_inline_decode_samples,
+        retx=retx,
     )
     egress = EgressForwarder(*spec.egress)
     observer = controller
@@ -737,10 +762,10 @@ def _node_main(profile, spec: NodeSpec, ui_fps, decode_workers, aggregation, cpu
         workers["rx"] = rx_worker
     submit_failures = {"count": 0, "last_report": 0.0}
 
-    def submit_counted(source: str, payload: bytes) -> bool:
+    def submit_counted(source: str, payload: bytes, *, reliable: bool = False) -> bool:
         """The ingress path: a full send queue drops the datagram, and that is counted."""
 
-        accepted = tx_worker.submit(source, payload)
+        accepted = tx_worker.submit(source, payload, reliable=reliable)
         if not accepted:
             submit_failures["count"] += 1
         return accepted
@@ -748,17 +773,33 @@ def _node_main(profile, spec: NodeSpec, ui_fps, decode_workers, aggregation, cpu
     ingress = IngressListener(
         spec.ingress_host, spec.ingress_port, submit_counted, reuse_address=False
     )
+    listeners = {spec.ingress_port: ingress}
+    if retx is not None:
+        listeners[spec.reliable_ingress_port] = IngressListener(
+            spec.ingress_host, spec.reliable_ingress_port,
+            functools.partial(submit_counted, reliable=True), reuse_address=False,
+        )
     ingress_error = None
-    try:
-        ingress.start()
-    except OSError as error:
-        ingress_error = f"cannot open UDP ingress port {spec.ingress_port}: {error}"
-        sink.failed.emit(ingress_error)
+    for port, listener in listeners.items():
+        try:
+            listener.start()
+        except OSError as error:
+            ingress_error = f"cannot open UDP ingress port {port}: {error}"
+            sink.failed.emit(ingress_error)
     worker = NodeWorker(tx_worker, rx_worker, controller=controller,
                         ingress_error=ingress_error, failed=sink.failed.emit)
     worker.iq = IqRecorder(profile.sample_rate)
     if tap is not None:
         worker.after_detach = lambda: tap.emit(final=True)
+
+    def follow_tx_lead(tx_sink) -> None:
+        """The retransmission timeout counts from the transport's lead (UHD only has one)."""
+
+        lead_s = None if retx is None else tx_sink.snapshot().get("tx_lead_s")
+        if lead_s is not None:
+            retx.set_tx_lead(float(lead_s))
+
+    worker.after_attach = follow_tx_lead
     worker.start()
 
     def apply_gain(direction: str, gain_db: float, source: str = "") -> float:
@@ -834,13 +875,15 @@ def _node_main(profile, spec: NodeSpec, ui_fps, decode_workers, aggregation, cpu
         lag = worker.lag_monitor
         tx_snapshot = None if tx_sink is None else tx_sink.snapshot()
         pending = tx_worker.pending
+        if tx_sink is not None:
+            follow_tx_lead(tx_sink)  # the auto lead moves by itself
         sink.put(
             "stats",
             {
                 "tx": {
                     **tx_counts,
                     "pending": pending,
-                    "ingress_datagrams": ingress.datagrams,
+                    "ingress_datagrams": sum(item.datagrams for item in listeners.values()),
                     "ingress_dropped_queue_full": submit_failures["count"],
                     "transport": tx_snapshot,
                     "health": tx_health(
@@ -861,6 +904,7 @@ def _node_main(profile, spec: NodeSpec, ui_fps, decode_workers, aggregation, cpu
                     "decode_failure": rx_worker.decode_failure,
                 },
                 "la": controller.snapshot(),
+                **({} if retx is None else {"retx": {"mode": spec.retx.mode, **retx.snapshot()}}),
                 "device": None if endpoint is None else endpoint.snapshot(),
                 "cpu": {
                     "engine_pid": os.getpid(),
@@ -884,7 +928,8 @@ def _node_main(profile, spec: NodeSpec, ui_fps, decode_workers, aggregation, cpu
     finally:
         try:
             worker.detach()
-            ingress.stop()
+            for listener in listeners.values():
+                listener.stop()
             worker.stop()
         finally:
             try:

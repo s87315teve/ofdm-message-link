@@ -13,6 +13,8 @@
 - `--events`：新格式的 `burst` 行多 `fmt`、`pre`、`bid`、`try`、`orig_bid`、`blk_n`、`blk_ok`、`blk_comb`、`mid`、`sinr_db`；`start` 行多 `v6_fields`、`v6_tx`。舊格式的 `burst` 行不變。stats 的 `rx.decoder` 多 `bursts_v6`、`v6_blocks_ok`、`v6_blocks_failed`。
 - FEEDBACK 多一個 TLV 0x11（新格式 burst 的整段 SNR 與截波比例），收到新格式才送。
 - Link adaptation 一律比每個 symbol 的 bit 數，不比編號：`LinkController` 多 `robust_mcs`、`v6_tx`，`LaContext` 多 `v6_tx`；`olla` 的 `fallback_mcs` 預設由 8 改成表裡最慢的一級（預設的表就是 8），有新格式的回報時用整段 SNR 與 preamble SNR 較小的那個；截波的比例只記錄與回報。`BurstReport` 多 `sinr_data_db`、`clipped`；新格式的 burst 全部的 DATA 都壞時也會有一份，`first_sequence` 是 `None`，自訂 reporter 要能處理。
+- 自動重送（`link.retx`，預設 `off`，[7.13 節](docs/07-reference.md#713-自動重送linkretx)）：從新的 `--reliable-ingress-port`（node 1 是 52215、node 2 是 52225）進來的 datagram 掉了會再送，最多 2 次、200 ms；其他的不變。兩個 node 經 UDP 測過（`experiments/v6_retx/`），還沒有空中測試。關著時只有兩處不同：收端看得懂重送的 burst（SIG2，內容丟掉），`--events` 的 `start` 行多 `retx_mode`。開著時 stats 多 `retx`，`sent` 行多 `bid`、`try`、`orig_bid`、`rel`、`status`，`burst` 行的 `kind` 多 `retx`。
+- `ampdu.unpack_blocks` 改成一次拆一塊的 `unpack_block`。
 - 拿掉 `link.require_v5_entry`（改成 `require_tx_entry`）與 `la.controller.ROBUST_MAX_MCS`。
 - `_ldpc_native` 沒編好時，`phy.v6.enabled_tx` 開著的 app 啟動就停，並印出重編指令；沒開的只警告，舊格式照收。載入的路徑寫在 stderr 與 `--events` 的 `start` 行（`ldpc_module`）（[7.10 節](docs/07-reference.md#710-效能開關與-native-模組)）。
 - `experiments/v6_link/`（新）：新舊格式的封包遺失、雜訊誤判、兩個 node 經 UDP 對接。

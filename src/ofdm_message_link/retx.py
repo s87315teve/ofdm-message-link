@@ -464,6 +464,8 @@ class ReceivedBurst:
 
     A retransmission has ``original_burst_id`` and the ``block_numbers`` of its SIG2.
     ``status_only``: it carried a STATUS and nothing else, and that was read.
+    ``late``: it started before a burst that is already here.  The long-range opening
+    takes longer to find, so such a burst can come after a short one sent after it.
     """
 
     burst_id: int
@@ -471,6 +473,7 @@ class ReceivedBurst:
     original_burst_id: int | None = None
     block_numbers: tuple[int, ...] = ()
     status_only: bool = False
+    late: bool = False
 
 
 @dataclass(slots=True)
@@ -527,15 +530,24 @@ class RetxReceiver:
         if now > self._heard_at + SILENCE_LIFETIMES * self._settings.lifetime_s:
             self._forget_numbers()
         self._heard_at = now
-        handed_up = self._reset() if self._is_from_a_restarted_peer(burst) else []
-        self._advance_to(burst.burst_id, now)
         first = burst.original_burst_id is None
-        record = _Record(now, seen=True, count=len(burst.blocks) if first else 0)
-        self._records[burst.burst_id] = record
+        late = burst.late and self._latest is not None and (
+            _behind(self._latest, burst.burst_id) < WINDOW_IDS
+        )
+        if late:  # its number was noted as missing
+            handed_up = []
+            record = self._original(burst.burst_id, now)
+            record.count = len(burst.blocks) if first else 0
+        else:
+            handed_up = self._reset() if self._is_from_a_restarted_peer(burst) else []
+            self._advance_to(burst.burst_id, now)
+            record = _Record(now, seen=True, count=len(burst.blocks) if first else 0)
+            self._records[burst.burst_id] = record
         target = burst.burst_id
         numbers: Sequence[int] = range(len(burst.blocks))
         if not first:
             # Nothing is owed under the retransmission's own number.
+            self._open.pop(burst.burst_id, None)
             target, numbers = burst.original_burst_id, burst.block_numbers
             record = self._original(target, now)
         packets: list[Packet] = []
