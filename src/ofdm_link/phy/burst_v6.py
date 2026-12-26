@@ -201,7 +201,7 @@ def decode_v6_payload(
         started = time.perf_counter()
         results = _codec(settings.v6.fec_max_iterations).decode(llrs, plan.codes)
         latency = time.perf_counter() - started
-    except (ValueError, RuntimeError) as error:
+    except (ValueError, RuntimeError, ImportError) as error:  # ImportError: no LDPC module
         raise BurstDecodeError(f"payload frame decode failed: {error}") from error
     return DecodedBlocksBurst(
         blocks=tuple(result.data if result.ok else None for result in results),

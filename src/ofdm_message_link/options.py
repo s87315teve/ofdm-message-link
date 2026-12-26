@@ -7,7 +7,8 @@ the two commands in the README a matched pair for the parameters that really
 are shared.
 
 The transmitter's ``--mcs-index`` takes the v5 indices 8-17 and, with
-``phy.v6.enabled_tx``, the v6 ones from 24; the receiver's is a display hint and accepts the whole table.
+``phy.v6.enabled_tx``, the v6 ones from 24; the receiver's is a display hint and
+accepts the whole table.
 """
 
 from __future__ import annotations
@@ -750,6 +751,36 @@ def apply_cpu_budget(resolved: ResolvedOptions, args: argparse.Namespace | None 
         line += f"; {resolved.receive_feed_source}"
     print(line, file=sys.stderr, flush=True)
     return budget
+
+
+def check_new_format(resolved: ResolvedOptions) -> None:
+    """Log the new air format's native module; stop if this node may send the format and cannot.
+
+    Call it in ``main`` after :func:`apply_performance_options`, before any engine
+    starts.  Without ``phy.v6.enabled_tx`` a missing module is only a warning: the
+    old format does not need it, and a new burst is then lost like a damaged one.
+    """
+
+    import sys
+
+    from ofdm_link.phy import native_backend
+
+    v6_tx = resolved.profile.v6_tx
+    path, problem = native_backend.new_format_modules(transmit=v6_tx)
+    if problem is None:
+        print(f"[new-format] LDPC module loaded from {path}", file=sys.stderr, flush=True)
+        return
+    rebuild = f"rebuild from the repository root with: {native_backend.REBUILD}"
+    if v6_tx:
+        raise SystemExit(
+            f"phy.v6.enabled_tx is on, but {problem}; {rebuild} (or turn phy.v6.enabled_tx off)"
+        )
+    print(
+        f"[new-format] WARNING: {problem}; bursts of the new format (MCS 20-46) will be lost, "
+        f"the old format is not affected; {rebuild}",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 def settings_for(
