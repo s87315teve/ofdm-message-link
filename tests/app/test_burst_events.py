@@ -593,7 +593,9 @@ def test_writer_lines_round_trip_and_mark_lost_batches(tmp_path):
                                "anchors": [(0, 12.5)], "overflows": []})
     writer.on_event("bursts", {"seq": 3, "events": [], "locks": [], "anchors": [],
                                "overflows": [(5000, 12.6, 40)]})
-    writer.on_event("gain", {"dir": "tx", "db": 0.0, "readback": 0.0, "t": 4.0})
+    gain = {"dir": "rx", "db": 76.0, "readback": 76.0, "old_db": 75.0, "source": "operator",
+            "off_before": 1000, "off_after": 16_000}
+    writer.on_event("gain", {**gain, "t": 4.0})
     writer.on_event("stats", {"tx": {"transport": {"readback": {"gain_db": 80.0}}},
                               "rx": {"transport": {"readback": {"gain_db": 30.0}}}})
     writer.status(_stats_line(mono=1.0))
@@ -619,7 +621,8 @@ def test_writer_lines_round_trip_and_mark_lost_batches(tmp_path):
     assert gap["lost_batches"] == 2
     lock = next(r for r in rows if r["k"] == "lock")
     assert lock["stream_t"] == pytest.approx(800 / RATE) and lock["dev_t"] == 12.5
-    assert next(r for r in rows if r["k"] == "gain")["mono"] == 4.0
+    line = next(r for r in rows if r["k"] == "gain")
+    assert line["mono"] == 4.0 and {key: line[key] for key in gain} == gain
     assert next(r for r in rows if r["k"] == "readback")["rx"] == {"gain_db": 30.0}
     assert next(r for r in rows if r["k"] == "radio")["rx_freq_hz"] == 2.46e9
     assert next(r for r in rows if r["k"] == "freq") == pytest.approx(

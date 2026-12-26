@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 
 from ofdm_message_link.node_engine import (
@@ -131,6 +133,50 @@ def test_node_worker_starts_transmit_first_and_stops_it_first():
         ("detach", "rx"),
         ("close",),
     ]
+
+
+class _GainRadio:
+    """A receive source: 5 ms of samples (50 000) are always on their way."""
+
+    def __init__(self):
+        self.gain, self.received, self.log = 75.0, 1_000_000, []
+
+    def snapshot(self):
+        return {"rx_gain_db": self.gain}
+
+    def set_gain(self, gain):
+        self.log.append("set")
+        self.gain, self.received = gain, self.received + 20_000
+        return gain
+
+    def offset_received(self):
+        self.log.append("received")
+        return self.received
+
+    def offset_now(self):
+        self.log.append("now")
+        return self.received + 50_000
+
+
+def test_a_gain_change_is_recorded_with_the_old_value_the_reason_and_where_the_stream_was():
+    radio = _GainRadio()
+    rx, tx = _Direction("rx", []), _Direction("tx", [])
+    rx.source, rx.set_gain = radio, radio.set_gain
+    tx.sink = SimpleNamespace(snapshot=lambda: {"tx_gain_db": 80.0})
+    worker = NodeWorker(tx, rx)
+    event = worker.change_gain("rx", 76, "operator cmd_id=7")
+    assert event.pop("t") > 0
+    assert event == {"dir": "rx", "db": 76.0, "readback": 76.0, "old_db": 75.0,
+                     "source": "operator cmd_id=7", "off_before": 1_000_000, "off_after": 1_070_000}
+    assert radio.log == ["received", "set", "now"]
+    # TX: the receive stream's position at the same moments
+    event = worker.change_gain("tx", 70.0)
+    assert (event["old_db"], event["source"]) == (80.0, "")
+    assert (event["off_before"], event["off_after"]) == (1_020_000, 1_070_000)
+    # a receiver that cannot tell: the change is made, the offsets are empty
+    rx.source = None
+    event = worker.change_gain("tx", 60.0)
+    assert (event["readback"], event["off_before"], event["off_after"]) == (60.0, None, None)
 
 
 def test_an_ingress_port_clash_fails_the_attach():

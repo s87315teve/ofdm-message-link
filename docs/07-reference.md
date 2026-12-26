@@ -590,7 +590,7 @@ process 默默分流。
 
 | Request | 動作 |
 |---|---|
-| `{"cmd":"set_gain","dir":"tx","db":-20}` | 立即改 gain，回 `{"ok":true,"readback":-20.0}` |
+| `{"cmd":"set_gain","dir":"tx","db":-20,"source":"x"}` | 立即改 gain，回 `{"ok":true,"readback":-20.0}`。`source`（選填，最多 64 字：誰或什麼原因）寫進 `gain` 事件 |
 | `{"cmd":"set_mcs","mcs":12}` | 固定 MCS；`"mcs":null` 交回 LA。`phy.v6.enabled_tx` 開著時 24–46 是新格式，下一個 burst 就換；不能送的編號回 `ok: false` 與原因 |
 | `{"cmd":"set_tx_lead","ms":10,"source":"x"}` | 只有 `uhd`（v2.4.0 起）：執行中改 TX lead（`--tx-lead-ms` 的值），回 `{"ok":true,"old_ms":20.0,"tx_lead_ms":10.0}`。規則與啟動時相同（有限的正數，ms）；不合規則、不是 `uhd`（udp／Pluto 沒有 lead）或 radio 沒在跑時回 `{"ok":false,"error":...}`，什麼都不變、鏈路照常。影響所有還沒交給 `usrp_sink` 的 burst，包括已在 sink queue 裡的（它們的 `tx_time` 在交出時才決定）；已交出的照它原本的 `tx_time`。新的 burst 仍排在前一個結束後 20 µs 以後，所以改短不會插到已排的前面或重疊，改長會留空檔。`source`（選填，最多 64 字）寫進 `tx_lead` 事件。stats log 的 `tx.transport.tx_lead_s` 是現在用的值，每次改動另寫 `tx_lead_changes`（`old_s`、`new_s`、`source`、`t`），`--events` 寫一行 `tx_lead`。node 重啟或 radio 重新 attach 後回到啟動時的值 |
 | `{"cmd":"set_la","mode":"auto"}` | `auto` 或 `fixed`（凍結目前的 MCS） |
@@ -887,7 +887,7 @@ listener callback（見 `node_engine.ProcessNodeWorker`），或在自己的程�
 | `lock` | 失鎖與重新鎖定 | `state`（`acquired`／`lost`）、`off`、`stream_t`（= `off / sample_rate`）、`dev_t`（v2.1.1 起：轉換時的裝置時間，沒有 `rx_time` 的 transport 是 `null`；v2.1.0 的檔案沒有這個欄位） |
 | `rx_time` | UHD 的 `rx_time` tag（開始時一個，每次 overflow 或 retune 一個） | `off`、`dev_t`：這個 sample 的裝置時間 |
 | `overflow` | 接收串流有缺口 | `source = "rx_time"`：`off`、`dev_t`、`lost`（遺失的 samples，由 `rx_time` 算出）；`source = "counter"`：`counter`（`uhd_rx_overflow`、`chunks_dropped_overflow`、`rx_overflow_events`）、`delta`、`total` |
-| `gain` | 每次 gain 變更（control socket、`--gain-profile`） | `dir`、`db`（要求值）、`readback`（裝置讀回）；`mono` 是子 process 套用的時間 |
+| `gain` | 每次 gain 變更（control socket、`--gain-profile`） | `dir`、`db`（要求值）、`readback`（裝置讀回）、`old_db`（改之前的值；第一次改之前是啟動時的設定值）、`source`（要求裡給的原因，沒給是空字串；gain profile 是 `gain profile`）、`off_before`、`off_after`；`mono` 是子 process 套用的時間。<br>`off_before`／`off_after` 和 `burst` 的 `off` 同一個座標（接收串流的第幾個 sample）：`dir` 是 `rx` 時，真正生效點在兩者之間，`off` 小於 `off_before` 的 burst 是舊值，不小於 `off_after` 的是新值，中間的不確定。`off_before` 是下指令前已收到的 sample 數；`off_after` 是讀回之後的裝置時間換算來的（再加 1 ms），因為那時還有 sample 在 USB 路上，已收到的數目會太早。`dir` 是 `tx` 時沒有自己的 sample 序號，這兩個數只是同一時刻接收串流的位置，供對時用。只有 `uhd` 有；讀不到裝置時間時 `off_after` 是 `null`，不影響改 gain |
 | `radio` / `readback` / `freq` | 第一行 stats 時記下 TX／RX 頻率、gain、類比濾波器；`readback` 是 UHD 讀回的設定；之後頻率改變時寫 `freq` | |
 | `status` | 每 0.5 s（跟 stats log 同一行的時間） | `tx`（`bursts`、`control_bursts`、`subframes`、`payload_bytes`、`active_mcs`）、`rx.decoder`、`rx.receiver`、`rx_samples_lost`、`rx_time_discontinuities`、`uhd_faults`、`decode_failure`（解碼停止的原因，正常時 `null`）、`dropped_events`、`lost_batches` |
 | `sent` | 發送端每個被 transport 接受的 burst（data 與 control-only 都寫；v2.3.0 起） | 見下面〈發送端〉 |
