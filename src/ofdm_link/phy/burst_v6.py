@@ -11,7 +11,6 @@ back as None and the others are delivered.
 
 from __future__ import annotations
 
-import math
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -28,15 +27,15 @@ from .header_v5 import V5HeaderDecodeError
 from .header_v6 import BURST_ID_MODULUS, V6Header
 from .label_order import mapper_to_nr, nr_to_mapper
 from .mcs_table import V6_WIRE_VERSION, McsTableEntry, McsTableError, mcs_entry, v6_entries
-from .opening import KnownCells, OpeningReception, opening_for
-from .payload_layout import ACTIVE_CARRIERS, FFT_SIZE, PILOT_CARRIERS, PayloadLayout
+from .opening import OpeningReception, opening_for
+from .payload_layout import KnownCells
 from .payload_ofdm import demodulate, modulate
 from .scrambler import descramble_llrs, scramble_bits
 from .sync_v5 import V5Acquisition, correct_v5_cfo
 
-_NO_SYMBOLS = np.zeros(0, dtype=np.complex64)
-_NO_SYMBOLS.setflags(write=False)
-_OCCUPIED = ACTIVE_CARRIERS.size / FFT_SIZE
+# What a burst keeps for the constellation.  It goes from a decode worker to the receive
+# loop, and the window draws 512 of a burst's symbols anyway.
+_SHOWN_SYMBOLS = 512
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,7 +84,7 @@ class DecodedBlocksBurst:
     burst_start: int
     burst_end: int
     diagnostics: V6Diagnostics
-    # The payload receiver works on soft bits and keeps no equalized symbols.
+    # Some of the equalized data symbols, for the constellation only.
     payload_symbols: NDArray[np.complex64]
 
     @property
@@ -195,7 +194,7 @@ def decode_v6_payload(
     )
     received = values[acquisition.stf_start : end]
     try:
-        payload = demodulate(samples, opening.channel, plan.layout)
+        payload = demodulate(samples, opening.channel, plan.layout, with_symbols=True)
         llrs = descramble_llrs(
             mapper_to_nr(payload.llrs, plan.layout.bits_per_symbol), header.scrambler_seed
         )
@@ -213,26 +212,26 @@ def decode_v6_payload(
             acquisition=acquisition,
             header_noise_variance=opening.header_noise_variance,
             ltf_noise_variance=opening.preamble_noise_variance,
-            sinr_data_db=burst_sinr_db(opening.header_cells, payload.sinr_data_db, plan.layout),
+            sinr_data_db=_joined(opening.header_cells, payload.known).sinr_db,
             assumed_speed_kmh=payload.assumed_speed_kmh,
             iterations_per_block=tuple(result.iterations for result in results),
             decoder_latency_seconds=latency,
             outer_crc_ok=all(result.ok for result in results),
             peak=float(max(np.max(np.abs(part)) for part in (received.real, received.imag))),
         ),
-        payload_symbols=_NO_SYMBOLS,
+        payload_symbols=_shown(payload.symbols),
     )
 
 
-def burst_sinr_db(header: KnownCells, payload_db: float, layout: PayloadLayout) -> float:
-    """``sinr_data_db`` of the whole burst: the payload's value with the header's error added.
+def _joined(first: KnownCells, second: KnownCells) -> KnownCells:
+    """Both parts of a burst as one: energies add, decibels do not."""
 
-    Signal and error energies add, not decibels.  The payload receiver only gives
-    their ratio, so its energies are rebuilt from the number of known carriers.
-    """
+    return KnownCells(
+        first.signal + second.signal, first.error + second.error, first.count + second.count
+    )
 
-    cells = PILOT_CARRIERS.size * layout.data_symbols + ACTIVE_CARRIERS.size * layout.midamble_count
-    per_carrier = 10.0 ** (payload_db / 10.0) / _OCCUPIED
-    signal = header.signal / header.count  # the same mean power on every carrier
-    error = header.error + cells * signal / per_carrier
-    return 10.0 * math.log10(signal * (header.count + cells) / error * _OCCUPIED)
+
+def _shown(symbols: NDArray[np.complex64]) -> NDArray[np.complex64]:
+    """At most ``_SHOWN_SYMBOLS`` of them, from all over the burst: enough for a constellation."""
+
+    return symbols[:: max(1, -(-symbols.size // _SHOWN_SYMBOLS))].copy()

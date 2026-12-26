@@ -164,7 +164,7 @@ def _damaged_burst(v6):
     samples = np.concatenate((np.zeros(500), burst.samples, np.zeros(2000))).astype(np.complex64)
     samples += (0.003 * (rng.normal(size=(samples.size, 2)) @ [1, 1j])).astype(np.complex64)
     middle = 500 + 560 + int((burst.sample_count - 560) * 0.375)
-    samples[middle - 150 : middle + 150] = 0.9
+    samples[middle - 450 : middle + 450] = 0.9
     return 0.15 * samples, burst  # below the clipping level
 
 

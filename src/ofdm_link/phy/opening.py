@@ -37,6 +37,7 @@ from .header_v5 import (
 )
 from .ofdm import modulate_ofdm, pilot_symbols
 from .payload_channel import InitialChannel
+from .payload_layout import KnownCells
 from .sync_v5 import (
     V5_FIXED_LENGTH,
     V5_SIG_OFFSET,
@@ -59,15 +60,6 @@ _LTF_ESTIMATE_ERROR = 20.0 / 104.0
 
 class UnsupportedOpeningError(BurstValidationError):
     """Raised when an MCS needs an opening this version does not have."""
-
-
-@dataclass(frozen=True, slots=True)
-class KnownCells:
-    """Signal and error energy summed over carriers whose symbols are known (SPEC v6.1 3.4)."""
-
-    signal: float
-    error: float
-    count: int
 
 
 @dataclass(frozen=True, slots=True)

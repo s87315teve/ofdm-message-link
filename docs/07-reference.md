@@ -1036,6 +1036,6 @@ symbol。長度由 `phy/burst_plan.py` 從 SIG 的欄位算出，TX、RX 與 air
 塊的 CRC 與 MPDU 自己的 CRC-32 都對才交付。
 
 統計：`rx.decoder` 多 `bursts_v6`、`v6_blocks_ok`、`v6_blocks_failed`；有壞塊的 burst 記在 `crc_failures` 與
-`psdu_fcs_failures`。視窗的 constellation 對新格式的 burst 沒有點：RX 直接算 soft bit，不留等化後的 symbol。
+`psdu_fcs_failures`。視窗的 constellation 對新格式的 burst 是等化後 symbol 的抽樣，每個 burst 最多 512 個。
 
 回到 [README](../README.md)。

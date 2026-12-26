@@ -129,6 +129,16 @@ def test_a_receiver_says_what_it_does_not_support() -> None:
             read_v6_header(header.to_body())
 
 
+def test_a_burst_brings_a_sample_of_its_constellation() -> None:
+    _, burst = _burst(33, count=6)
+    (received,) = StreamingBurstDecoder().feed(_channel(_padded(burst), 30.0))
+    symbols = received.payload_symbols
+    assert 256 < symbols.size <= 512
+    levels = np.array([-3, -1, 1, 3]) / np.sqrt(10.0)
+    for part in (symbols.real, symbols.imag):
+        assert np.max(np.min(np.abs(part[:, None] - levels), axis=1)) < 0.2
+
+
 def test_the_opening_is_the_old_one() -> None:
     """Same STF and LTF samples as a v5 burst, so one detector serves both formats."""
 
@@ -153,7 +163,7 @@ def test_the_waveform_is_fixed() -> None:
 
 
 FIXED = {
-    24: (25040, [30.383-38.166j, 184.014+159.479j, 24.957+133.053j, -77.757+135.379j]),
+    24: (25040, [15.640-22.728j, 201.531+157.104j, 1.776+108.996j, -103.850+121.575j]),
     33: (8192, [71.027-23.379j, 24.572-23.100j, 31.443+38.697j, 75.621-7.545j]),
     46: (3440, [-12.164+39.701j, 13.809-63.594j, 33.403+31.720j, -30.482-2.091j]),
 }

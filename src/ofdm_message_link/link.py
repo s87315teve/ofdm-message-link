@@ -1605,7 +1605,7 @@ def burst_modulation(burst: AnyDecodedBurst) -> MCS:
 def burst_quality(burst: AnyDecodedBurst) -> tuple[float | None, float | None]:
     """:func:`measure_quality` for one decoded burst; runs in decode workers.
 
-    A v6 burst has no equalized symbols: its effective SNR is ``sinr_data_db``
+    A v6 burst brings only some of its equalized symbols: its effective SNR is ``sinr_data_db``
     scaled from the sample rate to the occupied carriers, and the EVM that SNR's.
     """
 
