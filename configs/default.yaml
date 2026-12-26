@@ -80,8 +80,12 @@ phy:
     # Allow sending it.  Both ends must run a version that knows it first.
     # While false every index above 17 is refused and nothing else changes.
     enabled_tx: false
-    # Data symbols between two midambles (0: none, 32, 64 or 128).
+    # Listen for the long-range opening (MCS 20-23) too: a detector on a thread of
+    # its own, about 0.1 of a core.
+    long_rx: true
+    # Data symbols between two midambles (0: none, 32, 64 or 128); _long: MCS 20-23.
     midamble_symbols: 64
+    midamble_symbols_long: 32
     fec:
       max_iterations: 20
 

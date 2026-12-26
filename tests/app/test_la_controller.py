@@ -11,6 +11,7 @@ from la_fakes import LADDER, context, report
 
 from ofdm_link.phy.mcs_table import mcs_entry
 from ofdm_message_link.la.api import BurstReport, Decision, ReporterContext, RxHealth
+from ofdm_message_link.la.control_mode import ControlModeSelector, ControlModeSettings
 from ofdm_message_link.la.controller import (
     FLAG_CONTROL_ONLY,
     FLAG_TX_QUEUE_NONEMPTY,
@@ -19,7 +20,6 @@ from ofdm_message_link.la.controller import (
     DecodedControl,
     LinkController,
 )
-from ofdm_message_link.la.control_mode import ControlModeSelector, ControlModeSettings
 from ofdm_message_link.la.olla import OllaLinkAdaptation
 from ofdm_message_link.la.reporter import DefaultReporter
 

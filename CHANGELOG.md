@@ -4,9 +4,12 @@
 
 ## main（v3.0.0 之後，還沒有 tag）
 
-**送出的東西沒變，但收端多認得一種新空中格式**（wire v6，MCS 24–46，[7.12 節](docs/07-reference.md#712-新空中格式wire-v6)）。預設不送；要送時兩端先都換成這一版。做過單元測試、錯誤率模擬與兩個 node 經 UDP 對接（`experiments/v6_link/`），還沒有空中測試。`node_app` 另外多了 IQ 錄製與 gain 紀錄的欄位。
+**送出的東西沒變，但收端多認得一種新空中格式**（wire v6，MCS 20–46，[7.12 節](docs/07-reference.md#712-新空中格式wire-v6)）。預設不送；要送時兩端先都換成這一版。做過單元測試、錯誤率模擬與兩個 node 經 UDP 對接（`experiments/v6_link/`），還沒有空中測試。`node_app` 另外多了 IQ 錄製與 gain 紀錄的欄位。
 
-- 新格式的設定：`phy.v6.enabled_tx`（預設 `false`）、`phy.v6.midamble_symbols`、`phy.v6.fec.max_iterations`、`la.robust_mcs`；附加 profile `new_format_tx.yaml`。`set_mcs 12`／`set_mcs 33` 當場切換新舊。MCS 20–23 列在表裡，但需要的遠距開頭還沒做，選到會說明。
+- 新格式的設定：`phy.v6.enabled_tx`（預設 `false`）、`phy.v6.midamble_symbols`、`phy.v6.fec.max_iterations`、`la.robust_mcs`；附加 profile `new_format_tx.yaml`。`set_mcs 12`／`set_mcs 33` 當場切換新舊。
+- 遠距用的 MCS 20–23（長前導、SIG 送 6 次）可以收、可以送：`phy.v6.long_rx`（預設 `true`，偵測在自己的執行緒）、`phy.v6.midamble_symbols_long`。`_sync_long_native` 沒編好時，會送新格式的 app 啟動就停，其他的警告。stats 的 `rx.decoder` 多 `detected_long_candidates`、`long_rx_dropped_samples`；遠距 burst 的 `--events` 行 `pre` 是 `long`。
+- `node_app` 開著 `phy.v6.enabled_tx` 時，control burst 依對方聽我們的情況在 `la.robust_mcs` 與 `la.robust_mcs_long` 之間換（`la.control.*`），每份 feedback 都自己走一個 control burst；`--control-mcs-index` 這時不用。stats 多 `la.control_mode`，`--la-log` 多 `control_mode` 行，`--events` 的 `start` 行多 `long_rx`、`control_mode`、`robust_mcs_long`。`NodeSpec` 多 `robust_mcs_long`、`control_mode`，`LinkController` 多 `long_control_entry`、`control_mode`。
+- `UdpSampleSource` 沒收到東西時一次給 12 288 個 sample（原本 4 096），最後一個遠距 burst 才判得出來。
 - `--events`：新格式的 `burst` 行多 `fmt`、`pre`、`bid`、`try`、`orig_bid`、`blk_n`、`blk_ok`、`blk_comb`、`mid`、`sinr_db`；`start` 行多 `v6_fields`、`v6_tx`。舊格式的 `burst` 行不變。stats 的 `rx.decoder` 多 `bursts_v6`、`v6_blocks_ok`、`v6_blocks_failed`。
 - FEEDBACK 多一個 TLV 0x11（新格式 burst 的整段 SNR 與截波比例），收到新格式才送。
 - Link adaptation 一律比每個 symbol 的 bit 數，不比編號：`LinkController` 多 `robust_mcs`、`v6_tx`，`LaContext` 多 `v6_tx`；`olla` 的 `fallback_mcs` 預設由 8 改成表裡最慢的一級（預設的表就是 8），有新格式的回報時用整段 SNR 與 preamble SNR 較小的那個；截波的比例只記錄與回報。`BurstReport` 多 `sinr_data_db`、`clipped`；新格式的 burst 全部的 DATA 都壞時也會有一份，`first_sequence` 是 `None`，自訂 reporter 要能處理。
@@ -17,7 +20,7 @@
 - `node_app`：`--events` 的 `gain` 行多 `old_db`、`source`、`off_before`、`off_after`（[7.11 節](docs/07-reference.md#711-逐-burst-的接收事件--events)）；control socket 的 `set_gain` 多收選填的 `source`。改 gain 的行為與回覆不變。
 - `node_app`：control socket 新增 `iq_start`、`iq_stop`，鏈路執行中把接收 IQ 錄成 `<path>.iq16` 與 `<path>.json`（`iq_record.py`，[7.9 節](docs/07-reference.md#79-node_app雙向-node-的命令列)的「IQ 錄製」）。寫不及時丟 IQ，不讓接收等；沒在錄時收發和以前一樣。
 - `phy/block_codec.py`（新）：5G NR 的 LDPC 編解碼（TS 38.212，長塊低碼率在塊內切 2 段），新空中格式用。多一個 C++ 模組 `_ldpc_native`，x86-64 需要 AVX2；來源在 `third_party/ocudu`。
-- `phy/segment_order.py`（新）：一塊切成兩個碼段時，兩段的 constellation symbol 輪流放，一陣雜訊或衰落由兩段分攤。**空中格式變了**，但只有 MCS 20–23、塊長 479–951 byte 的 burst（目前 `node_app` 還不送）；其他 burst 的波形不變。
+- `phy/segment_order.py`（新）：一塊切成兩個碼段時，兩段的 constellation symbol 輪流放，一陣雜訊或衰落由兩段分攤。**空中格式變了**，但只有 MCS 20–23、塊長 479–951 byte 的 burst；其他 burst 的波形不變。
 - `phy/payload_ofdm.py`（新）：新空中格式的資料段，128 點 OFDM、中間訓練符號、依時間相關加權的 channel 估計、逐 symbol 的雜訊。`_tx_native` 多一個 `modulate_payload`，要重編。
 - `experiments/keyed_probe/`：接收機被旁邊的 Wi-Fi 壓低時，不再判成發射端偏低。舊的判讀用在 2026-12-19 的錄音上會得到相反的結論。
 - `experiments/rx_two_host/`（新）：PC 與 GB10 互錄 IQ，之後任何版本的接收端都能用同一份錄音比較。沒有自動測試。

@@ -119,10 +119,10 @@ class BurstEvent(NamedTuple):
 #: The fields every ``burst`` line has.
 BURST_FIELDS = BurstEvent._fields[:-1]
 #: The fields a ``burst`` line has as well when the burst was a decoded one of the
-#: new format (one with the long opening that did not decode has the first two): ``fmt`` (``"v6"``), ``pre`` (opening: ``short`` or ``long``), ``bid``
-#: (burst number, 0-1023), ``try`` (1: first transmission), ``orig_bid`` (of a
-#: retransmission), ``blk_n``, ``blk_ok``, ``blk_comb`` (blocks sent, decoded, and
-#: decoded only by combining), ``mid`` (data symbols between midambles) and
+#: new format (one with the long opening whose header failed has the first two):
+#: ``fmt`` (``"v6"``), ``pre`` (opening: ``short`` or ``long``), ``bid`` (burst number,
+#: 0-1023), ``try`` (1: first transmission), ``orig_bid`` (of a retransmission),
+#: ``blk_n``, ``blk_ok``, ``blk_comb`` (blocks sent, decoded, and decoded only by combining), ``mid`` (data symbols between midambles) and
 #: ``sinr_db`` (SNR over the whole burst, on the scale of ``snr_db``).
 V6_FIELDS = ("fmt", "pre", "bid", "try", "orig_bid", "blk_n", "blk_ok", "blk_comb", "mid",
              "sinr_db")

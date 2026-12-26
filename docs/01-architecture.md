@@ -72,10 +72,11 @@ TX 只送 wire v5 的 burst（單位：sample，5 MS/s 時 1 sample = 0.2 µs）
 - Guard 是前後的 zero sample。STF 吸收 radio 開始發射時的 transient，所以前面只要 16 個。
 - 900-byte datagram 一個 burst 時：MCS 8 是 19 600 samples（3.92 ms），MCS 14 是 4 880 samples（0.98 ms）。
 
-新空中格式（wire v6，MCS 24–46，預設只收不送）的 STF、LTF、SIG 和上圖相同，SIG 的版本欄位不同。Payload 換成 128 點
+新空中格式（wire v6，MCS 20–46，預設只收不送）中，MCS 24–46 的 STF、LTF、SIG 和上圖相同，SIG 的版本欄位不同。Payload 換成 128 點
 OFDM（每個 symbol 144 samples、96 個 data carrier），中間夾已知的訓練 symbol 讓移動時的 channel 跟得上，內容是幾個各自
 編碼（LDPC）、各自檢查的塊。因為開頭一樣，偵測與 SIG 只做一次，解出版本才分兩條路；長度由 `phy/burst_plan.py` 算，
-塊的解碼在 decode worker 做。欄位見 [7.12 節](07-reference.md#712-新空中格式wire-v6)。
+塊的解碼在 decode worker 做。MCS 20–23 給遠距用，開頭是長前導加重複 6 次的 SIG，由另一個執行緒上的偵測器找（`phy/long_stream.py`），
+不影響上面這條路。欄位見 [7.12 節](07-reference.md#712-新空中格式wire-v6)。
 
 **接收端先解 SIG 才知道 payload 用哪種 MCS，所以 RX 不必預先設定 MCS。** 但 sample rate 不在
 header 裡：兩端 sample rate 不同，等於對「一個 sample 代表多少時間」有不同解讀，連 preamble 都
