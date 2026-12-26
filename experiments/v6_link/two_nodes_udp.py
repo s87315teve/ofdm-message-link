@@ -178,6 +178,7 @@ def run(case: str, out: Path, packets: int, window: int, switch_s: float) -> boo
             time.sleep(1.2)  # the last counters
             failed = list(failures)
             counters = {node: stats[node]["rx"] for node in ports}
+            sinks = {node: stats[node]["tx"]["transport"] for node in ports}
         finally:
             for worker in workers.values():
                 try:
@@ -200,6 +201,13 @@ def run(case: str, out: Path, packets: int, window: int, switch_s: float) -> boo
         "data_bursts": dict(sorted(bursts.items())),
         "payload_check_failures": sum(c["decoder"].crc_failures for c in counters.values()),
         "sequence_gaps": sum(c["receiver"].sequence_gaps for c in counters.values()),
+        # What the samples' own way lost: datagrams the kernel dropped at a full socket
+        # (sent - received), whole chunks at a full queue.  Such a packet is not the PHY's.
+        "samples_way": {f"{node}->{3 - node}": {
+            "datagrams_sent": sinks[node]["datagrams_sent"],
+            **{key: counters[3 - node]["transport"][key] for key in
+               ("datagrams_received", "bursts_incomplete", "chunks_dropped_overflow")},
+        } for node in ports},
         "engine_failures": failed,
         "seconds": round(time.perf_counter() - started, 1),
     }
