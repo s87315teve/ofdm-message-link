@@ -28,6 +28,13 @@ class Device:
         self.read_s = read_s
         self.fail: Exception | None = None
         self.reads = 0
+        self.gain = 0.0
+
+    def set_gain(self, gain: float, _channel: int) -> None:
+        self.gain = gain
+
+    def get_gain(self, _channel: int) -> float:
+        return self.gain
 
     def get_time_now(self) -> float:
         if self.fail is not None:

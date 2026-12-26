@@ -2137,6 +2137,36 @@ def test_a_running_uhd_source_changes_gain_without_restarting():
     assert source.snapshot()["rx_gain_db"] == 20.0
 
 
+def test_the_uhd_source_says_where_its_stream_is_with_samples_still_on_their_way():
+    from types import SimpleNamespace
+
+    class Block:
+        now = 50.015
+
+        def get_time_now(self):
+            if self.now is None:
+                raise RuntimeError("no answer")
+            return self.now
+
+    rate = 10e6
+    source = transport.UhdSampleSource(SimpleNamespace(sample_rate=rate, rx_gain=75.0))
+    assert source.offset_received() == 0 and source.offset_now() is None  # not started
+    source._source_block = block = Block()
+    source._gaps = transport.RxTimeGapCounter(rate)
+    assert source.offset_now() is None  # no rx_time tag yet
+    source._gaps.observe(0, 50.0)
+    source._samples_received = 100_000  # 10 ms of samples here, the radio is at 15 ms
+    settle = transport.GAIN_SETTLE_S * rate
+    assert source.offset_received() == 100_000
+    assert source.offset_now() == pytest.approx(150_000 + settle, abs=2)
+    source._gaps.observe(120_000, 50.013)  # 1 ms lost: the later anchor counts
+    assert source.offset_now() == pytest.approx(140_000 + settle, abs=2)
+    block.now = 50.0
+    assert source.offset_now() == 100_000  # never before what was received
+    block.now = None
+    assert source.offset_now() is None  # an unanswered clock read raises nothing
+
+
 def test_gain_cannot_be_changed_without_a_running_adjustable_radio():
     with pytest.raises(transport.TransportError, match="not running"):
         transport.set_transport_gain(None, 10.0)

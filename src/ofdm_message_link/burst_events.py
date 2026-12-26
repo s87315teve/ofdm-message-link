@@ -543,8 +543,8 @@ class EventLogWriter:
                 mono, wall = fields.pop("mono", None), fields.pop("wall", None)
                 self._write("tx_dropped", fields, mono=mono, wall=wall)
             elif kind == "gain":
-                self._write("gain", {"dir": value.get("dir"), "db": value.get("db"),
-                                     "readback": value.get("readback")},
+                self._write("gain", {key: value.get(key) for key in (
+                    "dir", "db", "readback", "old_db", "source", "off_before", "off_after")},
                             mono=value.get("t"))
             elif kind == "mark":
                 self._write("mark", {"text": value.get("text")}, mono=value.get("t"))

@@ -600,6 +600,26 @@ class NodeWorker:
             return float(self.rx.set_gain(gain_db))
         raise ValueError("direction must be 'tx' or 'rx'")
 
+    def change_gain(self, direction: str, gain_db: float, source: str = "") -> dict[str, Any]:
+        """:meth:`set_gain`, and the ``gain`` event that records it.
+
+        ``off_before`` and ``off_after`` are offsets of the receive stream (a burst's
+        ``off``): an RX gain takes effect between them, before ``off_before`` the old
+        one holds, from ``off_after`` on the new one.  A TX gain has no sample number
+        of its own: they are where the receive stream was at the same moments.  None
+        where the receiver cannot tell (only the B210's can).
+        """
+
+        receiver = self.rx.source
+        transport = self.tx.sink if direction == "tx" else receiver
+        old_db = None if transport is None else transport.snapshot().get(f"{direction}_gain_db")
+        off_before = _receive_offset(receiver, "offset_received")
+        readback = self.set_gain(direction, gain_db)
+        changed_at = time.monotonic()
+        return {"dir": direction, "db": float(gain_db), "readback": readback, "old_db": old_db,
+                "source": source, "off_before": off_before,
+                "off_after": _receive_offset(receiver, "offset_now"), "t": changed_at}
+
     def set_tx_lead(self, seconds: float) -> tuple[float, float]:
         """The transmitter's TX lead: (before, now), seconds."""
 
@@ -608,6 +628,11 @@ class NodeWorker:
     def stop(self) -> None:
         self.tx.stop()
         self.rx.stop()
+
+
+def _receive_offset(receiver: Any, name: str) -> int | None:
+    reader = getattr(receiver, name, None)
+    return reader() if callable(reader) else None
 
 
 def _node_main(profile, spec: NodeSpec, ui_fps, decode_workers, aggregation, cpu_cores,
@@ -716,11 +741,10 @@ def _node_main(profile, spec: NodeSpec, ui_fps, decode_workers, aggregation, cpu
         worker.after_detach = lambda: tap.emit(final=True)
     worker.start()
 
-    def apply_gain(direction: str, gain_db: float) -> float:
-        readback = worker.set_gain(direction, gain_db)
-        sink.put("gain", {"dir": direction, "db": float(gain_db), "readback": readback,
-                          "t": time.monotonic()})
-        return readback
+    def apply_gain(direction: str, gain_db: float, source: str = "") -> float:
+        event = worker.change_gain(direction, gain_db, source)
+        sink.put("gain", event)
+        return event["readback"]
 
     def handle(command: tuple) -> None:
         kind = command[0]
@@ -736,7 +760,7 @@ def _node_main(profile, spec: NodeSpec, ui_fps, decode_workers, aggregation, cpu
                 apply_gain(command[1], float(command[2]))
             elif kind == "gain_sync":
                 try:
-                    readback = apply_gain(command[1], float(command[2]))
+                    readback = apply_gain(command[1], float(command[2]), command[3])
                 except Exception as error:
                     sink.flush_events()
                     replies.put(("error", f"{type(error).__name__}: {error}"))
@@ -880,7 +904,8 @@ class ProcessNodeWorker:
     batches of :class:`~.burst_events.BurstEvent` tuples, lock transitions
     and device-time anchors; :class:`~.burst_events.EventLogWriter` writes
     them).  ``gain`` carries ``dir``, the requested ``db``, the device
-    ``readback`` and the child's monotonic time ``t``; ``tx_lead`` (one per
+    ``readback``, ``old_db``, ``source``, ``off_before``, ``off_after``
+    (:meth:`NodeWorker.change_gain`) and the child's monotonic time ``t``; ``tx_lead`` (one per
     :meth:`set_tx_lead`) ``old_s``, ``new_s``, ``source`` and ``t``.
     """
 
@@ -958,15 +983,18 @@ class ProcessNodeWorker:
         self._attached = None
         self._engine.request(("detach",), _DETACH_TIMEOUT_S)
 
-    def set_gain(self, direction: str, gain_db: float) -> float:
-        """Change one direction's gain now; returns the device readback."""
+    def set_gain(self, direction: str, gain_db: float, source: str = "") -> float:
+        """Change one direction's gain now; returns the device readback.
+
+        ``source`` (short text: who or what asked) goes into the ``gain`` event.
+        """
 
         if direction not in ("tx", "rx"):
             raise ValueError("direction must be 'tx' or 'rx'")
         if self._attached is None:
             raise TransportError("the radio is not running")
         status, detail = self._engine.request(
-            ("gain_sync", direction, float(gain_db)), _GAIN_TIMEOUT_S
+            ("gain_sync", direction, float(gain_db), str(source)[:64]), _GAIN_TIMEOUT_S
         )
         if status != "ok":
             raise TransportError(detail)

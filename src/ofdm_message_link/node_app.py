@@ -34,7 +34,9 @@ its samples to the other's sample port).
 Control socket (headless and GUI; localhost UDP, one JSON object per
 datagram, one answer)::
 
-    {"cmd": "set_gain", "dir": "tx", "db": -20}   -> {"ok": true, "readback": -20.0}
+    {"cmd": "set_gain", "dir": "tx", "db": -20, "source": "x"}
+                    ``source`` (optional) goes into the gain event
+                    -> {"ok": true, "readback": -20.0}
     {"cmd": "set_mcs", "mcs": 12}                 fixed MCS (12); "mcs": null = back to LA
     {"cmd": "set_tx_lead", "ms": 10, "source": "x"}
                     B210 only: the TX lead of the bursts sent from now on; ``source`` (optional)
@@ -354,7 +356,8 @@ def control_handler(worker, monitor: NodeMonitor, *, log_mark: Callable[[str], N
         command = request.get("cmd")
         if command == "set_gain":
             direction = request.get("dir", "tx")
-            readback = worker.set_gain(direction, float(request["db"]))
+            readback = worker.set_gain(direction, float(request["db"]),
+                                       str(request.get("source", "")))
             return {"ok": True, "readback": readback}
         if command == "set_tx_lead":
             ms = request.get("ms")
@@ -454,7 +457,7 @@ class HeadlessNode:
     def _apply_gain_steps(self, elapsed: float) -> None:
         for when, gain in self.schedule.due(elapsed):
             try:
-                readback = self.worker.set_gain("tx", gain)
+                readback = self.worker.set_gain("tx", gain, "gain profile")
                 print(f"node_app: t={elapsed:.2f} s TX gain {gain:g} dB (readback "
                       f"{readback:g}), profile step at {when:g} s", file=self.out)
                 self._write({"monotonic_s": self.clock(), "node_id": self.monitor.node_id,
