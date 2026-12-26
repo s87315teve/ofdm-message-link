@@ -216,6 +216,7 @@ PHY library，在 `src/ofdm_link/`：
 | `phy/fec.py` / `phy/turbo.py` / `phy/turbo_native.cpp` | Convolutional code 與 Turbo code；C++ 寫的 decoder |
 | `phy/acq_native.cpp` / `phy/header_native.cpp` / `phy/tx_native.cpp` / `phy/native_backend.py` | Acquisition、SIG probe 與 TX encode 的 C++ 版；`native_backend.py` 決定用 C++ 或 Python 參考實作（[7.10 節](07-reference.md#710-效能開關與-native-模組)） |
 | `phy/ofdm.py` | Subcarrier 配置、IFFT／FFT、cyclic prefix、pilot |
+| `phy/payload_layout.py` / `phy/payload_ofdm.py` / `phy/payload_channel.py` | 新空中格式的資料段（128 點、中間訓練符號）：符號排列與已知值；bits ⇄ sample 與 soft bits；沿 burst 追蹤 channel。不知道用哪種 FEC，還沒接進收發端 |
 | `phy/sync.py` | 舊格式 preamble 的產生與偵測、CFO 估計；兩種 acquisition 共用的掃描（`acquire_all`） |
 | `phy/sync_v5.py` | v5 的 STF／LTF、acquisition、LTF 的 channel 與 SNR 量測 |
 | `phy/channel.py` | Channel estimation 與 equalization |
