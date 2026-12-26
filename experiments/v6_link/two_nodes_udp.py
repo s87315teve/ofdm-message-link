@@ -11,6 +11,7 @@ THIS STARTS NODES (two child processes a case, on ports the system picks).  Case
 packet at one rate; ``switch-12-33`` changes both nodes between the old and the new format every
 --switch-s seconds while the packets keep coming.  At most --window packets are on their way in each
 direction, so a case on one core is slow rather than lossy, and any missing packet is the program's.
+Ctrl-C or SIGTERM stops the nodes and leaves no result.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import argparse
 import json
 import os
 import random
+import signal
 import socket
 import sys
 import tempfile
@@ -30,6 +32,8 @@ for _name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_name, "1")
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
+
+from batch import write_result  # noqa: E402
 
 from ofdm_link.phy.mcs_table import mcs_entry, tx_entries  # noqa: E402
 from ofdm_message_link import node_options  # noqa: E402
@@ -205,8 +209,7 @@ def run(case: str, out: Path, packets: int, window: int, switch_s: float) -> boo
         and not result["payload_check_failures"] and not failed
         and set(result["data_bursts"]) == {f"mcs{rate}" for rate in rates}
     )
-    out.mkdir(parents=True, exist_ok=True)
-    (out / f"{case}.json").write_text(json.dumps(result, indent=1) + "\n")
+    write_result(out, case, result)
     print(json.dumps(result))
     return result["passed"]
 
@@ -242,6 +245,7 @@ def main() -> int:
     if args.command == "list":
         print("\n".join(CASES))
     elif args.command == "run":
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # through run()'s cleanup
         return 0 if run(args.case, args.out, args.packets, args.window, args.switch_s) else 1
     else:
         report(args.folder)

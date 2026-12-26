@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """How often pure noise is taken for a header: seconds of noise through the stream receiver.
 
-    false_header.py run PART --out DIR [--seconds 60]    PART 0, 1, ...: another seed each -> DIR/noise-PART.json
+    false_header.py list                                noise-0 ... noise-4: 5 x 60 s of noise at 10 MS/s
+    false_header.py run CASE --out DIR [--seconds 60]    noise-N, any N: another seed each -> DIR/CASE.json
     false_header.py report DIR                          sum of the parts, and the rate per day
-
-    seq 0 4 | xargs -P 5 -I{} python false_header.py run {} --out DIR       # 5 x 60 s of noise at 10 MS/s
 
 Counting to 60 s without one accepted header cannot show a rate under one a day.  The report therefore also
 gives the expected rate: header attempts per second (counted) times the chance that random bits pass the
@@ -27,6 +26,7 @@ for _name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 import numpy as np  # noqa: E402
+from batch import write_result  # noqa: E402
 
 from ofdm_link.phy.burst import BurstConfig, BurstDecodeError  # noqa: E402
 from ofdm_link.phy.burst_v5 import _valid_mcs  # noqa: E402
@@ -38,6 +38,7 @@ FS = 10_000_000
 CHUNK = 1 << 17
 BODIES = 400_000
 SEED = 20261226
+CASES = [f"noise-{part}" for part in range(5)]
 
 
 def acceptable_share(rng: np.random.Generator) -> dict[str, float]:
@@ -59,8 +60,9 @@ def acceptable_share(rng: np.random.Generator) -> dict[str, float]:
     return {name: count / BODIES for name, count in accepted.items()}
 
 
-def run(part: int, out: Path, seconds: float) -> None:
+def run(case: str, out: Path, seconds: float) -> None:
     started = time.perf_counter()
+    part = int(case.removeprefix("noise-"))
     rng = np.random.default_rng([SEED, part])
     decoder = StreamingBurstDecoder()
     accepted = 0
@@ -76,8 +78,7 @@ def run(part: int, out: Path, seconds: float) -> None:
               "candidates_v5_or_v6": counters["detected_v5_candidates"],
               "acceptable_share": acceptable_share(rng),
               "seconds": round(time.perf_counter() - started, 1)}
-    out.mkdir(parents=True, exist_ok=True)
-    (out / f"noise-{part}.json").write_text(json.dumps(result, indent=1) + "\n")
+    write_result(out, case, result)
     print(json.dumps(result))
 
 
@@ -105,15 +106,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawTextHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("list")
     one = commands.add_parser("run")
-    one.add_argument("part", type=int)
+    one.add_argument("case", metavar="CASE")
     one.add_argument("--out", type=Path, required=True)
     one.add_argument("--seconds", type=float, default=60.0)
     table = commands.add_parser("report")
     table.add_argument("folder", type=Path)
     args = parser.parse_args()
-    if args.command == "run":
-        run(args.part, args.out, args.seconds)
+    if args.command == "list":
+        print("\n".join(CASES))
+    elif args.command == "run":
+        run(args.case, args.out, args.seconds)
     else:
         report(args.folder)
 

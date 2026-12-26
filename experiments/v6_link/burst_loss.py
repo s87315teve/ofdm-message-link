@@ -29,6 +29,7 @@ _HERE = Path(__file__).resolve()
 sys.path[:0] = [str(_HERE.parents[2] / "src"), str(_HERE.parents[1] / "v6_payload")]
 
 import numpy as np  # noqa: E402
+from batch import write_result  # noqa: E402
 from channel_loss import CARRIER_HZ, FS, KMH, PHASE_NOISE, fading_taps, still_taps  # noqa: E402
 
 from ofdm_link.phy.ampdu import pack_ampdu, unpack_ampdu  # noqa: E402
@@ -160,8 +161,7 @@ def run(case: str, out: Path, bursts: int, burst_ms: float) -> None:
     result = {"case": case, "condition": condition, "new": new, "old": old, "bursts": bursts,
               "seed": SEED, "formats": formats,
               "seconds": round(time.perf_counter() - started, 1)}
-    out.mkdir(parents=True, exist_ok=True)
-    (out / f"{case}.json").write_text(json.dumps(result, indent=1) + "\n")
+    write_result(out, case, result)
     print(json.dumps({"case": case, "seconds": result["seconds"],
                       "loss": {mcs: [row["loss"] for row in f["rows"]]
                                for mcs, f in formats.items()}}))
