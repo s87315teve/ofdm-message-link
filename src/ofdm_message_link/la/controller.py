@@ -13,8 +13,12 @@
 
 With a ``control_mode`` (the new air format, SPEC v6.1 section 5) every report goes in
 a control burst of its own, sent at ``control_entry`` or, while the selector says
-``long``, at ``long_control_entry``.  Without one, a report rides on a data burst
-that is robust enough, and control bursts are always at ``control_entry``.
+``long``, at ``long_control_entry``.  So that those bursts do not fill the air, news of
+received data alone makes a report due only :data:`STATISTICS_GAP_S` after the last one,
+however short the reporter's period; until then the reporter is not told of it.  A report
+due for another reason (custom TLVs, the keepalive) goes at once and takes it along.
+Without a ``control_mode``, a report rides on a data burst that is robust enough, and
+control bursts are always at ``control_entry``.
 
 All calls are serialised under one lock, so algorithms and reporters need not
 be thread-safe.  An exception from the algorithm, the reporter, the LA log
@@ -101,6 +105,9 @@ algorithm has its own ``stale_after_s`` (then that one, so both agree)."""
 ROBUST_FEEDBACK_S = 0.1
 """A report goes in a control-only burst at the control MCS if no robust burst
 carried feedback for this long."""
+STATISTICS_GAP_S = 0.1
+"""With a ``control_mode``: received data and failed PSDUs are kept from the reporter
+until this long after the last report, unless one is due anyway."""
 ROBUST_RATE_FACTOR = 1.75
 """A burst is robust up to this many times the bits per symbol of the robust MCS
 (``la.robust_mcs``): MCS 8 and 9 with 8, MCS 24 and 27 with 24."""
@@ -267,6 +274,12 @@ class LinkController:
         self._tx_gain_db: float | None = None
         self._last_feedback_t: float | None = None
         self._last_robust_t: float | None = None
+        # With a control mode: when the last report was made, the DATA burst reports the
+        # reporter is not told of yet, the newest health and the FCS failures it knows.
+        self._last_report_t: float | None = None
+        self._held_bursts: list[BurstReport] = []
+        self._health: RxHealth | None = None
+        self._fcs_fail_told: int | None = None
         self._stale = False
         self._la_stale = False  # the algorithm's last decision said "stale"
         self._peer_counts: deque[tuple[float, int, int]] = deque()
@@ -483,7 +496,11 @@ class LinkController:
         self._report_in_plan = None
         if self._control_mode is not None:
             self._choose_control_entry(now, events)
+            self._tell_held(now)
         due = self._guard("reporter_errors", "due", False, self._reporter.due, now)
+        if due and self._control_mode is not None:
+            self._tell_held(now, whatever_the_time=True)  # it goes along
+            self._last_report_t = now
         report = (
             self._guard("reporter_errors", "build", None, self._reporter.build, now)
             if due
@@ -530,6 +547,7 @@ class LinkController:
 
     def idle_wait_s(self, now: float) -> float | None:
         with self._lock:
+            self._tell_held(now)
             due_at = self._guard("reporter_errors", "next_due_s", None,
                                  self._reporter.next_due_s, now)
             period = getattr(self._reporter, "period_s", IDLE_POLL_S)
@@ -696,10 +714,42 @@ class LinkController:
                 # A chunk with preambles but no DATA burst held control-only bursts.
                 self._guard("reporter_errors", "on_preambles", None, reporter.on_preambles,
                             now, snrs, control_only=not bursts)
+            if self._control_mode is not None:
+                self._held_bursts += bursts
+                self._health = health
+                if self._fcs_fail_told is None:
+                    self._fcs_fail_told = health.fcs_fail_total
+                self._tell_held(now)
+                bursts = ()
+                if health.fcs_fail_total != self._fcs_fail_told:
+                    health = replace(health, fcs_fail_total=self._fcs_fail_told)
             for burst in bursts:
                 self._guard("reporter_errors", "on_burst", None, reporter.on_burst, burst)
             self._guard("reporter_errors", "on_rx_health", None, reporter.on_rx_health,
                         now, health)
+
+    def _holds_news(self) -> bool:
+        """Whether something that makes a report due is kept from the reporter."""
+
+        return bool(self._held_bursts) or (
+            self._health is not None and self._health.fcs_fail_total != self._fcs_fail_told
+        )
+
+    def _tell_held(self, now: float, *, whatever_the_time: bool = False) -> None:
+        """Hand the reporter what was kept from it, once the last report is old enough."""
+
+        if not self._holds_news() or not (
+            whatever_the_time
+            or self._last_report_t is None
+            or now - self._last_report_t >= STATISTICS_GAP_S - 1e-9
+        ):
+            return
+        bursts, self._held_bursts = self._held_bursts, []
+        for burst in bursts:
+            self._guard("reporter_errors", "on_burst", None, self._reporter.on_burst, burst)
+        self._fcs_fail_told = self._health.fcs_fail_total
+        self._guard("reporter_errors", "on_rx_health", None, self._reporter.on_rx_health,
+                    now, self._health)
 
     # -- operator controls ----------------------------------------------------------
 

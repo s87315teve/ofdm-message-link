@@ -994,7 +994,7 @@ CPU 時間，各 5 次的中位數，兩輪）**：關閉時 0.412 與 0.398 s�
 
 預設只收不送。送要兩端都換成收得到它的版本，再把設定的 `phy.v6.enabled_tx` 打開（附加
 [`new_format_tx.yaml`](../configs/profiles/new_format_tx.yaml)）；關著時送出的東西和以前完全一樣。
-**用哪個格式只看 MCS 編號**：8–17 是 v5，24–46 是新格式，`set_mcs 12` 與 `set_mcs 33` 可以當場切換，RX 不必知道。
+**用哪個格式只看 MCS 編號**：8–17 是 v5，20–46 是新格式，`set_mcs 12` 與 `set_mcs 33` 可以當場切換，RX 不必知道。
 自動選速率由門檻表決定：表裡有哪些編號就用哪些，所以預設的表（只有 8–17）不會送新格式。
 `olla` 對新格式看 preamble SNR 與 `sinr_db` 中位數較小的那個；截波的比例只記錄與回報，不擋升級，因為截波的失真已經在 `sinr_db`
 裡。要用新格式時，表裡**只列新的編號**：混用時兩種格式看的 SNR 不同，模擬中會在新舊之間來回跳。
@@ -1004,7 +1004,7 @@ CPU 時間，各 5 次的中位數，兩輪）**：關閉時 0.412 與 0.398 s�
 | Key | 預設 | 說明 |
 |---|---|---|
 | `enabled_tx` | `false` | 可不可以送 20 以上的 MCS |
-| `long_rx` | `true` | 要不要聽遠距開頭（MCS 20–23）。偵測在自己的執行緒，x86-64 上約 0.1 顆核心；跟不上時丟掉它自己的 samples，其他 burst 不受影響 |
+| `long_rx` | `true` | 要不要聽遠距開頭（MCS 20–23）。偵測在自己的執行緒，x86-64 上約 0.1 顆核心；跟不上時丟掉它自己的 samples，其他 burst 不受影響。**關掉的那一端聽不到對方 `long` 的 control burst**，所以任一端關了，對方就要把 `la.control.mode` 設成 `normal`；自己又開著 `enabled_tx` 時啟動會警告 |
 | `midamble_symbols` | 64 | 每幾個資料 symbol 放一個中間訓練符號：0（不放）、32、64、128。寫在 SIG 裡，RX 不必設 |
 | `midamble_symbols_long` | 32 | 同上，MCS 20–23 用 |
 | `fec.max_iterations` | 20 | LDPC iteration 上限（RX） |
@@ -1055,8 +1055,11 @@ NR 是一段接一段。
 **遠距開頭**（MCS 20–23）：長前導 832 samples（13 段同一個 64-sample symbol，正負號照 Barker-13），接著同一個 SIG 送 6 次，每次換
 子載波（1440 samples）。比短開頭多 1 712 samples，也就是 0.17 ms。波形見 `phy/sync_long.py` 與 `phy/opening_long.py`。RX 由
 `phy/long_stream.py` 接在串流上：
-- 短開頭的 burst 不等它，照舊交付。遠距的 burst 要等前導後面再來約 1 ms 的 samples 才判定，所以可能比後開始的短 burst 晚交付；
-  先算成遺失的 sequence 會加回來。
+- 短開頭的 burst 不等它，照舊交付。遠距的 burst 要等前導後面再來約 1 ms 的 samples 才判定，所以可能比後開始的短 burst 晚交付。
+  sequence 有缺號時，要等偵測看過那段 samples 才算遺失；缺號之後的 burst 的回報與 `--events` 行也等到那時（通常 1 ms 左右，最多
+  0.25 s），所以 stats、回報與 `--events` 的遺失數一致。payload 不等。收到過新格式的 burst 才會這樣等。
+- 判定時出現非預期的錯誤只丟那一個，算標頭失敗。偵測的執行緒停了就換一個新的，換之前沒看的 samples 算在 `long_rx_dropped_samples`；
+  連續 5 次都沒看滿 1 s 就停，才不再聽遠距開頭。兩種情況都會在 stderr 說明。
 - 前導落在另一個標頭已解出的 burst 裡面就丟掉。
 
 **Control burst 用哪個 MCS**（`enabled_tx` 開著時；`la/control_mode.py`）：`normal` 用 `la.robust_mcs`，`long` 用
@@ -1066,14 +1069,19 @@ NR 是一段接一段。
 |---|---|---|
 | `robust_mcs_long` | 20 | `long` 時的 MCS，20–23 |
 | `control.mode` | `auto` | `normal`、`long` 固定用一種 |
-| `control.enter_snr_db` | 3 | 對方連續兩份回報說聽到我們的 SNR 低於它，換 `long`（`weak`） |
+| `control.enter_snr_db` | 3 | 對方連續兩段說聽到我們的 SNR 低於它，換 `long`（`weak`） |
 | `control.silent_s` | 0.5 | 這麼久沒收到對方有效的 control，換 `long`（`silent`） |
-| `control.exit_snr_db`、`control.exit_hold_s` | 6、1 | SNR 不低於它、連續這麼久、至少 5 份回報，才換回 `normal`（`good`） |
+| `control.exit_snr_db`、`control.exit_hold_s` | 6、1 | SNR 不低於它、連續這麼久、至少 5 段，才換回 `normal`（`good`） |
 
-另外兩個換 `long` 的原因：對方連續兩份回報都沒聽到我們（`unheard`），以及 data 自己就在用 MCS 20–23（`data`）。目前的模式與原因在 stats 的
+一段是約 100 ms 內的回報合起來，SNR 取平均（按 preamble 數加權），所以結果不隨 reporter 的週期改變。
+
+只有接收統計的 feedback，離上一份滿 100 ms 才送（`la/controller.py` 的 `STATISTICS_GAP_S`），這段時間的統計併進下一份；
+reporter 因為別的原因到期的（帶 TLV 的內容、keepalive）照樣立刻送，並帶上目前的統計。
+
+另外兩個換 `long` 的原因：對方連續兩段都沒聽到我們（`unheard`），以及 data 自己就在用 MCS 20–23（`data`）。目前的模式與原因在 stats 的
 `la.control_mode`（不送新格式時是 `null`），每次改變寫進 `--la-log`。
 
-統計：`rx.decoder` 多 `detected_long_candidates`、`long_rx_dropped_samples`（遠距偵測來不及看的 samples）、`bursts_v6`、`v6_blocks_ok`、`v6_blocks_failed`；有壞塊的 burst 記在 `crc_failures` 與
+統計：`rx.decoder` 多 `detected_long_candidates`、`long_rx_dropped_samples`（遠距偵測沒看的 samples）、`long_rx`（`on`、`off`，或放棄之後的 `failed`）、`long_rx_errors`（非預期錯誤的次數）、`long_rx_last_error`（最後一次的文字，沒有是 `null`）、`bursts_v6`、`v6_blocks_ok`、`v6_blocks_failed`；有壞塊的 burst 記在 `crc_failures` 與
 `psdu_fcs_failures`。視窗的 constellation 對新格式的 burst 是等化後 symbol 的抽樣，每個 burst 最多 512 個。
 
 回到 [README](../README.md)。

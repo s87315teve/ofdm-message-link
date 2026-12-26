@@ -3,7 +3,7 @@ import itertools
 import json
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pytest
@@ -333,6 +333,120 @@ def test_a_pinned_control_mode_stays():
         step, ctl, *_ = _long_range(mode=mode)
         assert {step(snr) for snr in (15.0, None, -3.0, -3.0, 20.0)} == {index}
         assert ctl.snapshot()["control_mode"]["reason"] == "fixed"
+
+
+class _Extras(DefaultReporter):
+    """PRISM's TlvReporter in short: what waits in ``queue`` makes a report due at once."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.queue = []
+
+    def next_due_s(self, now_s):
+        due = super().next_due_s(now_s)
+        if self.queue and self._last_report_t is not None:
+            return min(due, self._last_report_t + self.period_s)
+        return due
+
+    def build(self, now_s):
+        extras, self.queue = tuple(self.queue), []
+        return replace(super().build(now_s), extras=extras)
+
+
+def _reports_of(ctl, clock, codec, reporter, *, seconds, extras=(), failures=(), data_ms=10**6,
+                sending=True):
+    """Data heard every 5 ms up to ``data_ms``, 1 ms steps; (time in ms, report) of what is sent."""
+
+    out, fails = [], 0
+    for ms in range(int(seconds * 1000)):
+        clock.t = 1.0 + ms / 1000
+        if ms in extras:
+            reporter.queue.append((0x80, bytes(20)))
+        heard = ms < data_ms and ms % 5 == 2
+        fails += ms in failures
+        burst = BurstReport(clock.t, ms, 33, 15.0, 1, int(ms % 50 == 2), True)
+        if heard or ms == 0 or ms in failures:
+            ctl.on_receive(clock.t, snrs=(15.0,) if heard else (),
+                           bursts=(burst,) if heard else (),
+                           health=replace(HEALTH, fcs_fail_total=fails))
+        if sending and ms % 5 == 0:
+            ctl.entry_for_next_burst(clock.t)
+            plan = ctl.control_plan(clock.t, idle=False)
+        elif ctl.idle_wait_s(clock.t) == 0.0:
+            plan = ctl.control_plan(clock.t, idle=True)
+        else:
+            continue
+        kind, *_, key = json.loads(plan.payloads[0]) if plan.payloads else ("", 0)
+        if kind == "F":
+            assert plan.standalone or not sending or ms % 5
+            out.append((ms, codec.inbox[key]))
+    return out
+
+
+def _with_statistics(period_ms=5.0):
+    reporter = _Extras(ReporterContext(1, 2), period_ms=period_ms, session_id=1)
+    ctl, clock, la, _, codec, *_ = _controller(
+        control_entry=mcs_entry(24), long_control_entry=mcs_entry(20), v6_tx=True,
+        robust_mcs=24, control_mode=ControlModeSelector(), reporter=reporter,
+    )
+    la.mcs = 33
+    return ctl, clock, codec, reporter
+
+
+@pytest.mark.parametrize("period_ms", [5.0, 20.0, 101.0])
+def test_statistics_alone_go_every_tenth_of_a_second_and_none_is_left_out(period_ms):
+    ctl, clock, codec, reporter = _with_statistics(period_ms)
+    sent = _reports_of(ctl, clock, codec, reporter, seconds=2.0)
+    gaps = [b - a for (a, _), (b, _) in itertools.pairwise(sent)]
+    assert all(100 <= gap <= 110 for gap in gaps) and len(sent) >= 18
+    last_ms, last = sent[-1]
+    assert last.data_ok_total == len(range(2, last_ms + 1, 5))
+    assert last.data_lost_total == len(range(2, last_ms + 1, 50))
+    assert sum(report.preambles for _, report in sent) == last.data_ok_total
+    assert min(report.preambles for _, report in sent[1:]) >= 20
+
+
+def test_a_node_with_nothing_to_send_reports_as_often():
+    ctl, clock, codec, reporter = _with_statistics()
+    sent = _reports_of(ctl, clock, codec, reporter, seconds=1.3, data_ms=1050, sending=False)
+    heard = len(range(2, 1050, 5))
+    complete = [ms for ms, report in sent if report.data_ok_total == heard]
+    # The last data came within a tenth of a second; its end does not wait for the keepalive.
+    before = max(ms for ms, _ in sent if ms < complete[0])
+    assert before < 1047 and complete[0] - before == 100
+
+
+def test_a_report_with_extras_goes_at_once_and_takes_the_statistics_along():
+    ctl, clock, codec, reporter = _with_statistics()
+    extras = (333, 341, 777, 1504)
+    sent = _reports_of(ctl, clock, codec, reporter, seconds=2.0, extras=extras)
+    with_extras = [(ms, report) for ms, report in sent if report.extras]
+    assert [ms - want for (ms, _), want in zip(with_extras, extras, strict=True)] == [0] * 4
+    for ms, sent_report in with_extras:
+        assert sent_report.data_ok_total == len(range(2, ms + 1, 5))
+    # The tenth of a second starts again with them.
+    others = [ms for ms, report in sent if not report.extras]
+    assert all(ms - before >= 100 for ms in others for before, _ in sent if before < ms)
+    assert max(b - a for (a, _), (b, _) in itertools.pairwise(sent)) <= 110
+
+
+def test_failed_bursts_are_statistics_too():
+    ctl, clock, codec, reporter = _with_statistics()
+    sent = _reports_of(ctl, clock, codec, reporter, seconds=1.0, data_ms=0,
+                       failures=range(300, 700, 5))
+    assert [ms for ms, _ in sent if ms < 300] == [200]
+    during = [ms for ms, _ in sent if 300 <= ms < 710]
+    assert during[0] == 300 and all(b - a == 100 for a, b in itertools.pairwise(during))
+    assert sent[-1][1].psdu_fcs_fail_total == 80
+
+
+def test_without_a_control_mode_the_reporter_hears_everything_at_once():
+    ctl, _, _, reporter, *_ = _controller()
+    burst = BurstReport(0.0, 5, 12, 15.0, 1, 0, True)
+    for t in (0.0, 0.001):
+        ctl.control_plan(t, idle=False)
+        ctl.on_receive(t, snrs=(), bursts=(burst,), health=HEALTH)
+    assert [call[0] for call in reporter.calls] == ["burst", "health"] * 2
 
 
 def test_without_the_new_format_there_is_no_control_mode():

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import itertools
 import threading
 from types import SimpleNamespace
 
@@ -144,19 +145,115 @@ def test_a_cut_stream_forgets_the_burst_it_ended_in() -> None:
     assert sorted(map(_contents, out)) == sorted(blocks for _, _, blocks in wanted)
 
 
-def test_a_detector_that_fails_leaves_the_short_bursts(monkeypatch) -> None:
+def test_a_cut_stream_forgets_where_its_bursts_lay() -> None:
+    """The header decoded and told how long the burst is; the next stream begins inside that."""
+
+    first, sent = _stream((20,), seed=4, tail=0)
+    second, wanted = _stream((20, 21), seed=5, gap=(300, 301))
+    decoder = StreamingBurstDecoder(LISTENING)
+    decoder.feed(first[:-300])
+    assert decoder.wait_long(60.0)
+    decoder.feed(first[:0])
+    decoder._long.note_burst(sent[0][0], sent[0][0] + 40_000)  # as a longer one would
+    decoder.reset_stream()
+    out = [*decoder.feed(second)]
+    assert decoder.wait_long(60.0)
+    out += decoder.feed(second[:0])
+    decoder.close()
+    assert [_contents(burst) for burst in out] == [blocks for _, _, blocks in wanted]
+
+
+@pytest.mark.parametrize("name", ["probe_long_burst", "measure_long_preamble"])
+def test_an_unexpected_error_costs_one_candidate(monkeypatch, name) -> None:
+    from ofdm_link.phy import streaming
+
+    module = long_stream if name == "probe_long_burst" else streaming
+    real, calls = getattr(module, name), itertools.count()
+
+    def once(*args):
+        if next(calls) == 1:
+            raise ValueError("unexpected")
+        return real(*args)
+
+    monkeypatch.setattr(module, name, once)
+    stream, sent = _stream((20, 21, 22, 23))
+    got, counters = _receive(stream, range(8192, stream.size, 8192))
+    lost = name == "probe_long_burst"  # without its SNR a burst is delivered all the same
+    assert [blocks for _, blocks, _ in got] == [
+        blocks for number, (_, _, blocks) in enumerate(sent) if not (lost and number == 1)]
+    assert counters.header_decode_failure == lost
+    assert (counters.long_rx, counters.long_rx_errors, counters.long_rx_last_error) == (
+        "on", 1, "ValueError: unexpected")
+
+
+def test_a_detector_that_fails_once_is_replaced(monkeypatch) -> None:
+    scan, calls = sync_long.scan, itertools.count()
+
+    def once(samples, config):
+        if next(calls) == 0:
+            raise RuntimeError("scan failed")
+        return scan(samples, config)
+
+    monkeypatch.setattr(sync_long, "scan", once)
+    before = threading.active_count()
+    first, _ = _stream((20, 12), seed=4)
+    second, wanted = _stream(seed=5)
+    decoder = StreamingBurstDecoder(LISTENING)
+    decoder.feed(first)
+    assert decoder.wait_long(60.0)
+    out = [*decoder.feed(first[:0])]
+    assert decoder.long_settled == first.size  # nothing before it will come any more
+    assert "restarted: RuntimeError: scan failed" in decoder.take_long_rx_error()
+    assert decoder.take_long_rx_error() is None
+    out += decoder.feed(second)
+    assert decoder.wait_long(60.0)
+    out += decoder.feed(second[:0])
+    counters = decoder.snapshot()
+    assert threading.active_count() == before + 1
+    decoder.close()
+    assert threading.active_count() == before
+    assert sorted(map(_contents, out)) == sorted(blocks for _, _, blocks in wanted)
+    assert (counters.long_rx, counters.long_rx_errors) == ("on", 1)
+    assert counters.long_rx_dropped_samples == first.size
+
+
+def test_samples_dropped_by_a_slow_detector_are_counted(monkeypatch) -> None:
+    release, scan = threading.Event(), sync_long.scan
+    monkeypatch.setattr(sync_long, "scan", lambda samples, config: (
+        release.wait(60.0), scan(samples, config))[1])
+    real = sync_long.LongSyncWorker
+    monkeypatch.setattr(sync_long, "LongSyncWorker",
+                        lambda config: real(config, max_backlog_samples=30_000))
+    decoder = StreamingBurstDecoder(LISTENING)
+    for _ in range(10):
+        decoder.feed(np.zeros(10_000, np.complex64))
+    dropped = decoder.snapshot().long_rx_dropped_samples
+    release.set()
+    decoder.close()
+    assert 50_000 <= dropped <= 70_000 and decoder.snapshot().long_rx == "on"
+
+
+def test_a_detector_that_keeps_failing_leaves_the_short_bursts(monkeypatch) -> None:
     def broken(samples, config):
         raise RuntimeError("scan failed")
 
     monkeypatch.setattr(sync_long, "scan", broken)
     stream, sent = _stream()
     decoder = StreamingBurstDecoder(LISTENING)
-    half = stream.size // 2
-    out = [*decoder.feed(stream[:half])]
-    decoder.wait_long(60.0)
-    out += decoder.feed(stream[half:])
-    assert decoder.take_long_rx_error() == "RuntimeError: scan failed"
-    assert decoder.take_long_rx_error() is None and not decoder.wait_long(0.0)
+    out, news = [], []
+    for first in range(0, stream.size, 12_000):
+        out += decoder.feed(stream[first : first + 12_000])
+        decoder.wait_long(60.0)
+        news.append(decoder.take_long_rx_error())
+    out += decoder.feed(stream[:0])
+    said = [text for text in news if text]
+    limit = long_stream.MAX_FAILURES_IN_A_ROW
+    assert ["restarted" in text for text in said] == [True] * (limit - 1) + [False]
+    assert said[-1].startswith("no longer listening") and "scan failed" in said[-1]
+    counters = decoder.snapshot()
+    assert (counters.long_rx, counters.long_rx_errors) == ("failed", limit)
+    assert counters.long_rx_last_error == "RuntimeError: scan failed"
+    assert not decoder.wait_long(0.0) and decoder.long_settled is None
     assert [_contents(b) for b in out] == [b for _, rate, b in sent if not 20 <= rate < 24]
 
 

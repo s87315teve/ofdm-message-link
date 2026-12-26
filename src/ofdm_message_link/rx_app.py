@@ -289,9 +289,7 @@ class ReceiveWorker:
                 )
             long_rx_error = getattr(self._receiver, "take_long_rx_error", lambda: None)()
             if long_rx_error is not None:
-                self._bridge.failed.emit(
-                    f"no longer listening for the long-range opening: {long_rx_error}"
-                )
+                self._bridge.failed.emit(long_rx_error)
             if self._observer is not None:
                 try:
                     self._notify_observer(source, chunk, snrs)
@@ -858,7 +856,8 @@ class ReceiveWindow(QtWidgets.QWidget):
         counters = {key: int(value) for key, value in asdict(stats).items()}
         decoder = self._worker.decoder_snapshot()
         if decoder is not None:
-            counters.update({key: int(value) for key, value in asdict(decoder).items()})
+            counters.update({key: value for key, value in asdict(decoder).items()
+                             if isinstance(value, int)})
         return counters
 
     def _refresh_stats(self) -> None:

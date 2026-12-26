@@ -35,8 +35,8 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, replace
-from functools import lru_cache
+from dataclasses import dataclass, field, replace
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Protocol
 
@@ -799,6 +799,25 @@ class _BurstContext:
     late: bool = False
 
 
+@dataclass(slots=True)
+class _OpenGap:
+    """Sequences skipped before the burst at ``at``; ``missing`` of them have not come."""
+
+    at: int
+    first: int
+    size: int
+    missing: int
+
+
+@dataclass
+class _HeldReport:
+    """A burst's report, and what its event line needs, until its gap is settled."""
+
+    at: int
+    report: BurstReport
+    event: Callable[..., None] | None = None
+
+
 @dataclass
 class _SequenceTracker:
     """Track a wrapping 16-bit sequence counter across a lossy link.
@@ -816,9 +835,14 @@ class _SequenceTracker:
     max_gap: int | None = None
     resyncs: int = 0
     _candidate: int | None = None
+    _open: deque[_OpenGap] = field(default_factory=deque)
 
-    def observe(self, sequence: int, *, late: bool = False) -> None:
-        """``late``: the burst came after one that starts later on the air."""
+    def observe(self, sequence: int, *, late: bool = False, open_at: int | None = None) -> None:
+        """``late``: the burst came after one that starts later on the air.
+
+        ``open_at``: where this burst starts, if some that start before it may still come.
+        A gap before ``sequence`` is then counted by :meth:`settle`, without those that came.
+        """
 
         if self.last is None:
             self.last = sequence
@@ -826,8 +850,9 @@ class _SequenceTracker:
         if late:
             behind = (self.last - sequence) % _SEQUENCE_MODULUS
             if 0 < behind <= (self.max_gap or _SEQUENCE_MODULUS // 2):
-                # Counted as missing when the later burst's sequence came.
-                self.missing = max(0, self.missing - 1)
+                for gap in self._open:
+                    if (sequence - gap.first) % _SEQUENCE_MODULUS < gap.size:
+                        gap.missing -= 1
                 return
         forward = (sequence - self.last) % _SEQUENCE_MODULUS
         if self.max_gap is not None and forward > self.max_gap:
@@ -846,9 +871,30 @@ class _SequenceTracker:
         if forward == 0 or forward > _SEQUENCE_MODULUS // 2:
             return
         if forward > 1:
-            self.gaps += 1
-            self.missing += forward - 1
+            size = forward - 1
+            if open_at is None:
+                self.gaps += 1
+                self.missing += size
+            else:
+                first = (self.last + 1) % _SEQUENCE_MODULUS
+                self._open.append(_OpenGap(open_at, first, size, size))
         self.last = sequence
+
+    def is_open(self, at: int | None) -> bool:
+        """Whether the burst that starts at ``at`` was observed after a gap still open."""
+
+        return any(gap.at == at for gap in self._open)
+
+    def settle(self, at: int) -> int:
+        """Nothing that starts before ``at`` will come any more; how many more are missing."""
+
+        missing = 0
+        while self._open and self._open[0].at <= at:
+            gap = self._open.popleft()
+            self.gaps += gap.missing > 0
+            missing += gap.missing
+        self.missing += missing
+        return missing
 
 
 @dataclass(frozen=True, slots=True)
@@ -954,6 +1000,15 @@ class MessageReceiver:
             symbol_demapper=self._selection.symbol_demapper,
         )
         self._latest_start = -1  # of the bursts accepted so far
+        # Long-range bursts are handed over late.  Until the detector is past a burst
+        # that follows a gap, its report and event line wait for them: a sequence that
+        # still comes was not lost.  Only once the peer sent the new format, so nothing
+        # waits for a peer that cannot send those.
+        self._new_format_heard = False
+        self._held_reports: deque[_HeldReport] = deque()
+        # (bursts given to the pool, long_settled then), and how many came back.
+        self._marks: deque[tuple[int, int | None]] = deque()
+        self._pool_results = 0
         self._undelivered: tuple[ReceivedMessage, ...] = ()  # of a flush that timed out
         self._reassembler = Reassembler(max_pending=max_pending_messages)
         self._own_seed_range = own_seed_range
@@ -1093,7 +1148,7 @@ class MessageReceiver:
         return drained
 
     def take_long_rx_error(self) -> str | None:
-        """Why the receiver stopped listening for the long-range opening, once; else None."""
+        """What went wrong with listening for the long-range opening, once; else None."""
 
         return self._decoder.take_long_rx_error()
 
@@ -1135,6 +1190,7 @@ class MessageReceiver:
             for piece in pieces:
                 for burst in self._decoder.feed(piece, assume_finite=assume_finite):
                     delivered.extend(self._accept(burst, None))
+            self._release_reports()
             return tuple(delivered)
         # Segments go out in full batches as soon as there are enough, so the
         # workers start while later pieces are still being scanned, and the
@@ -1172,7 +1228,8 @@ class MessageReceiver:
     def flush(self, timeout: float | None = None) -> tuple[ReceivedMessage, ...]:
         """Wait for payloads still being decoded and return their messages.
 
-        The long-range detector finishes the samples fed so far first.
+        The long-range detector finishes the samples fed so far first, and the reports
+        that waited for it are complete.
 
         ``TimeoutError`` loses nothing: a later :meth:`flush` or :meth:`collect`
         returns those messages.  A :class:`DecodePoolError` carries the
@@ -1181,9 +1238,13 @@ class MessageReceiver:
 
         if self._decoder.wait_long(timeout):
             self._undelivered += self._decode(_NO_SAMPLES, True)
-        if self._pool is None:
-            return self._hand_over()
-        return self._take_from_pool(lambda: self._pool.drain(timeout))
+        delivered = (
+            self._hand_over()
+            if self._pool is None
+            else self._take_from_pool(lambda: self._pool.drain(timeout))
+        )
+        self._release_reports(all_of_them=True)
+        return delivered
 
     def collect(self) -> tuple[ReceivedMessage, ...]:
         """The messages of payloads already decoded; never waits."""
@@ -1196,6 +1257,7 @@ class MessageReceiver:
         """The radio stopped: the next samples do not continue this stream."""
 
         self._decoder.reset_stream()
+        self._release_reports()
 
     def give_up_decoding(self) -> tuple[tuple[ReceivedMessage, ...], int]:
         """The messages of what has finished, and how many bursts had not."""
@@ -1207,7 +1269,9 @@ class MessageReceiver:
         except DecodePoolError as error:
             error.delivered = self._accept_results(self._pool.collect())
             raise
-        return self._take_from_pool(self._pool.collect), unfinished
+        delivered = self._take_from_pool(self._pool.collect)
+        self._release_reports(all_of_them=True)
+        return delivered, unfinished
 
     def interrupt_decoding(self) -> None:
         """From another thread: end a feed that is waiting on the decode workers."""
@@ -1247,6 +1311,7 @@ class MessageReceiver:
     def _accept_results(self, results) -> tuple[ReceivedMessage, ...]:
         delivered: list[ReceivedMessage] = []
         for result in results:
+            self._pool_results += 1
             burst = result.burst
             # A v5 PSDU whose FCS failed has both a burst, for its CRC-valid
             # subframes, and a failure for the counters.
@@ -1255,7 +1320,35 @@ class MessageReceiver:
                 self._decode_errors.append(result.error)
             if burst is not None:
                 delivered.extend(self._accept(burst, result.annotation))
+        self._release_reports()
         return tuple(delivered)
+
+    def _release_reports(self, *, all_of_them: bool = False) -> None:
+        """Complete the held reports whose gap no burst can fill any more.
+
+        Call it when every burst the decoder handed out was accepted, or is with the pool.
+        """
+
+        if not self._held_reports:
+            self._marks.clear()
+            return
+        settled = self._decoder.long_settled
+        if self._pool is not None:
+            given = self._pool.snapshot().submitted
+            if self._marks and self._marks[-1][0] == given:
+                self._marks.pop()
+            self._marks.append((given, settled))
+            settled = -1
+            while self._marks and self._marks[0][0] <= self._pool_results:
+                settled = self._marks.popleft()[1]
+        while self._held_reports and (
+            all_of_them or settled is None or self._held_reports[0].at <= settled
+        ):
+            held = self._held_reports.popleft()
+            lost = self._bounded_lost(self._tracker.settle(held.at))
+            self._burst_reports.append(replace(held.report, subframes_lost=lost))
+            if held.event is not None:
+                held.event(lost=lost)
 
     def _accept(self, burst: AnyDecodedBurst, quality) -> list[ReceivedMessage]:
         """Deliver what one decoded burst carries, legacy or v5."""
@@ -1273,12 +1366,17 @@ class MessageReceiver:
 
         before = self._stats
         last_report = self._burst_reports[-1] if self._burst_reports else None
+        last_held = self._held_reports[-1] if self._held_reports else None
         legacy = isinstance(burst, DecodedBurst)
         delivered = (self._accept_legacy(burst, quality) if legacy
                      else self._accept_psdu(burst, quality))
         after = self._stats
         report = self._burst_reports[-1] if self._burst_reports else None
         report = None if report is last_report else report
+        held = self._held_reports[-1] if self._held_reports else None
+        held = None if held is last_held else held
+        if held is not None:
+            report = held.report
         if after.dropped_bursts > before.dropped_bursts:
             kind = "own"
         elif after.bursts_decoded > before.bursts_decoded:
@@ -1301,13 +1399,17 @@ class MessageReceiver:
             sf_bad = after.subframes_bad - before.subframes_bad
             fcs = _payload_ok(burst)
         diagnostics = burst.diagnostics
-        self._burst_recorder.link(
+        event = partial(
+            self._burst_recorder.link,
             getattr(burst, "burst_start", None), kind, mcs,
-            None if report is None else report.first_sequence, sf_ok, sf_bad,
-            None if report is None else report.subframes_lost, fcs,
+            None if report is None else report.first_sequence, sf_ok, sf_bad, fcs=fcs,
             nv_sig=diagnostics.header_noise_variance, nv_dec=diagnostics.ltf_noise_variance,
             v6=v6_event_fields(burst) if isinstance(burst, DecodedBlocksBurst) else None,
         )
+        if held is not None:
+            held.event = event
+        else:
+            event(lost=None if report is None else report.subframes_lost)
         return delivered
 
     def _accept_legacy(self, burst: DecodedBurst, quality) -> list[ReceivedMessage]:
@@ -1364,6 +1466,7 @@ class MessageReceiver:
             )
             return []
         v6 = isinstance(burst, DecodedBlocksBurst)
+        self._new_format_heard = self._new_format_heard or v6
         parsed = unpack_blocks(burst.blocks) if v6 else unpack_ampdu(burst.body)
         fcs_ok = _payload_ok(burst)
         context = _BurstContext(
@@ -1474,19 +1577,28 @@ class MessageReceiver:
         sinr_data_db: float | None = None,
         clipped: bool | None = None,
     ) -> None:
-        self._burst_reports.append(
-            BurstReport(
-                t_s=self._clock(),
-                first_sequence=first_sequence,
-                mcs_index=context.mcs_index,
-                snr_db=self._snr_at(context.burst_start),
-                subframes_ok=subframes_ok,
-                subframes_lost=self._bounded_lost(self._tracker.missing - missing_before),
-                fcs_ok=fcs_ok,
-                sinr_data_db=sinr_data_db,
-                clipped=clipped,
-            )
+        report = BurstReport(
+            t_s=self._clock(),
+            first_sequence=first_sequence,
+            mcs_index=context.mcs_index,
+            snr_db=self._snr_at(context.burst_start),
+            subframes_ok=subframes_ok,
+            subframes_lost=self._bounded_lost(self._tracker.missing - missing_before),
+            fcs_ok=fcs_ok,
+            sinr_data_db=sinr_data_db,
+            clipped=clipped,
         )
+        if self._tracker.is_open(context.burst_start):
+            self._held_reports.append(_HeldReport(context.burst_start, report))
+        else:
+            self._burst_reports.append(report)
+
+    def _open_at(self, burst_start: int | None) -> int | None:
+        """``burst_start`` if long-range bursts before it may still come, else None."""
+
+        if not self._new_format_heard or self._decoder.long_settled is None:
+            return None
+        return burst_start
 
     def _is_late(self, burst_start: int | None) -> bool:
         if burst_start is None or burst_start < self._latest_start:
@@ -1500,7 +1612,6 @@ class MessageReceiver:
             self._peer_snrs.append(snr)
 
     def _bounded_lost(self, lost: int) -> int:
-        lost = max(0, lost)  # a late burst takes back what was counted for it
         limit = self._tracker.max_gap
         return lost if limit is None else min(lost, limit)
 
@@ -1547,7 +1658,9 @@ class MessageReceiver:
             )
             return [], False
 
-        self._tracker.observe(frame.sequence, late=context.late)
+        self._tracker.observe(
+            frame.sequence, late=context.late, open_at=self._open_at(context.burst_start)
+        )
         self._stats = replace(
             self._stats,
             bursts_decoded=self._stats.bursts_decoded + 1,

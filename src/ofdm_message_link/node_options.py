@@ -548,6 +548,12 @@ def resolve_node(args: argparse.Namespace) -> NodeSetup:
                 f"or la.robust_mcs_long ({la.robust_mcs_long})"
             )
         control_index = la.robust_mcs
+        if not resolved.config.phy.v6.long_rx:
+            warnings.append(
+                "phy.v6.long_rx is off: this node does not hear MCS 20-23, which the peer's "
+                "control bursts use from its start on; without data the two never hear each "
+                "other unless the peer has la.control.mode: normal"
+            )
     control_entry = mcs_entry(control_index)
     reason = why_not_sendable(control_entry, v6_tx=resolved.profile.v6_tx)
     if reason is not None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 
 import pytest
@@ -61,7 +62,7 @@ def test_a_second_with_few_reports_is_not_enough() -> None:
     selector.decide(0.0, data_long=False)
     for index in range(1, 6):
         t = 0.4 * index
-        selector.on_feedback(t, report(index, t, snr=15.0, session_id=1))
+        selector.on_feedback(t, report(index, t, snr=15.0, window_s=0.4, session_id=1))
         assert selector.decide(t, data_long=False).mode == ("normal" if index == 5 else "long")
 
 
@@ -96,6 +97,56 @@ def test_two_weak_reports_enter() -> None:
     assert driver.step(2.0) == ("normal", "good")
     assert driver.step(None, sent=0) == ("normal", "good")  # says nothing about the SNR
     assert driver.step(2.0) == ("long", "weak")
+
+
+@pytest.mark.parametrize("period", [0.005, 0.02, 0.05, 0.101])
+def test_the_outcome_does_not_depend_on_how_often_the_peer_reports(period) -> None:
+    """The same preambles, 200 a second, in reports of any length."""
+
+    selector, t = ControlModeSelector(), 0.0
+    count = round(period * 200)
+    readings = itertools.cycle((-1.6, 1.4, 0.8, -0.6))  # dB around the mean
+
+    def run(mean, seconds, until=None):
+        nonlocal t
+        begin = t
+        while t < begin + seconds:
+            for index in range(count):
+                selector.on_sent(t + index * period / count)
+            t += period
+            heard = [] if mean is None else [mean + next(readings) for _ in range(count)]
+            snr = sum(heard) / len(heard) if heard else None
+            selector.on_feedback(t, report(0, t, snr=snr, preambles=len(heard),
+                                           window_s=period, session_id=1))
+            decision = selector.decide(t, data_long=False)
+            if decision.mode == until:
+                return t - begin, decision.reason
+        return None
+
+    assert run(5.0, 5.0, until="normal") is None
+    after, reason = run(7.0, 5.0, until="normal")  # single readings go below 6 dB
+    assert reason == "good" and 1.0 <= after <= 1.3
+    assert run(4.0, 5.0, until="long") is None  # and below 3 dB
+    after, reason = run(2.0, 5.0, until="long")
+    assert reason == "weak" and 0.15 <= after <= 0.35
+    run(9.0, 2.0)
+    after, reason = run(None, 5.0, until="long")
+    assert reason == "unheard" and 0.15 <= after <= 0.35
+
+
+def test_the_mean_decides_and_the_last_reading_does_not() -> None:
+    selector, t = ControlModeSelector(), 0.0
+    for _ in range(12):
+        t += PERIOD
+        selector.on_feedback(t, report(0, t, snr=8.0, snr_last_db=-5.0, window_s=PERIOD,
+                                       session_id=1))
+        mode = selector.decide(t, data_long=False).mode
+    assert mode == "normal" and selector.snapshot()["peer_hears_us_snr_db"] == 8.0
+    for _ in range(3):
+        t += PERIOD
+        selector.on_feedback(t, report(0, t, snr=1.0, snr_last_db=20.0, window_s=PERIOD,
+                                       session_id=1))
+    assert selector.decide(t, data_long=False).reason == "weak"
 
 
 def test_unheard_bursts_enter_and_an_idle_node_does_not() -> None:
