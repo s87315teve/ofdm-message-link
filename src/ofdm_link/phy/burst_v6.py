@@ -122,7 +122,7 @@ def _codec(max_iterations: int) -> BlockCodec:
 
 @lru_cache(maxsize=2)
 def _mcs_with(opening: str) -> frozenset[int]:
-    return frozenset(e.index for e in v6_entries(include_hidden=True) if e.opening == opening)
+    return frozenset(e.index for e in v6_entries() if e.opening == opening)
 
 
 def encode_burst_v6(

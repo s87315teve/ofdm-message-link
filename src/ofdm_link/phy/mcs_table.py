@@ -18,8 +18,8 @@ itself.  The receiver keeps decoding the legacy entries; only v5 is sent.
 
 Indices 20-46 are the new air format (wire v6): NR LDPC blocks on a 128-point
 payload.  Index ``20 + r`` is row ``r`` of the 5G table 5.1.3.1-1 (TS 38.214);
-rows this link does not use are gaps.  20-23 need the long-range opening
-(``opening == "long"``), which this version does not have yet.
+rows this link does not use are gaps.  20-23 are sent with the long-range opening
+(``opening == "long"``).
 
 Compare entries by :attr:`McsTableEntry.spectral_efficiency`, never by index:
 v6's 24 is slower than v5's 9.
@@ -207,10 +207,9 @@ V5_MCS_TABLE: tuple[McsTableEntry, ...] = (
 
 
 def _v6(row: int, modulation: MCS, rate_1024: int) -> McsTableEntry:
-    long = row < 4
     return McsTableEntry(
         20 + row, modulation, "ldpc", 3, V6_WIRE_VERSION, Fraction(rate_1024, 1024),
-        tx_visible=not long, opening="long" if long else "short",
+        opening="long" if row < 4 else "short",
     )
 
 
@@ -262,10 +261,8 @@ def why_not_sendable(entry: McsTableEntry, *, v6_tx: bool) -> str | None:
         return (
             f"MCS {entry.index} is a legacy wire-v{entry.wire_version} format the "
             "receiver still decodes, but this transmitter sends only wire v5 "
-            "(MCS 8-17) and v6 (MCS 24-46)"
+            "(MCS 8-17) and v6 (MCS 20-46)"
         )
-    if entry.opening == "long":
-        return f"MCS {entry.index} needs the long-range opening, which is not supported yet"
     if entry.family == "v6" and not v6_tx:
         return (
             f"MCS {entry.index} is a new-format entry; "
@@ -289,12 +286,10 @@ def tx_entries(*, v6_tx: bool) -> tuple[McsTableEntry, ...]:
     return v5_entries() + (v6_entries() if v6_tx else ())
 
 
-def v6_entries(*, include_hidden: bool = False) -> tuple[McsTableEntry, ...]:
-    """Return the wire-v6 entries; by default only those this version can send."""
+def v6_entries() -> tuple[McsTableEntry, ...]:
+    """Return the wire-v6 entries."""
 
-    if include_hidden:
-        return V6_MCS_TABLE
-    return tuple(entry for entry in V6_MCS_TABLE if entry.tx_visible)
+    return V6_MCS_TABLE
 
 
 @dataclass(frozen=True, slots=True)

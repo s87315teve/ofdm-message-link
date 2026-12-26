@@ -349,7 +349,9 @@ def build_burst_config(config: LinkConfig) -> BurstConfig:
     require_current_native_turbo()
     v6 = V6Config(
         enabled_tx=config.phy.v6.enabled_tx,
+        long_rx=config.phy.v6.long_rx,
         midamble_symbols=config.phy.v6.midamble_symbols,
+        midamble_symbols_long=config.phy.v6.midamble_symbols_long,
         fec_max_iterations=config.phy.v6.fec_max_iterations,
     )
     return BurstConfig(numerology=numerology, sync=sync, v5=v5, v6=v6)

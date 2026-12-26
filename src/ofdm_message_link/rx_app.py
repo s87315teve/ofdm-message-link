@@ -287,6 +287,11 @@ class ReceiveWorker:
                 self._bridge.failed.emit(
                     f"decode worker raised on {len(errors)} burst(s): {errors[-1]}"
                 )
+            long_rx_error = getattr(self._receiver, "take_long_rx_error", lambda: None)()
+            if long_rx_error is not None:
+                self._bridge.failed.emit(
+                    f"no longer listening for the long-range opening: {long_rx_error}"
+                )
             if self._observer is not None:
                 try:
                     self._notify_observer(source, chunk, snrs)

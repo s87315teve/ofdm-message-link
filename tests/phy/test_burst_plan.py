@@ -19,8 +19,8 @@ from ofdm_link.phy.header_v6 import V6Header, V6Sig2
 from ofdm_link.phy.mcs_table import mcs_entry, v6_entries
 from ofdm_link.phy.opening import UnsupportedOpeningError, opening_for
 
-SHORT = [entry.index for entry in v6_entries()]
 LONG = [20, 21, 22, 23]
+SHORT = [entry.index for entry in v6_entries() if entry.index not in LONG]
 
 
 @pytest.mark.parametrize("mcs", SHORT)
@@ -74,7 +74,7 @@ def test_the_slow_rates_have_the_long_opening(mcs: int, milliseconds: float) -> 
     """The times of a 900-byte packet in SPEC v6.1 3.1, with midambles every 32 symbols."""
 
     entry = mcs_entry(mcs)
-    assert entry.opening == "long" and not entry.tx_visible
+    assert entry.opening == "long"
     plan = burst_plan(mcs, 943, 1, 32)
     assert plan.opening == "long" and plan.opening_samples == 832 + 18 * 80
     assert plan.layout.first_pilot_index == 18

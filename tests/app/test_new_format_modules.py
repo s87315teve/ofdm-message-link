@@ -55,6 +55,11 @@ def start(monkeypatch):
     return run
 
 
+@pytest.fixture
+def no_long_detector(monkeypatch):
+    monkeypatch.setitem(native_backend._resolved, "sync_long", None)
+
+
 def _overlays(app, *more: str) -> list[str]:
     default = (node_options.DEFAULT_NODE_OVERLAY if app is node_app
                else node_app.options.DEFAULT_OVERLAY)
@@ -80,6 +85,25 @@ def test_a_node_that_only_receives_it_starts_with_a_warning(app, no_ldpc, start,
         assert "new-format" not in said
     else:
         assert "WARNING" in said and "_ldpc_native" in said and REBUILD in said
+
+
+def test_without_the_long_range_detector_a_sender_stops_and_a_receiver_warns(
+    no_long_detector, start, capsys, tmp_path
+) -> None:
+    with pytest.raises(SystemExit, match="_sync_long_native.*build_ext"):
+        start(node_app, *_overlays(node_app, NEW_FORMAT))
+    with pytest.raises(_Started):
+        start(node_app, *_overlays(node_app))
+    said = capsys.readouterr().err
+    assert "LDPC module loaded" in said  # the rest of the format is there
+    assert "WARNING" in said and "_sync_long_native" in said and "MCS 20-23" in said
+    # Not listening for it: nothing to miss.
+    deaf = tmp_path / "deaf.yaml"
+    deaf.write_text("phy: {v6: {long_rx: false}}\n")
+    for overlays in ((str(deaf),), (NEW_FORMAT, str(deaf))):
+        with pytest.raises(_Started):
+            start(node_app, *_overlays(node_app, *overlays))
+        assert "WARNING" not in capsys.readouterr().err
 
 
 def test_an_old_transmit_module_stops_the_start_unless_python_transmits(

@@ -105,6 +105,7 @@ _OCCUPIED_DB = 10.0 * math.log10(128 / 104)
 # Non-zero 802.11 scrambler seeds; 0 would switch the scrambler off.
 _SCRAMBLER_SEEDS = 127
 DEFAULT_SEED_RANGE = (1, _SCRAMBLER_SEEDS)
+_NO_SAMPLES = np.zeros(0, dtype=np.complex64)
 # The duplex nodes split the seeds (design section 3.1): node 1 sends with
 # 1-63, node 2 with 64-127, so the SIG alone names the sender.
 NODE_SEED_RANGES = {1: (1, 63), 2: (64, _SCRAMBLER_SEEDS)}
@@ -193,7 +194,7 @@ class PhyProfile:
 
     @property
     def v6_tx(self) -> bool:
-        """Whether bursts of the new air format (MCS 24-46) may be sent."""
+        """Whether bursts of the new air format (MCS 20-46) may be sent."""
 
         return bool(self.config.phy.v6.enabled_tx)
 
@@ -483,13 +484,15 @@ class MessageTransmitter:
         *,
         minimum: int,
     ) -> BlockLayout:
+        v6 = self._burst_config.v6
+        interval = v6.midamble_symbols_long if entry.opening == "long" else v6.midamble_symbols
         return plan_blocks(
             lengths,
             lambda block_bytes, count: v6_burst_samples_with_guards(
                 entry,
                 block_bytes,
                 count,
-                self._burst_config.v6.midamble_symbols,
+                interval,
                 self._profile.guard_pre_samples,
                 self._profile.guard_post_samples,
             ),
@@ -791,6 +794,9 @@ class _BurstContext:
     effective_snr_db: float | None
     # Absolute stream offset of the burst, the key for its preamble SNR.
     burst_start: int | None = None
+    # A burst that starts later was accepted before it (a long-range one, see
+    # StreamingBurstDecoder).
+    late: bool = False
 
 
 @dataclass
@@ -811,10 +817,18 @@ class _SequenceTracker:
     resyncs: int = 0
     _candidate: int | None = None
 
-    def observe(self, sequence: int) -> None:
+    def observe(self, sequence: int, *, late: bool = False) -> None:
+        """``late``: the burst came after one that starts later on the air."""
+
         if self.last is None:
             self.last = sequence
             return
+        if late:
+            behind = (self.last - sequence) % _SEQUENCE_MODULUS
+            if 0 < behind <= (self.max_gap or _SEQUENCE_MODULUS // 2):
+                # Counted as missing when the later burst's sequence came.
+                self.missing = max(0, self.missing - 1)
+                return
         forward = (sequence - self.last) % _SEQUENCE_MODULUS
         if self.max_gap is not None and forward > self.max_gap:
             candidate, self._candidate = self._candidate, sequence
@@ -939,6 +953,8 @@ class MessageReceiver:
             frame_decoder=self._selection.frame_decoder,
             symbol_demapper=self._selection.symbol_demapper,
         )
+        self._latest_start = -1  # of the bursts accepted so far
+        self._undelivered: tuple[ReceivedMessage, ...] = ()  # of a flush that timed out
         self._reassembler = Reassembler(max_pending=max_pending_messages)
         self._own_seed_range = own_seed_range
         self._tracker = _SequenceTracker(max_gap=max_sequence_gap)
@@ -1076,6 +1092,11 @@ class MessageReceiver:
         self._decode_errors.clear()
         return drained
 
+    def take_long_rx_error(self) -> str | None:
+        """Why the receiver stopped listening for the long-range opening, once; else None."""
+
+        return self._decoder.take_long_rx_error()
+
     def decoder_snapshot(self):
         """Return bounded acquisition/header/payload counters for observers."""
 
@@ -1100,7 +1121,11 @@ class MessageReceiver:
             self._stats,
             samples_consumed=self._stats.samples_consumed + int(np.asarray(samples).size),
         )
-        values = np.asarray(samples)
+        return self._decode(np.asarray(samples), assume_finite)
+
+    def _decode(
+        self, values: NDArray[np.complex64], assume_finite: bool
+    ) -> tuple[ReceivedMessage, ...]:
         pieces = [
             values[start : start + _DECODER_CHUNK_SAMPLES]
             for start in range(0, values.size, _DECODER_CHUNK_SAMPLES)
@@ -1147,13 +1172,17 @@ class MessageReceiver:
     def flush(self, timeout: float | None = None) -> tuple[ReceivedMessage, ...]:
         """Wait for payloads still being decoded and return their messages.
 
+        The long-range detector finishes the samples fed so far first.
+
         ``TimeoutError`` loses nothing: a later :meth:`flush` or :meth:`collect`
         returns those messages.  A :class:`DecodePoolError` carries the
         messages decoded before it in ``delivered``.
         """
 
+        if self._decoder.wait_long(timeout):
+            self._undelivered += self._decode(_NO_SAMPLES, True)
         if self._pool is None:
-            return ()
+            return self._hand_over()
         return self._take_from_pool(lambda: self._pool.drain(timeout))
 
     def collect(self) -> tuple[ReceivedMessage, ...]:
@@ -1190,9 +1219,13 @@ class MessageReceiver:
         try:
             results = take()
         except DecodePoolError as error:
-            error.delivered = self._accept_results(self._pool.collect())
+            error.delivered = self._hand_over() + self._accept_results(self._pool.collect())
             raise
-        return self._accept_results(results)
+        return self._hand_over() + self._accept_results(results)
+
+    def _hand_over(self) -> tuple[ReceivedMessage, ...]:
+        held, self._undelivered = self._undelivered, ()
+        return held
 
     def decode_pool_snapshot(self):
         """Pool counters, or None when decoding inline."""
@@ -1205,8 +1238,9 @@ class MessageReceiver:
         return None if self._pool is None else self._pool.worker_cpu_seconds()
 
     def close(self) -> None:
-        """Stop any decode workers; safe to call more than once."""
+        """Stop the decoder's thread and any decode workers; safe to call more than once."""
 
+        self._decoder.close()
         if self._pool is not None:
             self._pool.close()
 
@@ -1291,6 +1325,7 @@ class MessageReceiver:
             evm=quality[0],
             effective_snr_db=quality[1],
             burst_start=getattr(burst, "burst_start", None),
+            late=self._is_late(getattr(burst, "burst_start", None)),
         )
         if frame.kind == FrameKind.CONTROL:
             verdict = self._accept_control(frame, context)
@@ -1339,6 +1374,7 @@ class MessageReceiver:
             evm=quality[0],
             effective_snr_db=quality[1],
             burst_start=getattr(burst, "burst_start", None),
+            late=self._is_late(getattr(burst, "burst_start", None)),
         )
         delivered: list[ReceivedMessage] = []
         good = bad = 0
@@ -1452,12 +1488,19 @@ class MessageReceiver:
             )
         )
 
+    def _is_late(self, burst_start: int | None) -> bool:
+        if burst_start is None or burst_start < self._latest_start:
+            return burst_start is not None
+        self._latest_start = burst_start
+        return False
+
     def _note_peer_snr(self, context: _BurstContext) -> None:
         snr = self._snr_at(context.burst_start)
         if snr is not None:
             self._peer_snrs.append(snr)
 
     def _bounded_lost(self, lost: int) -> int:
+        lost = max(0, lost)  # a late burst takes back what was counted for it
         limit = self._tracker.max_gap
         return lost if limit is None else min(lost, limit)
 
@@ -1504,7 +1547,7 @@ class MessageReceiver:
             )
             return [], False
 
-        self._tracker.observe(frame.sequence)
+        self._tracker.observe(frame.sequence, late=context.late)
         self._stats = replace(
             self._stats,
             bursts_decoded=self._stats.bursts_decoded + 1,

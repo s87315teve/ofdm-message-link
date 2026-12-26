@@ -117,13 +117,16 @@ class RxConfigSection:
 class V6ConfigSection:
     """The new air format, MCS 20-46 (``phy.v6``).
 
-    It is always received.  ``enabled_tx`` allows sending it; both ends must run a
+    It is always received; ``long_rx`` off leaves out MCS 20-23, whose opening takes a
+    detector of its own.  ``enabled_tx`` allows sending it; both ends must run a
     version that knows it first.  ``midamble_symbols`` is the data symbols between
-    two midambles (0, 32, 64 or 128).
+    two midambles (0, 32, 64 or 128), ``midamble_symbols_long`` the same for MCS 20-23.
     """
 
     enabled_tx: bool = False
+    long_rx: bool = True
     midamble_symbols: int = 64
+    midamble_symbols_long: int = 32
     fec_max_iterations: int = 20
 
 
@@ -304,14 +307,35 @@ class DuplexConfig:
 
 
 @dataclass(frozen=True)
+class LaControlConfig:
+    """``la.control``: when control bursts of the new format use the long-range rate.
+
+    ``mode`` is ``auto``, or ``normal`` or ``long`` to pin one.  In ``auto`` they go to
+    ``la.robust_mcs_long`` when the peer hears us below ``enter_snr_db`` or we heard
+    nothing of it for ``silent_s``, and back after ``exit_hold_s`` at ``exit_snr_db`` or
+    more (``ofdm_message_link.la.control_mode``).
+    """
+
+    mode: str = "auto"
+    enter_snr_db: float = 3.0
+    exit_snr_db: float = 6.0
+    silent_s: float = 0.5
+    exit_hold_s: float = 1.0
+
+
+@dataclass(frozen=True)
 class LaConfig:
     """The optional ``la`` section, read by node_app.
 
     ``robust_mcs`` is the rate that is expected to get through: a feedback report
-    goes in a burst of its own when the data bursts are much faster than it.
+    goes in a burst of its own when the data bursts are much faster than it.  With
+    ``phy.v6.enabled_tx`` it is also the rate of the control bursts, and
+    ``robust_mcs_long`` (20-23) their rate at long range.
     """
 
     robust_mcs: int = 8
+    robust_mcs_long: int = 20
+    control: LaControlConfig = LaControlConfig()
 
 
 @dataclass(frozen=True)
@@ -972,19 +996,23 @@ def _v6_section(phy_raw: Mapping[str, Any]) -> V6ConfigSection:
     if "v6" not in phy_raw:
         return defaults
     raw = _mapping(phy_raw.get("v6"), "phy.v6")
-    _only_keys(raw, set(), "phy.v6", optional={"enabled_tx", "midamble_symbols", "fec"})
+    _only_keys(
+        raw, set(), "phy.v6",
+        optional={"enabled_tx", "long_rx", "midamble_symbols", "midamble_symbols_long", "fec"},
+    )
     fec = _mapping(raw.get("fec", {}), "phy.v6.fec")
     _only_keys(fec, set(), "phy.v6.fec", optional={"max_iterations"})
-    interval = defaults.midamble_symbols
-    if "midamble_symbols" in raw:
-        interval = _integer(raw, "midamble_symbols", "phy.v6")
-        if interval not in {0, 32, 64, 128}:
-            raise ConfigError("phy.v6.midamble_symbols must be one of: 0, 32, 64, 128")
+    intervals = {}
+    for name in ("midamble_symbols", "midamble_symbols_long"):
+        intervals[name] = _integer(raw, name, "phy.v6") if name in raw else getattr(defaults, name)
+        if intervals[name] not in {0, 32, 64, 128}:
+            raise ConfigError(f"phy.v6.{name} must be one of: 0, 32, 64, 128")
     return V6ConfigSection(
         enabled_tx=(
             _boolean(raw, "enabled_tx", "phy.v6") if "enabled_tx" in raw else defaults.enabled_tx
         ),
-        midamble_symbols=interval,
+        long_rx=_boolean(raw, "long_rx", "phy.v6") if "long_rx" in raw else defaults.long_rx,
+        **intervals,
         fec_max_iterations=(
             _bounded_int(fec, "max_iterations", "phy.v6.fec", 1, 100)
             if "max_iterations" in fec
@@ -999,12 +1027,36 @@ def _la_section(root: Mapping[str, Any], phy: PhyConfig) -> LaConfig:
     if "la" not in root:
         return LaConfig()
     raw = _mapping(root.get("la"), "la")
-    _only_keys(raw, set(), "la", optional={"robust_mcs"})
-    if "robust_mcs" not in raw:
-        return LaConfig()
-    robust = _integer(raw, "robust_mcs", "la")
-    _check_mcs(robust, phy, "la.robust_mcs")
-    return LaConfig(robust_mcs=robust)
+    _only_keys(raw, set(), "la", optional={"robust_mcs", "robust_mcs_long", "control"})
+    defaults = LaConfig()
+    robust, robust_long = defaults.robust_mcs, defaults.robust_mcs_long
+    if "robust_mcs" in raw:
+        robust = _integer(raw, "robust_mcs", "la")
+        _check_mcs(robust, phy, "la.robust_mcs")
+    if "robust_mcs_long" in raw:
+        robust_long = _integer(raw, "robust_mcs_long", "la")
+        if robust_long not in range(20, 24):
+            raise ConfigError("la.robust_mcs_long must be a long-range entry: MCS 20-23")
+    return LaConfig(robust, robust_long, _la_control_section(raw))
+
+
+def _la_control_section(la_raw: Mapping[str, Any]) -> LaControlConfig:
+    if "control" not in la_raw:
+        return LaControlConfig()
+    raw = _mapping(la_raw.get("control"), "la.control")
+    numbers = ("enter_snr_db", "exit_snr_db", "silent_s", "exit_hold_s")
+    _only_keys(raw, set(), "la.control", optional={"mode", *numbers})
+    values: dict[str, Any] = {
+        name: _number(raw, name, "la.control") for name in numbers if name in raw
+    }
+    if "mode" in raw:
+        values["mode"] = _choice(raw, "mode", "la.control", {"auto", "normal", "long"})
+    control = LaControlConfig(**values)
+    if control.exit_snr_db < control.enter_snr_db:
+        raise ConfigError("la.control.exit_snr_db must not be below enter_snr_db")
+    if control.silent_s <= 0 or control.exit_hold_s < 0:
+        raise ConfigError("la.control.silent_s must be positive and exit_hold_s not negative")
+    return control
 
 
 def _check_mcs(index: int, phy: PhyConfig, location: str) -> None:

@@ -72,6 +72,8 @@ _MAX_OPEN = 2048
 # Stream-offset tolerance when a decoded burst names its start: the decoder
 # may report it a few samples off the acquired preamble start.
 _MATCH_TOLERANCE = 400
+# Feeds remembered for the host clocks of a long burst, which is found some feeds later.
+_FEEDS_KEPT = 256
 
 #: ``hdr``: ``ok`` (CRC-checked header), ``fail`` (header decode failed),
 #: ``invalid`` (acquired, no usable header for another reason).
@@ -117,7 +119,7 @@ class BurstEvent(NamedTuple):
 #: The fields every ``burst`` line has.
 BURST_FIELDS = BurstEvent._fields[:-1]
 #: The fields a ``burst`` line has as well when the burst was a decoded one of the
-#: new format: ``fmt`` (``"v6"``), ``pre`` (opening: ``short`` or ``long``), ``bid``
+#: new format (one with the long opening that did not decode has the first two): ``fmt`` (``"v6"``), ``pre`` (opening: ``short`` or ``long``), ``bid``
 #: (burst number, 0-1023), ``try`` (1: first transmission), ``orig_bid`` (of a
 #: retransmission), ``blk_n``, ``blk_ok``, ``blk_comb`` (blocks sent, decoded, and
 #: decoded only by combining), ``mid`` (data symbols between midambles) and
@@ -164,7 +166,8 @@ class BurstEventRecorder:
 
     The streaming decoder calls :meth:`acquired`, :meth:`header_ok`,
     :meth:`header_failed`, :meth:`peak`, :meth:`segment` and :meth:`payload`
-    in stream order; :class:`~.link.MessageReceiver` calls :meth:`on_feed`,
+    in stream order, and :meth:`long_burst` for the long openings, which come later
+    than the short ones around them; :class:`~.link.MessageReceiver` calls :meth:`on_feed`,
     :meth:`link` and :meth:`dropped`.  :meth:`drain` returns the finished
     records, the lock transitions and the new device-time anchors.  All calls
     come from the receive thread; nothing here blocks or raises into it.
@@ -187,6 +190,7 @@ class BurstEventRecorder:
         self._done: list[_Open] = []
         self._feed_mono = clock()
         self._feed_wall = wall_clock()
+        self._feeds: deque[tuple[int, float, float]] = deque(maxlen=_FEEDS_KEPT)
         self._stream_end = 0
         # Lock: offset of the last header from the peer, and the state.
         self._last_peer_off: int | None = None
@@ -204,6 +208,7 @@ class BurstEventRecorder:
 
         self._feed_mono = self._clock()
         self._feed_wall = self._wall()
+        self._feeds.append((int(stream_offset), self._feed_mono, self._feed_wall))
         self._stream_end = int(stream_offset) + int(sample_count)
 
     def link(self, burst_start: int | None, kind: str, mcs: int | None, seq: int | None,
@@ -247,13 +252,41 @@ class BurstEventRecorder:
             self._finish(previous)
         record = _Open(int(start), self._feed_mono, self._feed_wall, snr_db, noise_var,
                        signal_power)
-        self._open[record.off] = record
+        self._add(record)
         self._current = record
+
+    def _add(self, record: _Open) -> None:
+        self._open[record.off] = record
         self.records += 1
         while len(self._open) > _MAX_OPEN:
             _, oldest = self._open.popitem(last=False)
             self.evicted += 1
             self._done.append(oldest)
+
+    def long_burst(self, start: int, snr_db: float | None, noise_var: float | None,
+                   signal_power: float | None, *, header_ok: bool,
+                   peak: float | None) -> None:
+        """A long opening whose fate is known: with ``header_ok`` its payload comes next."""
+
+        mono, wall = self._feed_mono, self._feed_wall
+        for offset, feed_mono, feed_wall in reversed(self._feeds):
+            if offset <= start:
+                mono, wall = feed_mono, feed_wall
+                break
+        record = _Open(int(start), mono, wall, snr_db, noise_var, signal_power)
+        record.peak = peak
+        record.v6 = {"fmt": "v6", "pre": "long"}
+        later = [off for off in self._open if off > record.off]
+        self._add(record)
+        for off in later:  # the open records stay in stream order
+            self._open.move_to_end(off)
+        if header_ok:
+            record.hdr = "ok"
+            record.pending_payload = True
+            self._segments.append(record.off)
+        else:
+            record.hdr = "fail"
+            self._finish(record)
 
     def header_ok(self) -> None:
         record = self._current

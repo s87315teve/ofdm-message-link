@@ -319,6 +319,11 @@ class UdpSampleSink:
         }
 
 
+# What a quiet UDP source emits every 50 ms.  A preamble is found only once the samples
+# after it have come, for the long-range one up to about 9900; a radio's never stop.
+IDLE_CHUNK_SAMPLES = 12_288
+
+
 class UdpSampleSource:
     """Reassemble UDP bursts and present them as a free-running stream.
 
@@ -348,7 +353,7 @@ class UdpSampleSource:
         bind_host: str = "127.0.0.1",
         port: int = DEFAULT_TX_PORT,
         snr_db: float | None = None,
-        idle_chunk_samples: int = 4096,
+        idle_chunk_samples: int = IDLE_CHUNK_SAMPLES,
         queue_depth: int = 64,
         seed: int | None = None,
         receive_buffer_bytes: int = DEFAULT_RECEIVE_BUFFER_BYTES,
