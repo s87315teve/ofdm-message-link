@@ -11,6 +11,7 @@
 #include <Python.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -270,26 +271,47 @@ void encode_block(const Code& c, const uint8_t* block, int qm, int e, int rv, ui
     }
 }
 
+// Undoes the bit interleaving of e LLRs.  A constant Qm lets the compiler vectorize the usual orders.
+template <int Qm>
+void deinterleave(const float* llrs, int e, float* received) {
+    const int columns = e / Qm;
+    for (int j = 0; j < Qm; ++j) {
+        for (int i = 0; i < columns; ++i) received[j * columns + i] = llrs[i * Qm + j];
+    }
+}
+
+void deinterleave(const float* llrs, int qm, int e, float* received) {
+    switch (qm) {
+        case 2: return deinterleave<2>(llrs, e, received);
+        case 4: return deinterleave<4>(llrs, e, received);
+        case 6: return deinterleave<6>(llrs, e, received);
+        default: break;
+    }
+    const int columns = e / qm;
+    for (int i = 0; i < columns; ++i) {
+        for (int j = 0; j < qm; ++j) received[j * columns + i] = llrs[i * qm + j];
+    }
+}
+
 // e received LLRs -> the n soft values of a segment's circular buffer (0 = nothing received, and filler).
 void recover_segment(const Code& c, const float* llrs, int qm, int e, int rv, int8_t* soft) {
     Codec& codec = thread_codec();
     codec.received.resize(static_cast<size_t>(e));
     float* received = codec.received.data();
-    const int columns = e / qm;
-    for (int i = 0; i < columns; ++i) {
-        for (int j = 0; j < qm; ++j) received[j * columns + i] = llrs[i * qm + j];
-    }
+    deinterleave(llrs, qm, e, received);
     codec.sum.assign(static_cast<size_t>(c.n), 0.0F);
     float* sum = codec.sum.data();
     for_each_run(c, rv, e, [&](int position, int done, int length) {
-        for (int i = 0; i < length; ++i) sum[position + i] += received[done + i];
+        float* to = sum + position;
+        const float* from = received + done;
+        for (int i = 0; i < length; ++i) to[i] += from[i];
     });
     for (int i = 0; i < c.n; ++i) {
         float value = sum[i] * kStepsPerLlr;
+        value = value == value ? value : 0.0F;  // NaN carries no information
         value = value > kLlrLimit ? kLlrLimit : value;
         value = value < -kLlrLimit ? -kLlrLimit : value;
-        value = value == value ? value : 0.0F;  // NaN carries no information
-        soft[i] = static_cast<int8_t>(static_cast<int>(value + (value >= 0.0F ? 0.5F : -0.5F)));
+        soft[i] = static_cast<int8_t>(static_cast<int>(value + std::copysign(0.5F, value)));
     }
 }
 
