@@ -147,7 +147,7 @@ scripts/run_ota_video_demo.sh --enable-rf --transport pluto --auto-start \
 | `--overlay PATH` | app 的預設 | 傳給兩個 app 的設定 profile，可重複 |
 | `--auto-start` | 關 | 不等你選，直接用 `--tx-serial`／`--rx-serial` 指定的裝置啟動 |
 | `--duration SEC` | 不限 | 影片開始後 SEC 秒自動停止 |
-| `--mcs-index N` | 8 | v5 的 MCS（8–17）。SNR 夠時可改 10 或 12。TX 視窗的 MCS 選單也能現場切換 |
+| `--mcs-index N` | 8 | v5 的 MCS（8–17；開了新格式時還有 24–46，見 [7.12 節](07-reference.md#712-新空中格式wire-v6)）。SNR 夠時可改 10 或 12。TX 視窗的 MCS 選單也能現場切換 |
 | `--video-kbps N` | 750 | 影片 bitrate；MCS 10 以上可用 1300 |
 | `--tx-serial` / `--rx-serial` | 無 | 視窗中預選的裝置 |
 | `--tx-gain` / `--rx-gain` | 裝置最低值 / 15 | 預選的 gain（dB），執行中仍可在視窗裡調整。Pluto 的 TX 是 −89.75 到 0，見 [Gain 的定義](04-ota-hardware.md#gain-的定義) |
