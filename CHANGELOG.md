@@ -4,7 +4,7 @@
 
 ## main（v3.0.0 之後，還沒有 tag）
 
-**送出的東西沒變，但收端多認得一種新空中格式**（wire v6，MCS 24–46，[7.12 節](docs/07-reference.md#712-新空中格式wire-v6)）。預設不送；要送時兩端先都換成這一版。做過單元測試、錯誤率模擬與兩個 node 經 UDP 對接（`experiments/v6_link/`），還沒有空中測試。`node_app` 另外多了 IQ 錄製與 gain 紀錄的欄位。
+**送出的東西沒變，但收端多認得一種新空中格式**（wire v6，MCS 24–46，[7.12 節](docs/07-reference.md#712-新空中格式wire-v6)）。預設不送；要送時兩端先都換成這一版。做過單元測試、錯誤率模擬、兩個 node 經 UDP 對接（`experiments/v6_link/`），與一次桌上的空中測試（2026-12-26，兩台 B210 相距約 30 cm、雙向同時、各級固定 MCS）：MCS 24–42 的 burst 遺失都不到 1 %，沒有溢位或晚送；MCS 42、44、46 有一個不隨 SNR 下降的遺失底（44、46 約 1.6–3 %），原因還不知道。移動中還沒測。`node_app` 另外多了 IQ 錄製與 gain 紀錄的欄位。
 
 - 新格式的設定：`phy.v6.enabled_tx`（預設 `false`）、`phy.v6.midamble_symbols`、`phy.v6.fec.max_iterations`、`la.robust_mcs`；附加 profile `new_format_tx.yaml`。`set_mcs 12`／`set_mcs 33` 當場切換新舊。MCS 20–23 列在表裡，但需要的遠距開頭還沒做，選到會說明。
 - `--events`：新格式的 `burst` 行多 `fmt`、`pre`、`bid`、`try`、`orig_bid`、`blk_n`、`blk_ok`、`blk_comb`、`mid`、`sinr_db`；`start` 行多 `v6_fields`、`v6_tx`。舊格式的 `burst` 行不變。stats 的 `rx.decoder` 多 `bursts_v6`、`v6_blocks_ok`、`v6_blocks_failed`。
