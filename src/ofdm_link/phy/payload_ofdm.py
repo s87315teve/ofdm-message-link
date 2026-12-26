@@ -14,11 +14,14 @@ converts, and the caller applies it.
 for the noise measured on this payload.  Not clipped and not normalised per
 burst, so LLRs of different transmissions add up.
 
-**Noise.**  One variance per segment, a segment being the data between two
-midambles: noise that rises within a burst (this node's own transmission,
-Wi-Fi) weakens the LLRs of the segments it hits and no others.  It is the error
-of the pilots after equalization, so it holds what the channel estimate got
-wrong as well.
+**Noise.**  Every data symbol has its own variance, so noise that rises within a
+burst (this node's own transmission, Wi-Fi) weakens the LLRs it hits and few
+others.  It is the error of the pilots after equalization, and so holds what the
+channel estimate got wrong as well, averaged over the symbol and the 8 data
+symbols on either side.  The window counts data symbols only: it runs across
+midambles without using them.  At the ends of the payload it is cut, down to 9
+symbols, and not moved inwards.  Only a payload with fewer pilots than that in
+the window (up to 8 data symbols) fills up with the noise the opening measured.
 
 **DC.**  A receiver's DC offset is not removed here.  With a frequency offset
 corrected it is a tone between the null and carrier +-1.  30 dB below the signal
@@ -45,6 +48,7 @@ from .payload_layout import (
     PILOT_COLUMNS,
     PILOT_POLARITY,
     SYMBOL_SAMPLES,
+    KnownCells,
     PayloadError,
     PayloadLayout,
     data_positions,
@@ -52,15 +56,20 @@ from .payload_layout import (
     pilot_values,
 )
 
-__all__ = ["InitialChannel", "PayloadLayout", "PayloadReception", "demap", "demodulate", "modulate"]
+__all__ = [
+    "InitialChannel", "KnownCells", "PayloadLayout", "PayloadReception", "demap", "demodulate",
+    "modulate",
+]
 
 _MODULATION = {2: MCS.QPSK, 4: MCS.QAM16, 6: MCS.QAM64}
 _ACTIVE_BINS = ACTIVE_CARRIERS % FFT_SIZE
 _DATA_BINS = _ACTIVE_BINS[DATA_COLUMNS]
 _PILOT_BINS = _ACTIVE_BINS[PILOT_COLUMNS]
-# A segment with fewer pilots than this many carriers (16 symbols of pilots)
-# borrows the noise measured just before it to make up the difference.
-_MIN_NOISE_CARRIERS = 128
+# Data symbols on either side whose pilots measure a symbol's noise with its own.
+_NOISE_HALF_WINDOW = 8
+# With fewer pilots than this in the window the opening's noise makes up the difference.
+# The cut window at the end of a longer payload, 9 symbols, holds more.
+_MIN_NOISE_CARRIERS = 64
 # Noise floor relative to the signal: caps the SNR of a noiseless input at 60 dB.
 _MIN_NOISE = 1e-6
 
@@ -69,18 +78,24 @@ _MIN_NOISE = 1e-6
 class PayloadReception:
     """Soft bits of one payload, and how it was received.
 
-    ``sinr_data_db`` is the signal over everything that is not the expected
-    signal on the payload's known carriers (pilots and midambles): noise,
-    clipping, phase noise, interference, tracking error.  It is defined like the
-    reported preamble SNR (over the whole sample rate), so the two compare directly.
-    ``noise_variance`` has one value per segment.  ``assumed_speed_kmh`` is the
-    channel model used between the midambles, None without midambles.
+    ``known`` compares the payload's pilots and midambles with what was expected:
+    its error is noise, clipping, phase noise, interference and tracking error.
+    Add the header's before turning it into decibels; ``sinr_data_db`` is the
+    payload's alone.  ``noise_variance`` is what the LLRs of each data symbol were
+    scaled with.  ``assumed_speed_kmh`` is the channel model used between the
+    midambles, None without midambles.  ``symbols`` are the equalized data symbols
+    in the order of the bits, only when asked for.
     """
 
     llrs: NDArray[np.float32]
-    sinr_data_db: float
+    known: KnownCells
     noise_variance: NDArray[np.float64]
     assumed_speed_kmh: float | None
+    symbols: NDArray[np.complex64] | None = None
+
+    @property
+    def sinr_data_db(self) -> float:
+        return self.known.sinr_db
 
 
 def modulate(bits: ArrayLike, layout: PayloadLayout) -> NDArray[np.complex64]:
@@ -114,7 +129,11 @@ def modulate(bits: ArrayLike, layout: PayloadLayout) -> NDArray[np.complex64]:
 
 
 def demodulate(
-    samples: ArrayLike, channel: InitialChannel, layout: PayloadLayout
+    samples: ArrayLike,
+    channel: InitialChannel,
+    layout: PayloadLayout,
+    *,
+    with_symbols: bool = False,
 ) -> PayloadReception:
     """Soft bits of one payload.
 
@@ -123,6 +142,7 @@ def demodulate(
     opening's FFT windows were taken some samples early, these start as early.
     What is left of the frequency offset, and the sample clocks' drift, is
     tracked here; the drift has to stay inside the cyclic prefix.
+    ``with_symbols`` also returns the equalized symbols, for a constellation plot.
     """
 
     received = spectra(samples, layout)
@@ -131,28 +151,53 @@ def demodulate(
     pilots[midambles] = midamble()[PILOT_COLUMNS]
     tracked = track_channel(received, pilots, midambles, midamble(), channel)
     response = tracked.response
-    power = float(np.mean(np.abs(response) ** 2))
-    floor = _MIN_NOISE * power
-
-    # The pilots' error, segment by segment.
     rows = data_positions(layout)
-    error = received[:, PILOT_COLUMNS] - response[:, PILOT_COLUMNS] * pilots
-    error_energy = np.sum(np.abs(error[rows]) ** 2, axis=1, dtype=np.float64)
-    segment = np.searchsorted(midambles, rows)
-    count = layout.midamble_count + 1
-    energy = np.bincount(segment, error_energy, count)
-    freedom = np.bincount(segment, minlength=count) * tracked.pilot_freedom
-    before = np.concatenate(([channel.noise_variance], tracked.midamble_noise))
-    borrowed = np.clip(_MIN_NOISE_CARRIERS - freedom, 0.0, tracked.midamble_freedom)
-    noise = np.maximum((energy + borrowed * before) / (freedom + borrowed), floor)
+    expected = response[:, PILOT_COLUMNS] * pilots
+    error = np.abs(received[rows][:, PILOT_COLUMNS] - expected[rows]) ** 2
+    error = np.sum(error, axis=1, dtype=np.float64)
+    noise = _windowed_noise(error, tracked.pilot_freedom, channel.noise_variance)
+    noise = np.maximum(noise, _MIN_NOISE * float(np.mean(np.abs(response) ** 2)))
 
-    total = np.sum(energy) + tracked.midamble_freedom * np.sum(tracked.midamble_noise)
-    total_freedom = np.sum(freedom) + tracked.midamble_freedom * tracked.midamble_noise.size
-    sinr = power / max(total / total_freedom, floor) * ACTIVE_CARRIERS.size / FFT_SIZE
+    # Energies per known cell; the error by its degrees of freedom, then for all cells.
+    pilot_count, midamble_count = PILOT_COLUMNS.size, ACTIVE_CARRIERS.size
+    known = KnownCells(
+        signal=float(
+            np.sum(np.abs(expected[rows]) ** 2, dtype=np.float64)
+            + np.sum(np.abs(response[midambles]) ** 2, dtype=np.float64)
+        ),
+        error=float(
+            np.sum(error) * pilot_count / tracked.pilot_freedom
+            + np.sum(tracked.midamble_noise) * midamble_count
+        ),
+        count=pilot_count * rows.size + midamble_count * midambles.size,
+    )
 
     data = np.ix_(rows, DATA_COLUMNS)
-    llrs = demap(received[data], response[data], noise[segment], layout.bits_per_symbol)
-    return PayloadReception(llrs, float(10.0 * np.log10(sinr)), noise, tracked.assumed_speed_kmh)
+    cells, gain = received[data], response[data]
+    return PayloadReception(
+        llrs=demap(cells, gain, noise, layout.bits_per_symbol),
+        known=known,
+        noise_variance=noise,
+        assumed_speed_kmh=tracked.assumed_speed_kmh,
+        symbols=(cells / gain).reshape(-1) if with_symbols else None,
+    )
+
+
+def _windowed_noise(
+    error: NDArray[np.float64], freedom: float, opening_noise: float
+) -> NDArray[np.float64]:
+    """Noise variance at each data symbol from the pilots' error energy per data symbol.
+
+    ``freedom`` is how many pilots' worth of noise a symbol's error holds.
+    """
+
+    half = _NOISE_HALF_WINDOW
+    window = np.ones(2 * half + 1)
+    inside = slice(half, half + error.size)
+    energy = np.convolve(error, window)[inside]
+    carriers = freedom * np.convolve(np.ones(error.size), window)[inside]
+    borrowed = np.maximum(_MIN_NOISE_CARRIERS - carriers, 0.0)
+    return (energy + borrowed * opening_noise) / (carriers + borrowed)
 
 
 def spectra(samples: ArrayLike, layout: PayloadLayout) -> NDArray[np.complex64]:

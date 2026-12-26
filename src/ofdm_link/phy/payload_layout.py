@@ -13,6 +13,7 @@ on the code the bits come from.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -92,6 +93,27 @@ class PayloadLayout:
         """Bits the payload carries; the encoder has to fill them all."""
 
         return self.data_symbols * DATA_CARRIER_COUNT * self.bits_per_symbol
+
+
+@dataclass(frozen=True, slots=True)
+class KnownCells:
+    """Signal and error energy over the cells (one carrier of one symbol) whose symbol X is known.
+
+    ``signal`` is the sum of ``|H X|^2`` and ``error`` that of ``|Y - H X|^2``, raised to what it
+    would be if the cells had no part in estimating H.  Parts of a burst are joined by adding all
+    three fields; decibels come last.
+    """
+
+    signal: float
+    error: float
+    count: int
+
+    @property
+    def sinr_db(self) -> float:
+        """Defined like the reported preamble SNR, over the whole sample rate; at most 59 dB."""
+
+        ratio = self.signal / max(self.error, 1e-6 * self.signal)
+        return 10.0 * math.log10(ratio * ACTIVE_CARRIERS.size / FFT_SIZE)
 
 
 def data_positions(layout: PayloadLayout) -> NDArray[np.int64]:
