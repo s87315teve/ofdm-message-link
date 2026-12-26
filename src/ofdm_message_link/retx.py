@@ -30,9 +30,13 @@ Such bursts stay buffered and their timeout runs.
 A transmission nobody reports on counts as lost after a timeout.  It follows the time
 STATUS really take (:meth:`RetxSender._timeout_s`): a peer too busy to decode in time
 would otherwise get everything three times, and be busier still.  Once the timeout reaches
-``lifetime_s`` nothing would be sent again in time, and STATUS that go alone would only
-add to the peer's work: they are twice that apart then (``answers_late``), which still shows
-when the peer is quick again.
+``lifetime_s`` nothing would be sent again in time.  If then no STATUS at all was quick for a
+``lifetime_s``, the peer has a queue that never empties, and STATUS that go alone would only
+add to it: they are 2 ``lifetime_s`` apart then (``peer_busy_until``).  The timeout alone does
+not tell: it is as long when some STATUS are quick and some had to wait for a burst to ride
+on, because the *other* end holds its own back; two ends that each took that for a busy peer
+would keep each other there.  The verdict lapses a second after the last STATUS that bears it
+out, whatever comes or does not come then: it cannot outlast the traffic it was made from.
 
 Missing bursts alone do not call for a STATUS, only with reliable traffic in the last
 ``lifetime_s``.  A STATUS whose block failed looks like any other loss, so on a bad
@@ -84,6 +88,11 @@ UNANSWERED_BURSTS = 8
 UNANSWERED_REPORTS = 3
 """So many transmissions timed out, then so many reports from the peer, and no STATUS: it does
 not take part (or hears nothing).  Then a timeout repeats nothing, until a STATUS comes."""
+BUSY_S = 1.0
+"""For so long the peer is taken for busy.  A queue that is empty for a moment does not end it."""
+LONGEST_ANSWER_LIFETIMES = 1.5
+"""A STATUS that took longer counts as this long: a pause of the link is soon forgotten.  More
+than 1, so that the timeout for a peer always too slow comes out well above the lifetime."""
 SILENCE_LIFETIMES = 2
 """After this many ``lifetime_s`` without a burst the numbers may have gone round:
 nothing sent before is still repeated, and what its numbers stood for is forgotten."""
@@ -262,6 +271,9 @@ class RetxSender:
         self._sent_at: list[float | None] = [None] * BURST_ID_MODULUS
         self._named_at = -math.inf
         self._answer_s: tuple[float, float] | None = None
+        self._quick_at = -math.inf  # when the last STATUS came that was
+        self.peer_busy_until = -math.inf
+        """Till when STATUS of this node that go alone would only add to the peer's work."""
         self._airtimes: deque[tuple[float, float]] = deque()
         self._given_up: deque[GivenUp] = deque(maxlen=MAX_BUFFERED_BURSTS)
         self._counts: Counter[str] = Counter()
@@ -337,12 +349,6 @@ class RetxSender:
         if self._unanswered >= UNANSWERED_BURSTS:
             self._reports += 1
 
-    @property
-    def answers_late(self) -> bool:
-        """The timeout has reached ``lifetime_s``: nothing would be sent again in time."""
-
-        return self._timeout_s() >= self._settings.lifetime_s
-
     def next_retransmission(self, now: float, current: McsTableEntry) -> Retransmission | None:
         """What to send now ahead of new data, or None.  ``current``: the new data's format.
 
@@ -407,13 +413,19 @@ class RetxSender:
         if sent_at is None or sent_at <= self._named_at:
             return
         self._named_at = sent_at
-        took = now - sent_at
+        lifetime = self._settings.lifetime_s
+        took = min(now - sent_at, LONGEST_ANSWER_LIFETIMES * lifetime)
         if self._answer_s is None:
             self._answer_s = took, took / 2
         else:  # the smoothing of TCP (RFC 6298)
             mean, deviation = self._answer_s
             deviation += (abs(took - mean) - deviation) / 4
             self._answer_s = mean + (took - mean) / 8, deviation
+        shortest = self._settings.shortest_timeout_s(self.tx_lead_s, self.long_range)
+        if took <= max(shortest, lifetime / 2):
+            self._quick_at = now
+        if now > self._quick_at + lifetime and self._timeout_s() >= lifetime:
+            self.peer_busy_until = now + BUSY_S
 
     def _timeout_s(self, timeouts: int = 0) -> float:
         """For a transmission of blocks that timed out ``timeouts`` times before."""
@@ -583,13 +595,14 @@ class RetxReceiver:
     """The receive side: drops duplicates, restores the order, and says what is missing.
 
     ``long_range`` (this node's control bursts use the long-range opening) and
-    ``answers_late`` (:attr:`RetxSender.answers_late` of this node) may be changed at any
-    time; STATUS that go alone are then further apart.
+    ``peer_busy_until`` (:attr:`RetxSender.peer_busy_until` of this node) may be changed at
+    any time; STATUS that go alone are then further apart.
     """
 
     def __init__(self, settings: RetxSettings) -> None:
         self._settings = settings
-        self.long_range = self.answers_late = False
+        self.long_range = False
+        self.peer_busy_until = -math.inf
         self._latest: int | None = None
         self._heard_at = -math.inf
         # The number before the first one known, and when that one came.
@@ -659,12 +672,10 @@ class RetxReceiver:
             self._reliable_at = now
         if not burst.status_only:
             wanted = now <= self._reliable_at + self._settings.lifetime_s
-            if wanted and any(record.reports == 0 for record in self._open.values()):
+            if reliable or (
+                wanted and any(record.reports == 0 for record in self._open.values())
+            ):
                 self._want_status(now + STATUS_WAIT_S)
-            if reliable:
-                self._want_status(
-                    max(now + STATUS_WAIT_S, self._last_status_at + self._status_interval_s())
-                )
         handed_up += self._in_order(packets, now)
         return tuple(handed_up) + self.release(now)
 
@@ -718,7 +729,7 @@ class RetxReceiver:
 
         if self._due_at is None:
             return None
-        return max(self._due_at, self._last_status_at + self._status_interval_s())
+        return max(self._due_at, self._next_status_at())
 
     def on_status_sent(self, status: Status, now: float) -> None:
         """``status`` went out.  What it lists goes into the next ones too, against its loss."""
@@ -730,7 +741,7 @@ class RetxReceiver:
             if entry.burst_id in self._open:
                 self._open[entry.burst_id].reports += 1
         if any(record.reports < STATUS_REPEATS for record in self._open.values()):
-            self._want_status(now + self._status_interval_s())
+            self._want_status(now)  # but not before the interval is over
 
     def wake_at(self) -> float | None:
         """When :meth:`release` or a STATUS is due next, if nothing arrives before."""
@@ -858,10 +869,12 @@ class RetxReceiver:
 
     # -- STATUS
 
-    def _status_interval_s(self) -> float:
-        if self.answers_late:
-            return 2 * self._settings.lifetime_s
-        return STATUS_INTERVAL_LONG_S if self.long_range else STATUS_INTERVAL_S
+    def _next_status_at(self) -> float:
+        """The earliest time for another STATUS that goes alone."""
+
+        last = self._last_status_at
+        usual = last + (STATUS_INTERVAL_LONG_S if self.long_range else STATUS_INTERVAL_S)
+        return max(usual, min(last + 2 * self._settings.lifetime_s, self.peer_busy_until))
 
     def _want_status(self, at: float) -> None:
         self._due_at = at if self._due_at is None else min(self._due_at, at)

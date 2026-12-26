@@ -136,7 +136,7 @@ class RetxNode:
     def on_status(self, status: Status, now: float) -> None:
         with self._lock:
             self._sender.on_status(status, now)
-            self._receiver.answers_late = self._sender.answers_late
+            self._receiver.peer_busy_until = self._sender.peer_busy_until
         self.wake()
 
     def on_report(self) -> None:

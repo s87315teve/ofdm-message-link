@@ -175,20 +175,50 @@ def test_the_timeout_follows_what_a_status_takes() -> None:
     assert _repeated_at(sender, 400, now) == [70]
 
 
-def test_status_that_come_too_late_are_told_apart() -> None:
+def test_a_busy_peer_is_told_by_status_that_all_come_late() -> None:
     sender = _sender()
     now = _answered(sender, 0, 0.0, 0.120)
-    assert not sender.answers_late
+    assert sender.peer_busy_until < now  # slow, but in time to send again
     now = _answered(sender, 30, now, 0.250)
-    assert sender.answers_late
+    assert sender.peer_busy_until == pytest.approx(now + 1.0)  # and no longer without news
     assert sender.snapshot()["timeout_ms"] == 200.0
+    until = sender.peer_busy_until
     _answered(sender, 60, now, 0.045)
-    assert not sender.answers_late
+    assert sender.peer_busy_until == until  # quick ones do not prolong it
 
 
-def test_too_late_a_status_goes_alone_once_in_two_lifetimes() -> None:
+def test_a_busy_peer_need_not_be_too_late_every_time() -> None:
+    sender = _sender()
+    now = 0.0
+    for step in range(60):
+        sender.on_sent(step, now)
+        now += 0.150 if step % 5 else 0.300
+        sender.on_status(Status(step), now)
+        assert step < 5 or sender.peer_busy_until > now
+
+
+def test_a_peer_that_is_quick_now_and_then_is_not_busy() -> None:
+    sender = _sender()
+    for step in range(0, 40, 2):
+        for number, at, took in ((step, step, 0.050), (step + 1, step + 0.03, 0.170)):
+            sender.on_sent(number, at)
+            sender.on_status(Status(number), at + took)
+            assert sender.peer_busy_until < step
+    assert sender.snapshot()["timeout_ms"] == 200.0
+
+
+def test_a_pause_is_soon_forgotten() -> None:
+    sender = _sender()
+    now = _answered(sender, 0, 0.0, 0.045)
+    now = _answered(sender, 30, now, 1.0, count=2)
+    assert sender.snapshot()["timeout_ms"] == 200.0
+    now = _answered(sender, 32, now, 0.045, count=10)
+    assert sender.snapshot()["timeout_ms"] < 200.0
+
+
+def test_with_a_busy_peer_a_status_goes_alone_once_in_two_lifetimes() -> None:
     receiver = RetxReceiver(RetxSettings())
-    receiver.answers_late = True
+    receiver.peer_busy_until = 5.0
     _take(receiver, 0.0, 0, _good(0))
     assert receiver.status_due_at() == pytest.approx(0.002)  # after a pause: at once
     receiver.on_status_sent(receiver.pending_status(0.002), 0.002)
@@ -196,8 +226,11 @@ def test_too_late_a_status_goes_alone_once_in_two_lifetimes() -> None:
     assert receiver.status_due_at() == pytest.approx(0.402)
     assert receiver.pending_status(0.011).latest_burst_id == 1  # it may ride at any time
     receiver.on_status_sent(receiver.pending_status(0.011), 0.011)
-    receiver.answers_late = False
     _take(receiver, 0.020, 2, _good(2))
+    assert receiver.status_due_at() == pytest.approx(0.411)
+    receiver.peer_busy_until = 0.300  # what waits does not wait longer than that
+    assert receiver.status_due_at() == pytest.approx(0.300)
+    receiver.peer_busy_until = 0.0
     assert receiver.status_due_at() == pytest.approx(0.022)
 
 
@@ -588,7 +621,7 @@ DECODE_S = 0.005
 class _OnAir:
     """One burst on its way: what each block holds, and the STATUS riding in the last one."""
 
-    burst_id: int
+    burst_id: int | None  # None: in the old format, which has no number
     blocks: tuple[tuple[tuple[int, int], ...], ...]  # packets (life, sequence) by block
     original: int | None = None
     numbers: tuple[int, ...] = ()
@@ -598,7 +631,9 @@ class _OnAir:
 
 @dataclass
 class _End:
-    """A node.  Its radio sends one burst at a time: a STATUS alone, blocks again, or new data."""
+    """A node.  Its radio sends one burst at a time: a STATUS alone, blocks again, new data, or
+    a link report, which a STATUS that waits rides on.  Reports are at least 0.1 s apart, as in
+    ``LinkController``, and 0.2 s without data from the peer."""
 
     life: int = 0
     sender: RetxSender = field(default_factory=_sender)
@@ -613,6 +648,9 @@ class _End:
     arrived: dict = field(default_factory=dict)  # packet -> when
     handed_up: list = field(default_factory=list)  # packets
     status_alone: list = field(default_factory=list)  # when
+    old_control: bool = False  # control bursts in the old format
+    reported_at: float = 0.0
+    heard_data: bool = False
 
     def offer(self) -> None:
         self.queue.append((self.life, self.sequence))
@@ -631,9 +669,7 @@ class _End:
         burst_id = self.burst_id % BURST_ID_MODULUS
         due = self.receiver.status_due_at()
         if due is not None and due <= now and not self.queue:  # else it rides on the data
-            burst = _OnAir(burst_id, ((),), status=self._status(now), status_only=True)
-            airtime = _airtime(SLOW, 60, 1)
-            self.sender.on_sent(burst_id, now)
+            burst, airtime = self._control(burst_id, now, status_only=True)
             self.status_alone.append(now)
         elif (again := self.sender.next_retransmission(now, FAST)) is not None:
             assert again.attempt <= 2
@@ -653,13 +689,25 @@ class _End:
             self.sender.on_sent(burst_id, now, first)
             self.first_sent[burst_id] = now
             self.offered.update((packet, now) for block in blocks for packet in block)
+        elif now >= self.reported_at + (0.101 if self.heard_data else 0.2):
+            burst, airtime = self._control(burst_id, now, status_only=False)
+            self.reported_at, self.heard_data = now, False
         else:
             return None
-        self.burst_id += 1
+        self.burst_id += burst.burst_id is not None
         self.busy_until = now + airtime
         return burst, airtime
 
+    def _control(self, burst_id: int, now: float, *, status_only: bool) -> tuple[_OnAir, float]:
+        if self.old_control:
+            burst_id = None
+        else:
+            self.sender.on_sent(burst_id, now)
+        burst = _OnAir(burst_id, ((),), status=self._status(now), status_only=status_only)
+        return burst, _airtime(SLOW, 60, 1)
+
     def take(self, burst: _OnAir, failed: set[int], now: float) -> None:
+        self.heard_data = self.heard_data or (burst.original is None and any(burst.blocks))
         outcomes = []
         for index, packets in enumerate(burst.blocks):
             if index in failed:
@@ -671,6 +719,9 @@ class _End:
             outcomes.append(BlockOutcome(True, True, held))
         if burst.status is not None and len(burst.blocks) - 1 not in failed:
             self.sender.on_status(decode_status_lcp(decode_lcp(burst.status)), now)
+            self.receiver.peer_busy_until = self.sender.peer_busy_until  # only now: RetxNode
+        if burst.burst_id is None:
+            return
         self._hand_up(
             self.receiver.on_burst(
                 ReceivedBurst(
@@ -683,7 +734,6 @@ class _End:
         )
 
     def tick(self, now: float) -> None:
-        self.receiver.answers_late = self.sender.answers_late  # as RetxNode does
         self._hand_up(self.receiver.release(now), now)
         kept, known = self.sender.snapshot(), self.receiver.snapshot()
         assert kept["buffered_bursts"] <= MAX_BUFFERED_BURSTS
@@ -700,20 +750,25 @@ class _End:
 class _Link:
     """Two ends; ``loss(rng, now, sender index, burst)`` gives the failed blocks, None: no burst."""
 
-    def __init__(self, loss, *, seed: int = 1) -> None:
-        self.ends = [_End(), _End()]
+    def __init__(self, loss, *, seed: int = 1, old_control: bool = False) -> None:
+        self.ends = [_End(old_control=old_control), _End(old_control=old_control)]
         self.loss = loss
         self.rng = random.Random(seed)
         self.on_air: list[deque] = [deque(), deque()]  # by receiving end
         self.down: set[int] = set()  # ends that neither hear nor send
         self.takes_s = [0.0, 0.0]  # what one burst costs a receiver; 64 can wait
         self.free_at = [0.0, 0.0]
+        self.pause = (0.0, 0.0)  # what would arrive between these arrives at the second
         self.now = 0.0
         self.step = 0
 
-    def run(self, seconds: float, *, offer_every: int | None = 4) -> None:
-        """``offer_every``: ticks from one new packet to the next, at both ends."""
+    def run(self, seconds: float, *, offer_every: int | None = 4, offers=None) -> None:
+        """``offer_every``: ticks from one new packet to the next, at both ends.
+        ``offers(index, step)`` instead: whether this end has a new packet in this tick."""
 
+        if offers is None:
+            def offers(index, step):
+                return offer_every is not None and step % offer_every == 0
         for _ in range(round(seconds / TICK_S)):
             self.step += 1
             self.now = now = self.step * TICK_S
@@ -731,7 +786,7 @@ class _Link:
                 while len(arriving) > 64 and arriving[64][0] <= now:
                     del arriving[64]
                 end.tick(now)
-                if offer_every is not None and self.step % offer_every == 0:
+                if offers(index, self.step):
                     end.offer()
                 sent = end.next_burst(now)
                 if sent is not None:
@@ -739,6 +794,8 @@ class _Link:
                     failed = self.loss(self.rng, now, index, burst)
                     if failed is not None:
                         at = now + LEAD_S + airtime + DECODE_S
+                        if self.pause[0] <= at < self.pause[1]:
+                            at = self.pause[1]
                         self.on_air[1 - index].append((at, burst, failed))
 
     def lost_share(self, index: int, *, sent_from: float = 0.0) -> float:
@@ -859,12 +916,80 @@ def test_a_receiver_too_slow_is_not_given_more_to_do() -> None:
     end = link.ends[0]
     assert sum(at > slow - 2.0 for at, _ in end.resent) < 10  # of 500 bursts
     assert sum(at > slow - 2.0 for at in end.status_alone) <= 10
-    assert end.sender.answers_late
+    assert end.sender.peer_busy_until > slow
     link.takes_s[1] = 0.0
     link.run(2.0)
-    assert not end.sender.answers_late
+    assert end.sender.peer_busy_until < link.now
+    assert end.sender.snapshot()["timeout_ms"] == 70.0
     link.finish()
     assert link.lost_share(0, sent_from=slow + 0.2) == 0.0
+
+
+@pytest.mark.parametrize("old_control", [False, True])
+@pytest.mark.parametrize("every", [5, 12])
+def test_after_a_pause_one_way_traffic_goes_out_once(every, old_control) -> None:
+    """The other end took this one for busy, and gets no STATUS any more that says otherwise."""
+
+    link = _Link(_no_loss, old_control=old_control)
+    link.run(2.0, offer_every=every)
+    link.pause = (link.now, link.now + 1.0)
+    link.run(0.3, offer_every=every)
+    link.run(6.0, offers=lambda index, step: index == 0 and step % every == 0)
+    one, two = link.ends
+    assert link.pause[1] < two.receiver.peer_busy_until < link.pause[1] + 1.5
+    late = [at for at, _ in one.resent if at > two.receiver.peer_busy_until + 0.1]
+    assert late == []
+    assert one.sender.snapshot()["timeout_ms"] < 80.0
+    link.finish()
+
+
+def _back_and_forth(index: int, step: int) -> bool:
+    """Once a second two packets 30 ms apart one way, then two the other way."""
+
+    return step % 1000 in ((100, 130) if index == 0 else (150, 180))
+
+
+@pytest.mark.parametrize("old_control", [False, True])
+@pytest.mark.parametrize("paused", [False, True])
+def test_a_few_packets_back_and_forth_keep_their_timeout(paused, old_control) -> None:
+    link = _Link(_no_loss, old_control=old_control)
+    link.run(3.0, offers=_back_and_forth)
+    if paused:
+        link.pause = (link.now, link.now + 1.0)
+        link.run(1.06, offers=_back_and_forth)
+        if old_control:  # else a report soon says that a newer burst came at once
+            assert all(end.sender.snapshot()["timeout_ms"] == 200.0 for end in link.ends)
+        link.run(5.0, offers=_back_and_forth)
+    before = link.now
+    for _ in range(100):
+        link.run(0.1, offers=_back_and_forth)
+        for end in link.ends:
+            assert end.sender.peer_busy_until < link.now
+            assert end.sender.snapshot()["timeout_ms"] < 180.0
+    assert all(end.sender.snapshot()["timeout_ms"] == 70.0 for end in link.ends)
+    assert not [at for end in link.ends for at, _ in end.resent if at > before]
+    link.finish()
+
+
+@pytest.mark.parametrize("old_control", [False, True])
+def test_a_receiver_too_slow_gets_few_status_where_none_can_ride(old_control) -> None:
+    link = _Link(_no_loss, old_control=old_control)
+
+    def offers(index, step):  # 100 packets a second each way, 5 ms apart
+        return step % 10 == 5 * index
+
+    link.run(1.0, offers=offers)
+    alone = link.ends[0].status_alone
+    assert len(alone) > 40
+    link.takes_s[1] = 0.012
+    link.run(2.0, offers=offers)
+    seen = len(alone)
+    link.run(4.0, offers=offers)
+    assert len(alone) - seen <= 11  # one in 0.4 s, however long it lasts
+    link.takes_s[1] = 0.0
+    link.run(2.0, offers=offers)
+    assert len(alone) - seen > 50
+    link.finish()
 
 
 def test_after_a_second_of_silence_new_data_flows_at_once() -> None:

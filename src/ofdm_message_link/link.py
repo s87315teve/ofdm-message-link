@@ -1674,6 +1674,7 @@ class MessageReceiver:
         to pass its own CRC first: a short one has only 16 bits of it.
         """
 
+        self._reliable_seen = []
         seed = getattr(burst, "scrambler_seed", None)
         own = self._own_seed_range
         if own is not None and seed is not None and own[0] <= seed <= own[1]:
@@ -1713,7 +1714,6 @@ class MessageReceiver:
         )
         delivered: list[ReceivedMessage] = []
         outcomes: list[BlockOutcome] = []
-        self._reliable_seen = []
         only_status = not again
         good = bad = 0
         first_sequence: int | None = None

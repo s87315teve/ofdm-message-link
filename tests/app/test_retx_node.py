@@ -436,6 +436,27 @@ def test_runs_of_sequences() -> None:
     assert sequence_runs([65535, 0, 1]) == [[65535, 3]]
 
 
+def test_the_nodes_own_burst_brings_no_packets_of_the_one_before(v6) -> None:
+    """On the bench a node hears itself; over UDP it does not."""
+
+    peer = MessageTransmitter(v6, mcs_entry=mcs_entry(33), seed_range=SEEDS[2])
+    own = MessageTransmitter(v6, mcs_entry=mcs_entry(33), seed_range=SEEDS[1])
+    receiver = MessageReceiver(
+        v6, retx=RetxNode(SETTINGS, own, node_id=1, peer_id=2), own_seed_range=SEEDS[1])
+    recorder = BurstEventRecorder(v6.sample_rate)
+    receiver.enable_burst_events(recorder)
+    try:
+        _feed(receiver,
+              peer.encode_datagrams(_pieces(peer, b"a" * 200, b"b" * 200), reliable={0, 1}),
+              own.encode_datagrams(_pieces(own, b"c" * 200), reliable={0}))
+        receiver.flush(20.0)
+    finally:
+        receiver.close()
+    events = [event for event in recorder.drain()[0] if event.kind is not None]
+    assert [(event.kind, event.v6.get("rel")) for event in events] == [
+        ("data", [[0, 2]]), ("own", None)]
+
+
 # -- a late burst (retx.py) -------------------------------------------------
 
 
@@ -682,15 +703,29 @@ def test_every_burst_is_reported_whatever_it_carries(pair, control_mode) -> None
                 assert all(any(unpack_block(b).reliable) for b in burst.carried.blocks.values())
 
 
-def test_a_node_whose_answers_come_late_sends_few_status(v6) -> None:
+def test_a_node_whose_answers_come_late_sends_few_status_for_a_second(v6) -> None:
+    """The verdict lapses by itself: nothing may come any more that takes it back."""
+
     node = _Node(1, v6)
-    for step in range(40):
+    for step in range(10):
         burst = node.transmitter.encode_datagrams(
             _pieces(node.transmitter, b"x"), reliable={0})
         node.retx.on_sent(burst, 0.3 * step)
         node.retx.on_status(retx.Status(burst.burst_id), 0.3 * step + 0.3)
-    assert node.retx._receiver.answers_late
     assert node.retx.snapshot()["tx"]["timeout_ms"] == 200.0
+
+    def status_goes_after(now: float, number: int) -> float:
+        node.retx.on_burst(_received(number, number), now)
+        wait = node.retx.wait_s(now, mcs_entry(33))
+        burst = node.transmitter.encode_datagrams(
+            (), control_payloads=(), status=node.retx.status(now + wait, control_only=True))
+        node.retx.on_sent(burst, now + wait)
+        return wait
+
+    waits = [status_goes_after(at, number) for number, at in enumerate(
+        (3.01, 3.02, 3.43, 4.05, 4.07, 4.09))]
+    # At once after a pause; then 0.4 s after the one before; from 4.0 s on as usual.
+    assert waits == pytest.approx([0.002, 0.392, 0.382, 0.002, 0.002, 0.002], abs=1e-3)
     node.receiver.close()
 
 
