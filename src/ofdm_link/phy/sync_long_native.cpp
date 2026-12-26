@@ -6,9 +6,9 @@
 // 512-point FFTs that each give 449 offsets, four of them at a time in the
 // four lanes of a 16-byte vector.  Stage 2 (the 13 correlations, signs
 // removed, on a 51-point frequency grid) runs only where stage 1 passed, which
-// is a handful of offsets per second in noise.  A tone at an unlucky frequency
-// passes stage 1 at every offset, so stage 2 is held to the strongest 32 of
-// any 512 offsets and the cost has a ceiling.
+// is a handful of offsets per second in noise.  A tone at the worst frequency
+// comes within 0.1 dB of its threshold at every offset, so stage 2 is held to the
+// strongest 32 of any 512 offsets and the cost has a ceiling.
 //
 // The vectors are GCC / Clang vector extensions, which the compiler turns into
 // SSE2 on x86-64 and NEON on aarch64: no ISA flag and no intrinsics.  The

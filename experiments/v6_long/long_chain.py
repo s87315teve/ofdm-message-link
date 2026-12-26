@@ -5,7 +5,7 @@
     long_chain.py run CASE --out DIR [--seconds 55]  one case, one process -> DIR/CASE.json
     long_chain.py report DIR                         table, and gate L-A 1, 2 and 4
 
-    long_chain.py list | xargs -P 8 -I{} python long_chain.py run {} --out DIR
+    ../v6_link/batch.py ../v6_long/long_chain.py --out DIR --jobs 4   all cases; stop and go on at any time
 
 A case is CONDITION-MCS-BYTES: one block of BYTES in a burst, through the program's own long detector,
 header and payload receiver.  MCS 24 goes through StreamingBurstDecoder and is there to compare with.
@@ -32,6 +32,7 @@ _HERE = Path(__file__).resolve()
 sys.path[:0] = [str(_HERE.parents[2] / "src"), str(_HERE.parents[1] / "v6_link")]
 
 import numpy as np  # noqa: E402
+from batch import write_result  # noqa: E402
 from burst_loss import GAP, through_channel  # noqa: E402
 
 from ofdm_link.phy.burst import BurstConfig, BurstDecodeError  # noqa: E402
@@ -128,8 +129,7 @@ def run(case: str, out: Path, seconds: float) -> None:
     result = {"case": case, "condition": condition, "mcs": entry.index, "bytes": size, "seed": SEED,
               "burst_ms": round(sent.size / 1e4, 3), "points": points,
               "seconds": round(time.monotonic() - started, 1)}
-    out.mkdir(parents=True, exist_ok=True)
-    (out / f"{case}.json").write_text(json.dumps(result, indent=1) + "\n")
+    write_result(out, case, result)
     print(json.dumps({"case": case, "seconds": result["seconds"], "loss": [
         [p["snr_db"], p["bursts"], round(loss(p), 4)] for p in points if p["bursts"]]}))
 

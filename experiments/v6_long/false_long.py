@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """What is no long preamble, through the long detector and header; and long bursts through the short one.
 
-    false_long.py list [--iq DIR]                    all parts, one per line
-    false_long.py run KIND PART --out DIR [--iq DIR]  one part, one process -> DIR/KIND-PART.json
-    false_long.py report DIR                         sums, and gate L-A 3
+    false_long.py list [--iq DIR]                     all cases, KIND-PART, one per line
+    false_long.py run KIND-PART --out DIR [--iq DIR]  one case, one process -> DIR/KIND-PART.json
+    false_long.py report DIR                          sums, and gate L-A 3
 
-    false_long.py list --iq DIR | xargs -P 8 -L 1 python false_long.py run --out OUT --iq DIR
+    ../v6_link/batch.py ../v6_long/false_long.py --out OUT --jobs 4 \\
+        --only $(python false_long.py list --iq DIR) -- --iq DIR
 
 KIND   a part is
 noise  60 s of white noise at 10 MS/s
 tone   60 s of noise with a tone or DC, 0 to 30 dB above it, another every 26 ms
 iq     recording number PART of --iq (iq_*.iq16 of node_app's iq_start), from end to end
-short  55 s of computing: v5 and v6 bursts with the short opening, 0 to 35 dB, still and at 20 km/h
-long   55 s of computing: MCS 20-23 bursts into StreamingBurstDecoder, which has only the short detector
+short  200 s of computing, about 35 s of signal: v5 and v6 bursts with the short opening, 0 to 35 dB, still and at 20 km/h
+long   200 s of computing, about 37 s of signal: MCS 20-23 bursts into StreamingBurstDecoder, which has only the short detector
 
 "accepted" means a header whose CRC, MCS and other fields all pass: a burst the receiver would wait for.
 "margin" is how far the best metric that was refused stays under the threshold.
@@ -35,6 +36,7 @@ _HERE = Path(__file__).resolve()
 sys.path[:0] = [str(_HERE.parents[2] / "src"), str(_HERE.parents[1] / "v6_link")]
 
 import numpy as np  # noqa: E402
+from batch import write_result  # noqa: E402
 from burst_loss import through_channel  # noqa: E402
 
 from ofdm_link.phy.burst import BurstConfig, BurstDecodeError  # noqa: E402
@@ -185,8 +187,7 @@ def run(kind: str, part: int, out: Path, folder: Path | None, wall_seconds: floa
     else:
         result |= tally.result()
     result |= {"bursts": count, "seconds": round(time.monotonic() - started, 1)}
-    out.mkdir(parents=True, exist_ok=True)
-    (out / f"{kind}-{part}.json").write_text(json.dumps(result, indent=1) + "\n")
+    write_result(out, f"{kind}-{part}", result)
     print(json.dumps(result))
 
 
@@ -202,8 +203,8 @@ def report(folder: Path) -> None:
                  for key in ("signal_seconds", "first_stage", "candidates", "crc_ok", "accepted", "bursts")}
         highest = max(row.get("highest_refused", 0.0) for row in rows)
         margin = f"{10 * math.log10(threshold / highest):.1f}" if highest else "-"
-        amount = f"{total['bursts']} bursts" if total["bursts"] else f"{total['signal_seconds']:.0f} s"
-        enough = total["bursts"] > 0 or total["signal_seconds"] >= SIGNAL_SECONDS
+        amount = f"{total['signal_seconds']:.0f} s" + (f", {total['bursts']} bursts" if total["bursts"] else "")
+        enough = total["signal_seconds"] >= SIGNAL_SECONDS
         passed = "pass" if enough and not total["accepted"] else "FAIL"
         print(f"| {kind} | {amount} | {total['first_stage'] / total['signal_seconds']:.0f} "
               f"| {total['candidates']} | {total['crc_ok']} | {total['accepted']} | {margin} | {passed} |")
@@ -215,19 +216,19 @@ def main() -> None:
     names = commands.add_parser("list")
     names.add_argument("--iq", type=Path)
     one = commands.add_parser("run")
-    one.add_argument("kind", choices=KINDS)
-    one.add_argument("part", type=int)
+    one.add_argument("case", metavar="KIND-PART")
     one.add_argument("--out", type=Path, required=True)
     one.add_argument("--iq", type=Path)
-    one.add_argument("--wall-seconds", type=float, default=55.0, help="for short and long")
+    one.add_argument("--wall-seconds", type=float, default=200.0, help="for short and long")
     table = commands.add_parser("report")
     table.add_argument("folder", type=Path)
     args = parser.parse_args()
     if args.command == "list":
         parts = PARTS | {"iq": len(recordings(args.iq))}
-        print("\n".join(f"{kind} {part}" for kind in KINDS for part in range(parts[kind])))
+        print("\n".join(f"{kind}-{part}" for kind in KINDS for part in range(parts[kind])))
     elif args.command == "run":
-        run(args.kind, args.part, args.out, args.iq, args.wall_seconds)
+        kind, part = args.case.split("-")
+        run(kind, int(part), args.out, args.iq, args.wall_seconds)
     else:
         report(args.folder)
 

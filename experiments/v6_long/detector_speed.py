@@ -5,7 +5,7 @@
 
 noise    white noise, the usual state
 traffic  1500 short v5 bursts a second at 20 dB: each preamble passes stage 1 at many offsets
-tone     the most expensive of 200 tones 30 dB above the noise: stage 2 runs at its ceiling
+ceiling  every offset passes stage 1 (its threshold set to 0), so stage 2 runs as often as it ever can
 long     MCS 20 bursts back to back
 
 "thread" is the noise through LongSyncWorker: what the owner of the stream spends on handing over the
@@ -32,7 +32,7 @@ from ofdm_link.phy import native_backend  # noqa: E402
 from ofdm_link.phy.burst_v5 import encode_burst_v5  # noqa: E402
 from ofdm_link.phy.burst_v6 import encode_burst_v6  # noqa: E402
 from ofdm_link.phy.mcs_table import mcs_entry  # noqa: E402
-from ofdm_link.phy.sync_long import LongSync, LongSyncConfig, LongSyncWorker, scan  # noqa: E402
+from ofdm_link.phy.sync_long import LongSync, LongSyncConfig, LongSyncWorker  # noqa: E402
 
 FS = 10_000_000
 CHUNK = 8192  # one receive feed
@@ -45,8 +45,8 @@ def repeated(burst: np.ndarray, period: int, size: int, noise: np.ndarray) -> np
     return np.resize(one, size) + noise
 
 
-def cores(signal: np.ndarray) -> dict:
-    sync = LongSync()
+def cores(signal: np.ndarray, config: LongSyncConfig | None = None) -> dict:
+    sync = LongSync(config)
     started = time.process_time()
     found = 0
     for at in range(0, signal.size, CHUNK):
@@ -84,22 +84,17 @@ def main() -> None:
     long = encode_burst_v6([rng.bytes(943)], mcs_entry(20), scrambler_seed=1, burst_id=0).samples
     level = 0.02 * np.sqrt(2.0)
 
-    def tone(frequency: float, count: int) -> np.ndarray:
-        phase = 2j * np.pi * frequency * np.arange(count)
-        return noise[:count] + (level * 10**1.5 * np.exp(phase)).astype(np.complex64)
-
-    worst = max(np.linspace(-0.4, 0.4, 200),
-                key=lambda f: scan(tone(f, 9043), LongSyncConfig()).first_stage)
     result = {
         "machine": platform.machine(), "host_cpus": os.cpu_count(),
+        "bound_to_cpus": sorted(os.sched_getaffinity(0)), "load_average": os.getloadavg(),
         "backend": native_backend.describe()["sync_long"],
         "noise": cores(noise),
         "traffic": cores(repeated(10 * level * short, FS // 1500, size, noise)),
-        "tone": {"cycles_per_sample": round(float(worst), 4), **cores(tone(worst, size))},
+        "ceiling": cores(noise, LongSyncConfig(first_threshold=0.0)),
         "long": cores(repeated(10 * level * long, long.size + 80, size, noise)),
         "thread": threaded(noise),
     }
-    worst_cores = max(result[name]["cores"] for name in ("noise", "traffic", "tone", "long"))
+    worst_cores = max(result[name]["cores"] for name in ("noise", "traffic", "ceiling", "long"))
     result["gate_L-A_5"] = "pass" if worst_cores <= LIMIT else "FAIL"
     text = json.dumps(result, indent=1)
     if args.out is not None:
