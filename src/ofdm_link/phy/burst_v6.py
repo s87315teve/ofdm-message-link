@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 import numpy as np
@@ -27,15 +27,18 @@ from .header_v5 import V5HeaderDecodeError
 from .header_v6 import BURST_ID_MODULUS, V6Header
 from .label_order import mapper_to_nr, nr_to_mapper
 from .mcs_table import V6_WIRE_VERSION, McsTableEntry, McsTableError, mcs_entry, v6_entries
-from .opening import OpeningReception, opening_for
-from .payload_layout import KnownCells
-from .payload_ofdm import demodulate, modulate
+from .opening import SHORT_OPENING, OpeningReception, opening_for
+from .payload_layout import KnownCells, PayloadLayout
+from .payload_ofdm import PayloadReception, demodulate, modulate
 from .scrambler import descramble_llrs, scramble_bits
 from .sync_v5 import V5Acquisition, correct_v5_cfo
 
 # What a burst keeps for the constellation.  It goes from a decode worker to the receive
 # loop, and the window draws 512 of a burst's symbols anyway.
 _SHOWN_SYMBOLS = 512
+# A burst is received again when the frequency offset its preamble got wrong makes more
+# than this share of its error.  With noise alone it makes 0.5 %, at any SNR.
+_CFO_SHARE = 0.05
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,14 +190,13 @@ def decode_v6_payload(
             f"truncated payload: need {end} samples, received {values.size}",
             required_sample_count=end,
         )
-    # Windows as early as the opening's, in the opening's phase reference.
-    backoff = settings.v5.fft_backoff_samples
-    samples = correct_v5_cfo(
-        values[start - backoff : end - backoff], start=start - backoff, acquisition=acquisition
-    )
     received = values[acquisition.stf_start : end]
     try:
-        payload = demodulate(samples, opening.channel, plan.layout, with_symbols=True)
+        payload = _receive_payload(values, acquisition, settings, opening, plan.layout)
+        if payload.cfo_share > _CFO_SHARE:
+            acquisition, opening, payload = _receive_again(
+                values, acquisition, settings, opening, payload, plan.layout
+            )
         llrs = descramble_llrs(
             mapper_to_nr(payload.llrs, plan.layout.bits_per_symbol), header.scrambler_seed
         )
@@ -221,6 +223,50 @@ def decode_v6_payload(
         ),
         payload_symbols=_shown(payload.symbols),
     )
+
+
+def _receive_payload(
+    values: NDArray[np.complex64],
+    acquisition: V5Acquisition,
+    settings: BurstConfig,
+    opening: OpeningReception,
+    layout: PayloadLayout,
+) -> PayloadReception:
+    # Windows as early as the opening's, in the opening's phase reference.
+    start = opening.payload_start - settings.v5.fft_backoff_samples
+    samples = correct_v5_cfo(
+        values[start : start + layout.sample_count], start=start, acquisition=acquisition
+    )
+    return demodulate(samples, opening.channel, layout, with_symbols=True)
+
+
+def _receive_again(
+    values: NDArray[np.complex64],
+    acquisition: V5Acquisition,
+    settings: BurstConfig,
+    opening: OpeningReception,
+    payload: PayloadReception,
+    layout: PayloadLayout,
+) -> tuple[V5Acquisition, OpeningReception, PayloadReception]:
+    """Opening and payload once more, with the frequency offset the payload's pilots found.
+
+    The preamble measures the offset between its two long training symbols.  When this
+    node's own signal comes on or goes off between them (``payload_ofdm``, hit symbols),
+    that is up to 0.07 subcarriers wrong.  The pilots follow the phase from symbol to
+    symbol, but nothing takes out the leakage between carriers, which leaves an SINR of
+    11-15 dB: too little for the higher 64QAM rates, whatever the SNR.
+    """
+
+    corrected = replace(
+        acquisition, normalized_cfo=acquisition.normalized_cfo + 64.0 * payload.residual_cfo
+    )
+    try:
+        again = SHORT_OPENING.receive(values, corrected, settings)
+    except BurstDecodeError:
+        return acquisition, opening, payload
+    if again.body != opening.body:
+        return acquisition, opening, payload
+    return corrected, again, _receive_payload(values, corrected, settings, again, layout)
 
 
 def _joined(first: KnownCells, second: KnownCells) -> KnownCells:

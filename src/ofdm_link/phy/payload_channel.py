@@ -93,7 +93,8 @@ class TrackedChannel:
     """One response per symbol and active carrier, phase included, and the noise found on the way.
 
     ``pilot_freedom`` is how many of a symbol's 8 pilots are left to measure
-    noise with once its common phase is fitted.
+    noise with once its common phase is fitted.  ``frequency`` is the residual
+    frequency offset, in radians per symbol.
     """
 
     response: NDArray[np.complex64]
@@ -101,6 +102,7 @@ class TrackedChannel:
     midamble_freedom: int
     pilot_freedom: float
     assumed_speed_kmh: float | None
+    frequency: float
 
 
 def track_channel(
@@ -156,6 +158,7 @@ def track_channel(
         midamble_freedom=freedom,
         pilot_freedom=pilot_freedom,
         assumed_speed_kmh=speed,
+        frequency=frequency,
     )
 
 

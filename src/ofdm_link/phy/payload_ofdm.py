@@ -94,7 +94,8 @@ class PayloadReception:
     Add the header's before turning it into decibels; ``sinr_data_db`` is the
     payload's alone.  ``noise_variance`` is what the LLRs of each data symbol were
     scaled with.  ``assumed_speed_kmh`` is the channel model used between the
-    midambles, None without midambles.  ``symbols`` are the equalized data symbols
+    midambles, None without midambles.  ``residual_cfo`` is the frequency offset
+    that was left in the samples, in cycles per sample.  ``symbols`` are the equalized data symbols
     in the order of the bits, only when asked for.
     """
 
@@ -102,11 +103,19 @@ class PayloadReception:
     known: KnownCells
     noise_variance: NDArray[np.float64]
     assumed_speed_kmh: float | None
+    residual_cfo: float
     symbols: NDArray[np.complex64] | None = None
 
     @property
     def sinr_data_db(self) -> float:
         return self.known.sinr_db
+
+    @property
+    def cfo_share(self) -> float:
+        """How much of the error is the residual frequency offset leaking between carriers."""
+
+        leaked = np.pi**2 / 3.0 * (self.residual_cfo * FFT_SIZE) ** 2
+        return leaked * self.known.signal / max(self.known.error, 1e-30)
 
 
 def modulate(bits: ArrayLike, layout: PayloadLayout) -> NDArray[np.complex64]:
@@ -201,6 +210,7 @@ def demodulate(
         known=known,
         noise_variance=noise,
         assumed_speed_kmh=tracked.assumed_speed_kmh,
+        residual_cfo=tracked.frequency / (2.0 * np.pi * SYMBOL_SAMPLES),
         symbols=(cells / gain).reshape(-1) if with_symbols else None,
     )
 

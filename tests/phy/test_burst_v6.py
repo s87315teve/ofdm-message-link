@@ -102,6 +102,35 @@ def test_only_the_hit_block_is_lost() -> None:
     assert snapshot.valid_decoded_bursts == 0
 
 
+@pytest.mark.parametrize("count", [1, 6])
+def test_a_phase_jump_in_the_long_training_symbols_costs_nothing(count: int, monkeypatch) -> None:
+    """This node's own signal going on or off there makes the frequency offset 0.05 subcarriers wrong."""
+
+    blocks, burst = _burst(46, count=count, block_bytes=943)
+    stream = _channel(_padded(burst), 26.0)
+    stream[400 + 256 : 400 + 356] *= np.exp(0.4j)  # from the middle of the pair on
+    (received,) = StreamingBurstDecoder().feed(stream)
+    assert received.blocks == blocks
+    assert received.diagnostics.acquisition.normalized_cfo == pytest.approx(0.05, abs=0.002)
+    # Without the second reception every block is lost: the test does hit what it means to hit.
+    monkeypatch.setattr("ofdm_link.phy.burst_v6._CFO_SHARE", np.inf)
+    (received,) = StreamingBurstDecoder().feed(stream)
+    assert received.blocks == (None,) * count
+    assert received.diagnostics.acquisition.normalized_cfo > 0.09
+
+
+@pytest.mark.parametrize(("mcs", "snr_db"), [(24, 6.0), (36, 14.0), (46, 26.0)])
+def test_a_burst_that_was_not_hit_is_received_once(mcs: int, snr_db: float, monkeypatch) -> None:
+    def never(*_args):
+        raise AssertionError("received again")
+
+    monkeypatch.setattr("ofdm_link.phy.burst_v6._receive_again", never)
+    for count in (1, 4):
+        blocks, burst = _burst(mcs, count=count, block_bytes=907)
+        (received,) = StreamingBurstDecoder().feed(_channel(_padded(burst), snr_db, seed=count))
+        assert received.blocks == blocks
+
+
 def test_noise_weak_bursts_and_cut_ones_never_raise() -> None:
     rng = np.random.default_rng(8)
     decoder = StreamingBurstDecoder()
