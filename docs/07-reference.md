@@ -1100,7 +1100,7 @@ datagram 會重送，其他的和以前一樣：不重送，也不等。
 - **可靠的和一般的 datagram 不放在同一塊**，各有自己的 sequence。塊的 delimiter 有一個位元（`0x8000`）標明是哪一類。
 - **收到**的意思是塊的 CRC 對，而且裡面每個 MPDU 的 CRC-32 都對。
 - **送的順序**：到期的 STATUS、重送、新的 data。STATUS 等 2 ms 看有沒有 burst 可以搭，沒有就自己送一個 control burst；兩份之間至少
-  10 ms（遠距 30 ms）。
+  10 ms（遠距 30 ms），不管掉了多少。
 - **重送的 burst** 有自己的 `burst_id`，SIG 後面多一個 SIG2（短開頭 240 samples、遠距 1440），寫明是哪個 burst 的哪幾塊、第幾次。
   塊的內容一個 byte 都不變，MCS 不高於第一次，也不高於當時的 data。
 - **統計只看第一次傳送**：`sequence_gaps`、`missing_bursts`、`bursts_decoded`、給 link adaptation 的 `BurstReport` 都不含重送。
@@ -1115,7 +1115,7 @@ datagram 會重送，其他的和以前一樣：不重送，也不等。
 | `tx.confirmed_blocks`、`tx.given_up_*` | 對方收到的；放棄的（原因在名稱裡） |
 | `tx.timeouts`、`tx.status`、`tx.status_ignored` | 等不到消息的 burst；收到的 STATUS；裡面講的是還沒送過的編號，沒用的 |
 | `tx.airtime_share` | 重送占全部送出 samples 的比例，從啟動算起 |
-| `rx.recovered_blocks`、`rx.duplicate_blocks` | 靠重送補回來的塊；多送的 |
+| `rx.recovered_blocks`、`rx.duplicate_blocks`、`rx.duplicate_packets` | 靠重送補回來的塊；多送的塊；隔了一段靜默才又來一次的封包（都不會再交付） |
 | `rx.missed_bursts`、`rx.skipped_packets`、`rx.late_packets` | 沒聽到的 burst 編號；等不到而跳過的封包；跳過之後才來、仍然交付的 |
 | `rx.status_sent`、`rx.restarts` | 送出的 STATUS；認出對方重啟的次數 |
 | `buffered_*`、`in_flight`、`known_bursts`、`open_bursts`、`held_packets` | 現在留著的東西。上限：發端 256 個 burst，收端 512 個編號、2048 個封包 |

@@ -453,22 +453,26 @@ def report(folder: Path) -> None:
                       f"| {'yes' if r['passed'] else 'NO: ' + '; '.join(r['problems'])} |")
     print("\nOrdinary packets, and air time (ms) of both nodes together\n")
     print("| case | lost % 1->2 | delay 1->2 | data | control | control with STATUS "
-          "(bursts; % of the time, node 1 / 2) | sent again | all | against off |")
-    print("|---|---:|---|---:|---:|---:|---:|---:|---:|")
+          "(bursts; % of the time, node 1 / 2) | sent again | all | against off "
+          "| control of either kind, more than off: % of a node's time |")
+    print("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|")
     totals = {case: {kind: sum(r["air"][node][kind]["ms"] for node in r["air"])
                      for kind in ("data", "control", "status", "again")}
               for case, r in found.items()}
     for case, r in found.items():
         d, air = r["directions"]["1->2 ordinary"], totals[case]
         off = totals.get(case.split("-")[0] + "-off")
-        more = "—" if off is None or case.endswith("off") else (
-            f"{100 * (sum(air.values()) / sum(off.values()) - 1):+.1f} %")
+        more = control = "—"
+        if off is not None and case.endswith("arq"):
+            more = f"{100 * (sum(air.values()) / sum(off.values()) - 1):+.1f} %"
+            extra = air["control"] + air["status"] - off["control"]
+            control = f"{extra / 20 / r['seconds_of_traffic']:.2f}"
         status = [r["air"][node]["status"] for node in ("1", "2")]
         shares = " / ".join(f"{s['ms'] / 10 / r['seconds_of_traffic']:.2f}" for s in status)
         print(f"| {case} | {d['lost_pct']} | {spread(d['delay_ms'])} | {air['data']:.0f} "
               f"| {air['control']:.0f} | {air['status']:.0f} "
               f"({sum(s['bursts'] for s in status)}; {shares}) | {air['again']:.0f} "
-              f"| {sum(air.values()):.0f} | {more} |")
+              f"| {sum(air.values()):.0f} | {more} | {control} |")
 
 
 def main() -> int:

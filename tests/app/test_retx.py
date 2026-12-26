@@ -9,6 +9,7 @@ import random
 from collections import deque
 from dataclasses import dataclass, field
 
+import numpy as np
 import pytest
 
 from ofdm_link.phy.header_v6 import BURST_ID_MODULUS
@@ -365,12 +366,45 @@ def test_a_long_silence_leaves_nothing_confirmed_that_was_not_seen() -> None:
     assert _take(receiver, 1.0, 8, _good(1)) == (1,)
     assert receiver.pending_status(1.0) == Status(8, (), unknown_to=7)
     # Number 5 is another burst now: its blocks are no copies of the old ones.
-    assert _again(receiver, 1.01, 9, 5, (0,), _good(0)) == (0,)
+    assert _again(receiver, 1.01, 9, 5, (0,), _good(2)) == (2,)
     assert "duplicate_blocks" not in receiver.snapshot()
     assert receiver.pending_status(1.02).entries == (_missing(5, 0),)
     # What was sent before the first burst heard is given up by now.
-    _take(receiver, 1.22, 10, _good(2))
+    _take(receiver, 1.22, 10, _good(3))
     assert receiver.pending_status(1.22) == Status(10)
+
+
+def test_a_repeat_that_comes_after_a_long_silence_is_not_delivered_twice() -> None:
+    """The samples were held up for a second on their way, or in this program."""
+
+    receiver = RetxReceiver(RetxSettings())
+    _take(receiver, 0.0, 5, _good(0, 1), _good(2))
+    _take(receiver, 0.01, 7, _good(5))  # 6 is lost, with 3 and 4
+    assert receiver.release(0.2) == (Packet(5, 5),)
+    assert _again(receiver, 1.0, 8, 5, (0, 1), _good(0, 1), _good(2)) == ()
+    assert _again(receiver, 1.001, 9, 6, (0,), _good(3)) == (3,)  # that one is new
+    assert _again(receiver, 1.002, 10, 6, (0,), _good(3)) == ()
+    assert receiver.snapshot()["duplicate_packets"] == 3
+    # A peer that started again is no copy, not even with its first sequences.
+    assert _again(receiver, 2.0, 1, 0, (0,), _good(0)) == (0,)
+
+
+def test_what_a_receiver_remembers_of_the_packets_it_took_is_bounded() -> None:
+    receiver = RetxReceiver(RetxSettings())
+    for number in range(3000):
+        assert _take(receiver, number * 1e-3, number % BURST_ID_MODULUS, _good(number)) == (number,)
+    assert len(receiver._taken) == 2048
+
+
+def test_status_keep_their_distance_however_many_bursts_are_lost() -> None:
+    receiver, sent = RetxReceiver(RetxSettings()), []
+    for number in range(0, 400, 2):  # every other burst is lost, one a millisecond
+        now = number * 1e-3
+        _take(receiver, now, number, _good(number))
+        if receiver.status_due_at() <= now:
+            receiver.on_status_sent(receiver.pending_status(now), now)
+            sent.append(now)
+    assert 30 < len(sent) <= 40 and min(np.diff(sent)) >= 0.0099
 
 
 @pytest.mark.parametrize("since_contact, room", [(0.01, 41), (0.25, 42)])

@@ -53,7 +53,7 @@ from __future__ import annotations
 import enum
 import math
 from collections import Counter, deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from ofdm_link.phy.header_v6 import BURST_ID_MODULUS
@@ -518,6 +518,9 @@ class RetxReceiver:
         self._next_sequence: int | None = None
         self._top_sequence: int | None = None
         self._held: dict[int, tuple[Packet, float]] = {}  # in the order of arrival
+        # Sequence -> number of the burst it came in first, of the newest packets taken in.
+        # It outlasts ``_records``: after a silence a burst from before it may be repeated.
+        self._taken: dict[int, int] = {}
         self._due_at: float | None = None
         self._last_status_at = -math.inf
         self._reliable_at = -math.inf
@@ -559,7 +562,7 @@ class RetxReceiver:
             elif outcome.received:
                 record.received.add(number)
                 self._forget(target, record, (number,))
-                packets.extend(outcome.packets)
+                packets.extend(self._not_taken(outcome.packets, target))
                 self._counts["recovered_blocks"] += not first
             else:
                 record.reports = 0
@@ -633,9 +636,7 @@ class RetxReceiver:
 
         if self._due_at is None:
             return None
-        if self.long_range:
-            return max(self._due_at, self._last_status_at + STATUS_INTERVAL_LONG_S)
-        return self._due_at
+        return max(self._due_at, self._last_status_at + self._status_interval_s())
 
     def on_status_sent(self, status: Status, now: float) -> None:
         """``status`` went out.  What it lists goes into the next ones too, against its loss."""
@@ -699,6 +700,7 @@ class RetxReceiver:
         if self._held:
             released = self._skip_to(max(self._held, key=self._distance_from_next))
         self._forget_numbers()
+        self._taken.clear()
         self._next_sequence = self._top_sequence = None
         self._counts["restarts"] += 1
         return released
@@ -727,6 +729,21 @@ class RetxReceiver:
                     self._records[number] = self._open[number] = _Record(now)
                     self._counts["missed_bursts"] += 1
         self._latest = burst_id
+
+    def _not_taken(self, packets: Iterable[Packet], burst_id: int) -> list[Packet]:
+        """Those that did not come before.  A restarted peer has the same sequences in other
+        bursts."""
+
+        new = []
+        for packet in packets:
+            if self._taken.pop(packet.sequence, None) == burst_id:
+                self._counts["duplicate_packets"] += 1
+            else:
+                new.append(packet)
+            self._taken[packet.sequence] = burst_id
+        while len(self._taken) > MAX_HELD_PACKETS:
+            del self._taken[next(iter(self._taken))]
+        return new
 
     def _original(self, burst_id: int, now: float) -> _Record:
         """The record of a retransmission's original, which may be from before the first contact."""
