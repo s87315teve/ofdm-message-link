@@ -7,6 +7,7 @@
 | `vectors.py` | 和 OCUDU、Sionna 逐位元比對，並把結果存成 `tests/phy/ldpc_vectors.csv`，給單元測試用 |
 | `ocudu_reference.cpp` | 整條用 OCUDU（含它自己的基圖、切段、擴展倍數、速率匹配）的對照，`vectors.py` 會自己編 |
 | `awgn.py` | 理想通道錯誤率、1 % 門檻、兩份合併；可換成 Sionna 的解碼器，用同一批塊與雜訊 |
+| `timing.py` | 每種速率編碼、解碼一塊要多久（單核） |
 | `nr_reference.py` | 照規格文字寫的速率匹配，與速率清單 |
 
 在 repo 根目錄，先 `python setup.py build_ext --inplace`：
@@ -17,6 +18,9 @@ python experiments/ldpc_block_codec/vectors.py sionna --jobs 4    # 有 Sionna 2
 python experiments/ldpc_block_codec/awgn.py run --out awgn.jsonl    # 全部速率、900 B
 python experiments/ldpc_block_codec/awgn.py report awgn.jsonl
 ```
+
+沒有雜訊時，1128 組裡單獨一份就解得開的：rv 0 全部，rv 3 在 BG1 全部、BG2 到碼率約 0.6，rv 2 到約 0.46（BG2）／0.64（BG1），
+rv 1 到約 0.25／0.48。解不開是因為缺太多系統位元，換任何訊息傳遞解碼器都一樣。
 
 模組在碼率 ≤ 1/4、塊長 479–951 B 用 BG2 切 2 段。改用 BG1 一段加重複差多少，用 `awgn.py run --base-graph 1` 比，
 只在這裡比，模組的選圖規則沒有這個選項。
