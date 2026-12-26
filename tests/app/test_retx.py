@@ -181,6 +181,7 @@ def test_status_that_come_too_late_are_told_apart() -> None:
     assert not sender.answers_late
     now = _answered(sender, 30, now, 0.250)
     assert sender.answers_late
+    assert sender.snapshot()["timeout_ms"] == 200.0
     _answered(sender, 60, now, 0.045)
     assert not sender.answers_late
 
