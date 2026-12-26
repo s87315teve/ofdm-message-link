@@ -67,6 +67,10 @@ FEEDBACK_ENTRY_BYTES = 6
 CUSTOM_TLV_FIRST = 0x80
 TLV_SESSION_ID = 0x10
 _SESSION = struct.Struct(">I")
+# How the window's v6 bursts were received: the share that clipped in 1/200,
+# then the median and 10th percentile of sinr_data_db in 0.01 dB.
+TLV_V6_QUALITY = 0x11
+_V6_QUALITY = struct.Struct(">Bhh")
 
 _HEADER = struct.Struct(">HBBBBBB")
 _FEEDBACK = struct.Struct(">HHHHhhhIIHHHHBBBBH")
@@ -267,7 +271,8 @@ def encode_feedback(report: FeedbackReport) -> bytes:
     Values are quantised and saturated to their fields; only the most recent
     :data:`~ofdm_message_link.la.api.MAX_REPORT_ENTRIES` bursts are kept.
     ``fb_flags`` bit 0 is derived from ``last_data_seq``; ``session_id``,
-    if set, travels as the first TLV (:data:`TLV_SESSION_ID`).  Raises
+    if set, travels as the first TLV (:data:`TLV_SESSION_ID`), and the summary
+    of the v6 bursts, if there is one, as the last (:data:`TLV_V6_QUALITY`).  Raises
     ValueError if the TLVs do not fit the 255-byte body.
     """
 
@@ -278,6 +283,13 @@ def encode_feedback(report: FeedbackReport) -> bytes:
         extras = ((TLV_SESSION_ID, session),) + tuple(
             item for item in extras if item[0] != TLV_SESSION_ID
         )
+    if report.sinr_median_db is not None:
+        quality = _V6_QUALITY.pack(
+            _saturate(200.0 * (report.clipped_share or 0.0), 200),
+            _cdb(report.sinr_median_db),
+            _cdb(report.sinr_p10_db),
+        )
+        extras += ((TLV_V6_QUALITY, quality),)
     tlvs = _encode_tlvs(extras)
     flags = int(report.flags) & 0xFF & ~FLAG_LAST_SEQ_VALID
     if report.last_data_seq is not None:
@@ -328,8 +340,9 @@ def decode_feedback(body: bytes, *, version: int = LCP_VERSION) -> FeedbackRepor
 
     ``BurstReport.t_s`` and ``fcs_ok`` are not on the wire: entries come back
     with ``t_s = 0.0`` and ``fcs_ok = None``.  A 4-byte
-    :data:`TLV_SESSION_ID` becomes ``session_id``; every other TLV is
-    returned in ``extras``, in order.
+    :data:`TLV_SESSION_ID` becomes ``session_id`` and a 5-byte
+    :data:`TLV_V6_QUALITY` the ``sinr_*`` fields and ``clipped_share``; every
+    other TLV is returned in ``extras``, in order.
     """
 
     try:
@@ -376,9 +389,13 @@ def decode_feedback(body: bytes, *, version: int = LCP_VERSION) -> FeedbackRepor
         )
     extras = []
     session_id = None
+    clipped = sinr_median = sinr_p10 = None
     for kind, value in _decode_tlvs(raw[entries_end : entries_end + tlv_length]):
         if kind == TLV_SESSION_ID and len(value) == _SESSION.size and session_id is None:
             session_id = _SESSION.unpack(value)[0]
+        elif kind == TLV_V6_QUALITY and len(value) == _V6_QUALITY.size:
+            share, median, p10 = _V6_QUALITY.unpack(value)
+            clipped, sinr_median, sinr_p10 = share / 200.0, _from_cdb(median), _from_cdb(p10)
         else:
             extras.append((kind, value))
     return FeedbackReport(
@@ -402,6 +419,9 @@ def decode_feedback(body: bytes, *, version: int = LCP_VERSION) -> FeedbackRepor
         bursts=tuple(bursts),
         extras=tuple(extras),
         session_id=session_id,
+        sinr_median_db=sinr_median,
+        sinr_p10_db=sinr_p10,
+        clipped_share=clipped,
     )
 
 
@@ -428,6 +448,7 @@ __all__ = [
     "PDU_LINK_HEADER",
     "PDU_STATUS",
     "TLV_SESSION_ID",
+    "TLV_V6_QUALITY",
     "Lcp",
     "LcpHeader",
     "PduType",

@@ -76,7 +76,7 @@ and run ``node_app --link-adaptation my_la.py:Threshold --link-adaptation-arg
 margin_db=1.5``.  Rules:
 
 * ``decide`` is called before every data burst: keep it cheap, and return an
-  index from ``context.ladder`` (any transmit-visible v5 index is accepted;
+  index from ``context.ladder`` (any index the node may send is accepted;
   anything else is replaced by the nearest slower rung and logged).
 * ``snapshot`` returns JSON-able values only; the GUI and ``--la-log`` show it.
 * Calls never overlap (the controller holds one lock), so no locking is needed.
@@ -132,6 +132,12 @@ class BurstReport:
     ``subframes_lost`` counts DATA sequence numbers that went missing up to
     and including this burst (missed bursts and bad subframes alike).
     ``snr_db`` is the preamble (LTF-pair) in-band SNR.
+
+    Bursts of the new format (v6) also carry ``sinr_data_db``, the same measure
+    taken over the whole burst, and ``clipped`` (both None for the others).  One
+    whose DATA all failed is reported with ``first_sequence`` None and no
+    subframes: how it was received still matters.  None of this is in the wire
+    entry; :class:`FeedbackReport` carries a summary.
     """
 
     t_s: float
@@ -141,6 +147,8 @@ class BurstReport:
     subframes_ok: int
     subframes_lost: int
     fcs_ok: bool | None = None
+    sinr_data_db: float | None = None
+    clipped: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +167,9 @@ class FeedbackReport:
     peer's reporter starts, so a peer restart is recognised at once even
     though ``report_seq`` and the counters start again from 0; None if the
     peer's reporter does not send one.
+    ``sinr_median_db`` and ``sinr_p10_db`` summarise ``sinr_data_db`` of the
+    window's v6 bursts and ``clipped_share`` is the share (0-1) of them that
+    clipped the ADC (one TLV on the wire); None when there were none.
     """
 
     version: int
@@ -183,6 +194,9 @@ class FeedbackReport:
     received_t_s: float | None = None
     session_id: int | None = None
     received_device_time_s: float | None = None
+    sinr_median_db: float | None = None
+    sinr_p10_db: float | None = None
+    clipped_share: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,9 +230,10 @@ class Decision:
 class LaContext:
     """What a :class:`LinkAdaptation` is built with.
 
-    ``ladder`` holds the allowed v5 entries in ascending PHY rate, with
+    ``ladder`` holds the allowed entries in ascending bits per symbol, with
     dominated entries already removed; ``thresholds_db`` maps their indices
     (at least) to the preamble SNR each needs for < 1 % loss.
+    ``v6_tx`` says whether entries of the new format may be sent.
     """
 
     ladder: tuple[McsTableEntry, ...]
@@ -226,6 +241,7 @@ class LaContext:
     initial_mcs_index: int
     sample_rate: float
     node_id: int
+    v6_tx: bool = False
 
 
 @dataclass(frozen=True, slots=True)

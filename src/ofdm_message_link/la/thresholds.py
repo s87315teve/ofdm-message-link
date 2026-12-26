@@ -108,9 +108,10 @@ def build_ladder(
     thresholds: Mapping[int, float],
     entries: Iterable[McsTableEntry] | None = None,
 ) -> tuple[McsTableEntry, ...]:
-    """Return the usable rungs in ascending PHY rate (and threshold).
+    """Return the usable rungs in ascending bits per symbol (and threshold).
 
-    ``entries`` defaults to the transmit-visible v5 entries.  An entry with
+    ``entries`` defaults to the transmit-visible v5 entries; a node that may
+    send the new format passes ``tx_entries(v6_tx=True)``.  An entry with
     no threshold is left out.  The rest are walked in increasing threshold
     order (a tie goes to the faster entry first) and an entry is kept only if
     it is faster than every entry kept before it: an entry that needs at

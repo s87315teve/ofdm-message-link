@@ -4,7 +4,9 @@ What it measures: the SNR of every peer preamble in the window (mean,
 10th percentile and last, in dB), cumulative counts of DATA subframes the
 peer's bursts delivered and lost, the receiver's health counters (clipping
 and decode backlog: set if any chunk in the window had them), and up to
-``max_entries`` of the most recent DATA bursts as compact entries.
+``max_entries`` of the most recent DATA bursts as compact entries.  With v6
+bursts in the window also the median and 10th percentile of their SNR over the
+whole burst and the share of them that clipped.
 
 When a report is due:
 
@@ -84,6 +86,8 @@ class DefaultReporter:
         self.max_entries = min(int(max_entries), context.max_entries, MAX_REPORT_ENTRIES)
         self._entries: deque[BurstReport] = deque(maxlen=max(self.max_entries, 1))
         self._snrs: list[float] = []
+        self._sinrs: list[float] = []  # v6 bursts of the window
+        self._clipped = 0
         self._preambles = 0
         self._snr_last: float | None = None
         self._window_start: float | None = None
@@ -128,7 +132,11 @@ class DefaultReporter:
             self._last_data_seq = (report.first_sequence + max(report.subframes_ok, 1) - 1) % _U16
         if report.mcs_index is not None:
             self._last_mcs = report.mcs_index
-        self._entries.append(report)
+        if report.sinr_data_db is not None:
+            self._sinrs.append(float(report.sinr_data_db))
+            self._clipped += bool(report.clipped)
+        if report.first_sequence is not None:
+            self._entries.append(report)
         self._new_data = True
 
     def on_rx_health(self, now_s: float, health: RxHealth) -> None:
@@ -161,6 +169,7 @@ class DefaultReporter:
     def build(self, now_s: float) -> FeedbackReport:
         start = self._window_start if self._window_start is not None else now_s
         snrs = self._snrs
+        sinrs = self._sinrs
         health = self._health
         flags = 0
         if self._last_data_seq is not None:
@@ -190,11 +199,16 @@ class DefaultReporter:
             flags=flags,
             bursts=entries,
             session_id=self.session_id,
+            sinr_median_db=percentile(sinrs, 0.50) if sinrs else None,
+            sinr_p10_db=percentile(sinrs, 0.10) if sinrs else None,
+            clipped_share=self._clipped / len(sinrs) if sinrs else None,
         )
         self._seq = (self._seq + 1) % _U16
         self._last_report_t = now_s
         self._window_start = now_s
         self._snrs = []
+        self._sinrs = []
+        self._clipped = 0
         self._preambles = 0
         self._snr_last = None
         self._entries.clear()
