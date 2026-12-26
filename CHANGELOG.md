@@ -7,6 +7,7 @@
 空中格式沒變。`node_app` 多了 IQ 錄製，要用它的部署副本才需要換。
 
 - `node_app`：control socket 新增 `iq_start`、`iq_stop`，鏈路執行中把接收 IQ 錄成 `<path>.iq16` 與 `<path>.json`（`iq_record.py`，[7.9 節](docs/07-reference.md#79-node_app雙向-node-的命令列)的「IQ 錄製」）。寫不及時丟 IQ，不讓接收等；沒在錄時收發和以前一樣。
+- `phy/block_codec.py`（新）：5G NR 的 LDPC 碼塊編解碼（TS 38.212），給之後的新空中格式用，還沒接進收發端。多一個 C++ 模組 `_ldpc_native`，x86-64 需要 AVX2；來源在 `third_party/ocudu`。
 - `experiments/keyed_probe/`：接收機被旁邊的 Wi-Fi 壓低時，不再判成發射端偏低。舊的判讀用在 2026-12-19 的錄音上會得到相反的結論。
 - `experiments/rx_two_host/`（新）：PC 與 GB10 互錄 IQ，之後任何版本的接收端都能用同一份錄音比較。沒有自動測試。
 - `docs/06`：UDP 模擬整個 burst 不見時，檢查 `net.core.rmem_max`。
