@@ -33,6 +33,7 @@ from typing import Protocol
 import numpy as np
 from PyQt5 import QtCore, QtGui, QtWidgets
 
+from ofdm_link.phy.long_stream import LISTENING_AGAIN
 from ofdm_link.phy.mcs_table import McsTableEntry, McsTableError, describe_mcs_entry, mcs_entry
 from ofdm_link.phy.streaming import peak_amplitude
 from ofdm_link.runtime.segment_decode_pool import (
@@ -845,7 +846,8 @@ class ReceiveWindow(QtWidgets.QWidget):
         self._constellation.refresh()
 
     def _on_failed(self, message: str) -> None:
-        self._status.setText(f"receive error: {message}")
+        again = message == LISTENING_AGAIN
+        self._status.setText(message if again else f"receive error: {message}")
 
     def _decode_failure_text(self) -> str | None:
         return getattr(self._worker, "decode_failure", None)

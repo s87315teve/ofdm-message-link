@@ -15,13 +15,15 @@ import signal
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+from ofdm_link.phy.long_stream import LISTENING_AGAIN
 from ofdm_link.runtime.segment_decode_pool import _safe_context
 from ofdm_message_link import engine
-from ofdm_message_link.rx_app import ReceiveWorker
+from ofdm_message_link.rx_app import ReceiveWindow, ReceiveWorker
 
 
 class _Channel:
@@ -310,6 +312,14 @@ def test_the_receive_worker_says_what_happened_to_the_long_range_detector():
         worker.stop()
     failed = [value for kind, value in channel.events() if kind == "failed"]
     assert failed == ["the long-range detector was restarted: ValueError: broke"]
+
+
+@pytest.mark.parametrize("news, shown", [
+    ("ValueError: broke", "receive error: ValueError: broke"), (LISTENING_AGAIN, LISTENING_AGAIN)])
+def test_the_window_does_not_call_the_recovery_an_error(news, shown):
+    said = []
+    ReceiveWindow._on_failed(SimpleNamespace(_status=SimpleNamespace(setText=said.append)), news)
+    assert said == [shown]
 
 
 # ------------------------------------------------ through the processes

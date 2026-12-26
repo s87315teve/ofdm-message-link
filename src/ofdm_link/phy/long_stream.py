@@ -46,6 +46,8 @@ WORKED_S = 1.0
 # The pause before the next try.  It does not grow: a try that fails costs a thread and a
 # scan or so, while the peer is not heard at all for as long as the pause outlasts the fault.
 RETRY_S = 1.0
+# The one piece of news that is not a failure.
+LISTENING_AGAIN = "listening for the long-range opening again"
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,7 +145,7 @@ class LongStream:
         self._searched = (self._searched[0], settled)
         if self.state == "failed" and self._detector is not None and self._worked():
             self.state = "on"
-            self.news = "listening for the long-range opening again"
+            self.news = LISTENING_AGAIN
         self._waiting += (hit for hit in found if hit.start >= self._cut)
         self._waiting.sort(key=lambda hit: hit.start)
         done: list[LongBurst] = []
@@ -201,6 +203,7 @@ class LongStream:
         """Go on with a new detector from the next samples, or pause; the offset of that."""
 
         self.note_error(error)
+        error.__traceback__ = None  # it holds the detector, which holds the error
         self._failures_in_a_row = 1 if self._worked() else self._failures_in_a_row + 1
         self.close()
         self._dropped_before += self._end - self._searched[1] + self._detector.dropped_samples
@@ -209,7 +212,7 @@ class LongStream:
             self._start_detector(self._end)
         else:
             self._pause()
-        if self._detector is not None:
+        if self._detector is not None and self.state == "on":
             self.news = f"the long-range detector was restarted: {self.last_error}"
         return self._end
 
