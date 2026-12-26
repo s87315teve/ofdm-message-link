@@ -196,6 +196,7 @@ class _RxChunkQueue:
 
 DEFAULT_TX_PORT = 52101
 DEFAULT_PEAK_AMPLITUDE = 0.7
+DEFAULT_RECEIVE_BUFFER_BYTES = 1 << 21
 
 
 class TransportError(RuntimeError):
@@ -332,6 +333,10 @@ class UdpSampleSource:
     Every chunk it returns is finite (``finite_samples``): a reassembled
     burst with a NaN or infinite sample is dropped, and counted in
     ``bursts_non_finite``, before it reaches the queue.
+
+    ``receive_buffer_bytes`` is what is asked of the kernel, which grants at
+    most ``net.core.rmem_max``: bursts that come faster than the receiver
+    takes them wait there, and what does not fit is lost.
     """
 
     # The receive worker may skip the decoder's finite check for this source.
@@ -346,6 +351,7 @@ class UdpSampleSource:
         idle_chunk_samples: int = 4096,
         queue_depth: int = 64,
         seed: int | None = None,
+        receive_buffer_bytes: int = DEFAULT_RECEIVE_BUFFER_BYTES,
     ) -> None:
         if type(idle_chunk_samples) is not int or idle_chunk_samples < 256:
             raise TransportError("idle_chunk_samples must be an integer at least 256")
@@ -364,6 +370,7 @@ class UdpSampleSource:
         self._address = (bind_host, int(port))
         self._snr_db = None if snr_db is None else float(snr_db)
         self._idle_chunk_samples = idle_chunk_samples
+        self._receive_buffer_bytes = int(receive_buffer_bytes)
         self._queue: queue.Queue[NDArray[np.complex64]] = queue.Queue(maxsize=queue_depth)
         self._socket: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -389,7 +396,9 @@ class UdpSampleSource:
             return
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 21)
+        self._socket.setsockopt(
+            socket.SOL_SOCKET, socket.SO_RCVBUF, self._receive_buffer_bytes
+        )
         try:
             self._socket.bind(self._address)
         except OSError as error:

@@ -691,6 +691,7 @@ def main(argv: list[str] | None = None) -> int:
     spec = build_spec(args, setup)
     validate_algorithms(spec, setup.resolved.profile.sample_rate)
     options.apply_performance_options(args)
+    options.check_new_format(setup.resolved)
     # After --cpu-affinity, so cpu_cores 0 counts the pinned CPUs.
     options.apply_cpu_budget(setup.resolved, args)
     if args.headless:
@@ -720,6 +721,7 @@ def open_events(args, setup: node_options.NodeSetup, spec: NodeSpec, factory):
     if path is None:
         return None
     from ofdm_link import __version__
+    from ofdm_link.phy import native_backend
 
     from .burst_events import CLIPPING_LEVEL, EventLogWriter
 
@@ -749,6 +751,7 @@ def open_events(args, setup: node_options.NodeSetup, spec: NodeSpec, factory):
         "snr_fft_advance_samples": setup.resolved.profile.config.phy.rx.snr_fft_advance_samples,
         "fft_backoff_samples": setup.resolved.profile.config.phy.rx.fft_backoff_samples,
         "v6_tx": spec.v6_tx,
+        "ldpc_module": native_backend.new_format_modules(transmit=False)[0],
     })
     return writer
 

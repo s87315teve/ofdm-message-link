@@ -1281,6 +1281,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.snr_db is not None and resolved.uses_radio:
         raise SystemExit("--snr-db applies to the udp transport only; the radio has a real channel")
     options.apply_performance_options(args)
+    options.check_new_format(resolved)
     # After --cpu-affinity, so cpu_cores 0 counts the pinned CPUs.  Plots use
     # NumPy too; keep its BLAS pool from spinning idle cores.
     options.apply_cpu_budget(resolved, args)

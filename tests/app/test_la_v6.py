@@ -61,15 +61,18 @@ def test_the_fastest_entry_that_the_snr_allows_wins_whatever_its_format() -> Non
         assert best == max(allowed, key=lambda e: e.spectral_efficiency).index
 
 
-def test_the_snr_over_the_whole_burst_counts_and_clipping_holds_the_rate() -> None:
+def test_the_snr_over_the_whole_burst_counts() -> None:
     la = OllaLinkAdaptation(_context(), outer_loop=False)
     index, *_ = _settle(la, 30.0, sinr_median_db=11.0, sinr_p10_db=10.0, clipped_share=0.0)
     assert index == 33
-    la = OllaLinkAdaptation(_context(initial_mcs_index=33), outer_loop=False)
-    index, t, seq = _settle(la, 30.0, sinr_median_db=30.0, sinr_p10_db=29.0, clipped_share=0.1)
-    assert index == 33
-    assert _settle(la, 30.0, start=t, seq=seq, sinr_median_db=30.0, sinr_p10_db=29.0,
-                   clipped_share=0.0)[0] == 46
+
+
+def test_a_link_that_always_clips_climbs_to_what_the_whole_burst_allows() -> None:
+    for share in (0.1, 1.0):
+        la = OllaLinkAdaptation(_context(initial_mcs_index=24))
+        index, *_ = _settle(la, 30.0, sinr_median_db=18.0, sinr_p10_db=17.0, clipped_share=share)
+        unclipped = OllaLinkAdaptation(_context(initial_mcs_index=24))
+        assert index == _settle(unclipped, 18.0)[0] > 39
 
 
 def test_a_dead_link_falls_to_the_slowest_entry() -> None:

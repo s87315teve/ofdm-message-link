@@ -396,12 +396,17 @@ class UdpDuplexFactory:
     rx_port: int
     peak_amplitude: float = 0.7
     snr_db: float | None = None
+    # Of our own socket; the kernel grants at most net.core.rmem_max.  None: the source's default.
+    receive_buffer_bytes: int | None = None
 
     def __call__(self) -> DuplexEndpoint:
-        from .transport import UdpSampleSink, UdpSampleSource
+        from .transport import DEFAULT_RECEIVE_BUFFER_BYTES, UdpSampleSink, UdpSampleSource
 
         sink = UdpSampleSink(host=self.host, port=self.tx_port, peak_amplitude=self.peak_amplitude)
-        source = UdpSampleSource(bind_host=self.host, port=self.rx_port, snr_db=self.snr_db)
+        source = UdpSampleSource(
+            bind_host=self.host, port=self.rx_port, snr_db=self.snr_db,
+            receive_buffer_bytes=self.receive_buffer_bytes or DEFAULT_RECEIVE_BUFFER_BYTES,
+        )
         return DuplexEndpoint(
             sink, source, description=f"udp TX :{self.tx_port} RX :{self.rx_port}"
         )
