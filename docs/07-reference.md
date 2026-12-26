@@ -641,7 +641,7 @@ LA 演算法（預設演算法 `olla` 的參數、ladder）與怎麼寫自己的
 | `_acq_native` | `sync.acquire_all` 底下兩種 preamble 的偵測：lag-32 相關、DC／tone 的 steady 修正、legacy coherent、v5 M128 gate、NMS、STF coherent、LTF 精細時序與 CFO | Receive owner |
 | `_header_native` | v5 header probe：LTF pair 量測、channel smoothing、SIG 等化，交出 SIG LLR（`channel.py` 沒改，workers 照舊） | Receive owner |
 | `_turbo_native` | Turbo decoder：新的 float32 kernel（`decode`）；原本的 double kernel 保留為 `decode_reference` | Decode workers |
-| `_tx_native` | `rate_match`、`map_symbols`、`modulate_ofdm` | 發送端（仍在 engine 裡） |
+| `_tx_native` | `rate_match`、`map_symbols`、`modulate_ofdm`；新空中格式的 `payload_ofdm.modulate`（還沒接進收發端） | 發送端（仍在 engine 裡） |
 
 全部計算時都會放開 GIL。編譯只用 `-O3 -std=c++17 -ffp-contract=off`，沒有 `-march` 或任何 ISA 旗標，同一份原始碼在
 aarch64（Jetson）也能編。

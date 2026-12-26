@@ -1,8 +1,9 @@
 // Native transmit encode steps that held the GIL in the duplex engine: rate
 // matching (a gather through the plan's read index), symbol mapping and OFDM
-// modulation (pilot insertion, 64-point unitary IFFT, cyclic prefix).  Each
-// releases the GIL while it computes.  The Python implementations
-// (rate_match.rate_match, codec.map_symbols, ofdm.modulate_ofdm) stay the
+// modulation (pilot insertion, 64-point unitary IFFT, cyclic prefix), and the
+// new air format's payload (128 points, midambles).  Each releases the GIL
+// while it computes.  The Python implementations (rate_match.rate_match,
+// codec.map_symbols, ofdm.modulate_ofdm, payload_ofdm.modulate) stay the
 // reference and the fallback (ofdm_link.phy.native_backend).
 //
 // Rate matching and mapping are exact (an index gather; levels divided by the
@@ -24,6 +25,7 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr int kFft = 64;
+constexpr int kPayloadFft = 128;
 
 struct C {
     double re;
@@ -89,27 +91,31 @@ private:
     bool held_ = false;
 };
 
-// Inverse unitary FFT of 64 points (norm="ortho").
-void ifft64(const C* input, C* output) {
+// Inverse unitary FFT of N points, a power of two (norm="ortho").
+template <int N>
+void ifft(const C* input, C* output) {
     static const struct Table {
-        int reverse[kFft];
-        C twiddle[kFft / 2];
-        Table() {
-            for (int i = 0; i < kFft; ++i) {
+        int reverse[N];
+        C twiddle[N / 2];
+        double scale;
+        Table() : scale(1.0 / std::sqrt(static_cast<double>(N))) {
+            for (int i = 0; i < N; ++i) {
                 int r = 0;
-                for (int bit = 0; bit < 6; ++bit) r |= ((i >> bit) & 1) << (5 - bit);
+                for (int low = 1, high = N / 2; low < N; low *= 2, high /= 2) {
+                    if (i & low) r |= high;
+                }
                 reverse[i] = r;
             }
-            for (int k = 0; k < kFft / 2; ++k) {
-                twiddle[k] = {std::cos(2.0 * kPi * k / kFft), std::sin(2.0 * kPi * k / kFft)};
+            for (int k = 0; k < N / 2; ++k) {
+                twiddle[k] = {std::cos(2.0 * kPi * k / N), std::sin(2.0 * kPi * k / N)};
             }
         }
     } table;
-    for (int i = 0; i < kFft; ++i) output[table.reverse[i]] = input[i];
-    for (int size = 2; size <= kFft; size *= 2) {
+    for (int i = 0; i < N; ++i) output[table.reverse[i]] = input[i];
+    for (int size = 2; size <= N; size *= 2) {
         const int half = size / 2;
-        const int stride = kFft / size;
-        for (int start = 0; start < kFft; start += size) {
+        const int stride = N / size;
+        for (int start = 0; start < N; start += size) {
             for (int k = 0; k < half; ++k) {
                 const C t = cmul(table.twiddle[k * stride], output[start + k + half]);
                 const C u = output[start + k];
@@ -118,7 +124,19 @@ void ifft64(const C* input, C* output) {
             }
         }
     }
-    for (int i = 0; i < kFft; ++i) output[i] = {output[i].re * 0.125, output[i].im * 0.125};
+    for (int i = 0; i < N; ++i) output[i] = {output[i].re * table.scale, output[i].im * table.scale};
+}
+
+// One OFDM symbol: the unitary IFFT of ``grid`` behind its cyclic prefix.
+template <int N>
+void write_symbol(const C* grid, int cp_length, float* row) {
+    C useful[N];
+    ifft<N>(grid, useful);
+    for (int k = 0; k < cp_length + N; ++k) {
+        const C& v = useful[k < cp_length ? N - cp_length + k : k - cp_length];
+        row[2 * k] = static_cast<float>(v.re);
+        row[2 * k + 1] = static_cast<float>(v.im);
+    }
 }
 
 // gather(values: uint8 buffer, index: int32 buffer, out: uint8 buffer): out = values[index]
@@ -266,7 +284,7 @@ PyObject* native_modulate(PyObject*, PyObject* args) {
             const auto* values = static_cast<const float*>(symbols.data());
             const auto* base_values = static_cast<const float*>(base.data());
             const auto* polarity_values = static_cast<const float*>(polarity.data());
-            C grid[kFft], useful[kFft];
+            C grid[kFft];
             for (size_t s = 0; s < ofdm_symbols; ++s) {
                 for (int k = 0; k < kFft; ++k) grid[k] = {0.0, 0.0};
                 for (size_t d = 0; d < data_count; ++d) {
@@ -280,17 +298,99 @@ PyObject* native_modulate(PyObject*, PyObject* args) {
                 for (size_t p = 0; p < pilot_count; ++p) {
                     grid[pilot_bins[p]] = {static_cast<double>(sign * base_values[p]), 0.0};
                 }
-                ifft64(grid, useful);
-                float* row = out + 2 * s * block;
-                for (int k = 0; k < cp_length; ++k) {
-                    const C& v = useful[kFft - cp_length + k];
-                    row[2 * k] = static_cast<float>(v.re);
-                    row[2 * k + 1] = static_cast<float>(v.im);
+                write_symbol<kFft>(grid, cp_length, out + 2 * s * block);
+            }
+        }
+        Py_RETURN_NONE;
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, error.what());
+        return nullptr;
+    }
+}
+
+// modulate_payload(symbols: complex64, source: int32 x S, first_symbol_index, cp_length,
+//                  data_bins: int64 x D, pilot_bins: int64 x P, pilot_base: float32 x P,
+//                  polarity: float32, active_bins: int64 x A, midamble: complex64 x A,
+//                  out: complex64 x S * (128 + cp_length))
+// OFDM symbol s carries row source[s] of ``symbols`` (D per row) and the pilots of index
+// first_symbol_index + s, or the midamble where source[s] < 0.
+PyObject* native_modulate_payload(PyObject*, PyObject* args) {
+    PyObject *symbols_object, *source_object, *data_object, *pilot_object, *base_object;
+    PyObject *polarity_object, *active_object, *midamble_object, *out_object;
+    Py_ssize_t first_symbol_index = 0;
+    int cp_length = 0;
+    if (!PyArg_ParseTuple(args, "OOniOOOOOOO", &symbols_object, &source_object,
+                          &first_symbol_index, &cp_length, &data_object, &pilot_object,
+                          &base_object, &polarity_object, &active_object, &midamble_object,
+                          &out_object)) {
+        return nullptr;
+    }
+    try {
+        Buffer symbols(symbols_object, "symbols");
+        Buffer source(source_object, "source");
+        Buffer data(data_object, "data_bins");
+        Buffer pilots(pilot_object, "pilot_bins");
+        Buffer base(base_object, "pilot_base");
+        Buffer polarity(polarity_object, "polarity");
+        Buffer active(active_object, "active_bins");
+        Buffer known(midamble_object, "midamble");
+        const auto count = [](const Buffer& buffer, size_t item) {
+            return static_cast<size_t>(buffer.bytes()) / item;
+        };
+        const size_t symbol_count = count(source, sizeof(int32_t));
+        const size_t data_count = count(data, sizeof(int64_t));
+        const size_t pilot_count = count(pilots, sizeof(int64_t));
+        const size_t active_count = count(active, sizeof(int64_t));
+        const size_t polarity_count = count(polarity, sizeof(float));
+        if (data_count == 0 || polarity_count == 0 || pilot_count != count(base, sizeof(float))
+            || active_count != count(known, 2 * sizeof(float)) || cp_length < 1
+            || cp_length >= kPayloadFft || first_symbol_index < 0) {
+            throw std::runtime_error("invalid modulation tables");
+        }
+        for (const Buffer* table : {&data, &pilots, &active}) {
+            const auto* bins = static_cast<const int64_t*>(table->data());
+            for (size_t k = 0; k < count(*table, sizeof(int64_t)); ++k) {
+                if (bins[k] < 0 || bins[k] >= kPayloadFft) throw std::runtime_error("bad bin");
+            }
+        }
+        const auto* rows = static_cast<const int32_t*>(source.data());
+        const size_t row_count = count(symbols, 2 * sizeof(float)) / data_count;
+        for (size_t s = 0; s < symbol_count; ++s) {
+            if (rows[s] >= 0 && static_cast<size_t>(rows[s]) >= row_count) {
+                throw std::runtime_error("source names a row that symbols does not have");
+            }
+        }
+        const size_t block = static_cast<size_t>(kPayloadFft + cp_length);
+        Output target(out_object, "out", 2 * symbol_count * block * sizeof(float));
+        auto* out = static_cast<float*>(target.data());
+        {
+            AllowThreads unlocked;
+            const auto* values = static_cast<const float*>(symbols.data());
+            const auto* data_bins = static_cast<const int64_t*>(data.data());
+            const auto* pilot_bins = static_cast<const int64_t*>(pilots.data());
+            const auto* base_values = static_cast<const float*>(base.data());
+            const auto* polarity_values = static_cast<const float*>(polarity.data());
+            const auto* active_bins = static_cast<const int64_t*>(active.data());
+            const auto* midamble = static_cast<const float*>(known.data());
+            C grid[kPayloadFft];
+            for (size_t s = 0; s < symbol_count; ++s) {
+                for (C& bin : grid) bin = {0.0, 0.0};
+                if (rows[s] < 0) {
+                    for (size_t k = 0; k < active_count; ++k) {
+                        grid[active_bins[k]] = {midamble[2 * k], midamble[2 * k + 1]};
+                    }
+                } else {
+                    const float* row = values + 2 * data_count * static_cast<size_t>(rows[s]);
+                    for (size_t d = 0; d < data_count; ++d) {
+                        grid[data_bins[d]] = {row[2 * d], row[2 * d + 1]};
+                    }
+                    const float sign = polarity_values[(static_cast<size_t>(first_symbol_index) + s)
+                                                       % polarity_count];
+                    for (size_t p = 0; p < pilot_count; ++p) {
+                        grid[pilot_bins[p]] = {static_cast<double>(sign * base_values[p]), 0.0};
+                    }
                 }
-                for (int k = 0; k < kFft; ++k) {
-                    row[2 * (cp_length + k)] = static_cast<float>(useful[k].re);
-                    row[2 * (cp_length + k) + 1] = static_cast<float>(useful[k].im);
-                }
+                write_symbol<kPayloadFft>(grid, cp_length, out + 2 * s * block);
             }
         }
         Py_RETURN_NONE;
@@ -305,6 +405,8 @@ PyMethodDef methods[] = {
     {"map_bits", native_map_bits, METH_VARARGS, "Map bits to square-QAM complex64 symbols."},
     {"modulate", native_modulate, METH_VARARGS,
      "Insert pilots, IFFT and prepend the cyclic prefix for each OFDM symbol."},
+    {"modulate_payload", native_modulate_payload, METH_VARARGS,
+     "The same for a payload of the new air format: 128 points, midambles between the data."},
     {nullptr, nullptr, 0, nullptr},
 };
 
