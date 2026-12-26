@@ -1,0 +1,159 @@
+"""The new air format through the existing streaming receiver."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from ofdm_link.phy.burst import BurstConfig, BurstDecodeError
+from ofdm_link.phy.burst_v5 import encode_burst_v5
+from ofdm_link.phy.burst_v6 import DecodedBlocksBurst, encode_burst_v6, read_v6_header
+from ofdm_link.phy.header_v6 import V6Header
+from ofdm_link.phy.mcs_table import mcs_entry, v6_entries
+from ofdm_link.phy.streaming import StreamingBurstDecoder, decode_burst_segment
+
+SHORT = [entry.index for entry in v6_entries()]
+OCCUPIED = 104 / 128
+
+
+def _burst(mcs: int, count: int = 3, block_bytes: int = 400, *, seed: int = 1, burst_id: int = 9):
+    rng = np.random.default_rng(seed)
+    blocks = [rng.bytes(block_bytes) for _ in range(count)]
+    encoded = encode_burst_v6(blocks, mcs_entry(mcs), scrambler_seed=77, burst_id=burst_id)
+    return tuple(blocks), encoded
+
+
+def _channel(samples, snr_db: float, *, seed: int = 0, cfo: float = 0.05) -> np.ndarray:
+    """AWGN at this in-band SNR and a carrier offset, in 64-point subcarriers."""
+
+    rng = np.random.default_rng(seed)
+    scale = np.sqrt(10.0 ** (-snr_db / 10.0) / OCCUPIED / 2.0) * np.sqrt(
+        np.mean(np.abs(samples[np.abs(samples) > 0]) ** 2)
+    )
+    noise = rng.normal(scale=scale, size=(samples.size, 2))
+    turned = samples * np.exp(2j * np.pi * cfo / 64 * np.arange(samples.size))
+    return (turned + noise[:, 0] + 1j * noise[:, 1]).astype(np.complex64)
+
+
+def _padded(*bursts, gap: int = 400) -> np.ndarray:
+    pieces = [np.zeros(gap, dtype=np.complex64)]
+    for burst in bursts:
+        pieces += [np.asarray(burst.samples), np.zeros(gap, dtype=np.complex64)]
+    return np.concatenate(pieces)
+
+
+@pytest.mark.parametrize("mcs", SHORT)
+def test_every_rate_comes_back_in_one_chunk_in_small_chunks_and_from_a_segment(mcs) -> None:
+    blocks, burst = _burst(mcs)
+    stream = _channel(_padded(burst), 28.0, seed=mcs)
+    whole = StreamingBurstDecoder()
+    (received,) = whole.feed(stream)
+    assert isinstance(received, DecodedBlocksBurst)
+    assert received.blocks == blocks and received.fcs_ok and received.mcs_index == mcs
+    assert received.header == burst.header
+    assert received.burst_end - received.burst_start == burst.plan.sample_count
+    assert received.diagnostics.sinr_data_db == pytest.approx(28.0, abs=2.0)
+    assert whole.snapshot().bursts_v6 == 1 and whole.snapshot().v6_blocks_ok == 3
+
+    chunked = StreamingBurstDecoder()
+    out = [b for i in range(0, stream.size, 777) for b in chunked.feed(stream[i : i + 777])]
+    assert [b.blocks for b in out] == [blocks]
+
+    (segment,) = StreamingBurstDecoder().feed_segments(stream)
+    assert decode_burst_segment(segment, BurstConfig()).blocks == blocks
+
+
+def test_old_and_new_bursts_interleave() -> None:
+    rng = np.random.default_rng(3)
+    bodies, bursts = [], []
+    for i, mcs in enumerate((12, 33, 8, 24, 17, 46, 33, 12)):
+        if mcs < 20:
+            body = rng.bytes(500)
+            bodies.append(body)
+            bursts.append(encode_burst_v5(body, mcs_entry(mcs), scrambler_seed=5))
+        else:
+            blocks, burst = _burst(mcs, seed=i, burst_id=i)
+            bodies.append(blocks)
+            bursts.append(burst)
+    decoder = StreamingBurstDecoder()
+    out = decoder.feed(_channel(_padded(*bursts, gap=250), 30.0))
+    assert [getattr(b, "blocks", None) or b.body for b in out] == bodies
+    snapshot = decoder.snapshot()
+    assert (snapshot.bursts_v5, snapshot.bursts_v6) == (4, 4)
+
+
+def test_only_the_hit_block_is_lost() -> None:
+    blocks, burst = _burst(36, count=6, block_bytes=943)
+    stream = _channel(_padded(burst), 28.0)
+    layout = burst.plan.layout
+    # An interferer over the middle of the third block.
+    middle = 400 + burst.plan.opening_samples + int(layout.sample_count * 2.5 / 6)
+    rng = np.random.default_rng(5)
+    stream[middle - 200 : middle + 200] += 3 * (rng.normal(size=400) + 1j * rng.normal(size=400))
+    decoder = StreamingBurstDecoder()
+    (received,) = decoder.feed(stream)
+    assert received.blocks[2] is None
+    assert [i for i in range(6) if received.blocks[i] == blocks[i]] == [0, 1, 3, 4, 5]
+    assert not received.fcs_ok and received.blocks_ok == 5
+    snapshot = decoder.snapshot()
+    assert (snapshot.v6_blocks_ok, snapshot.v6_blocks_failed) == (5, 1)
+    assert snapshot.crc_failures == snapshot.psdu_fcs_failures == 1
+    assert snapshot.valid_decoded_bursts == 0
+
+
+def test_noise_weak_bursts_and_cut_ones_never_raise() -> None:
+    rng = np.random.default_rng(8)
+    decoder = StreamingBurstDecoder()
+    noise = (rng.normal(size=200_000) + 1j * rng.normal(size=200_000)).astype(np.complex64)
+    assert decoder.feed(0.05 * noise) == ()
+    for snr_db in (-3.0, 0.0, 2.0, 4.0, 6.0):  # around and under MCS 42's need
+        _, burst = _burst(42, seed=int(snr_db + 9))
+        for received in decoder.feed(_channel(_padded(burst), snr_db, seed=3)):
+            assert all(block is None for block in received.blocks) or received.blocks_ok
+    blocks, burst = _burst(24)
+    cut = burst.samples[: burst.samples.size // 2]
+    after = _padded(burst, gap=burst.samples.size)  # the cut one is waited for to its end
+    out = decoder.feed(_channel(np.concatenate((cut, after)), 25.0))
+    assert out and out[-1].blocks == blocks
+
+
+def test_a_receiver_says_what_it_does_not_support() -> None:
+    fields = dict(block_count=1, block_bytes=300, scrambler_seed=1, burst_id=0)
+    for header, message in (
+        (V6Header(33, has_sig2=True, **fields), "SIG2"),
+        (V6Header(21, **fields), "mcs_index 21"),
+        (V6Header(25, **fields), "mcs_index 25"),
+        (V6Header(24, 32, 1053, 1, 0), "exceeds"),
+    ):
+        with pytest.raises(BurstDecodeError, match=message):
+            read_v6_header(header.to_body())
+
+
+def test_the_opening_is_the_old_one() -> None:
+    """Same STF and LTF samples as a v5 burst, so one detector serves both formats."""
+
+    _, new = _burst(33)
+    old = encode_burst_v5(bytes(300), mcs_entry(12), scrambler_seed=5)
+    np.testing.assert_array_equal(new.samples[:320], old.samples[:320])
+
+
+def test_the_waveform_is_fixed() -> None:
+    """A change here means two versions of the program no longer understand each other.
+
+    The waveform's products with four fixed random sign sequences: every sample
+    counts, and the last bits of a float do not.
+    """
+
+    for mcs, (sample_count, expected) in FIXED.items():
+        _, burst = _burst(mcs)
+        assert burst.sample_count == sample_count
+        signs = np.random.default_rng(1234).integers(0, 2, (4, sample_count)) * 2 - 1
+        got = signs @ np.asarray(burst.samples, dtype=np.complex128)
+        np.testing.assert_allclose(got, expected, atol=1e-2, err_msg=f"MCS {mcs}")
+
+
+FIXED = {
+    24: (25040, [30.383-38.166j, 184.014+159.479j, 24.957+133.053j, -77.757+135.379j]),
+    33: (8192, [71.027-23.379j, 24.572-23.100j, 31.443+38.697j, 75.621-7.545j]),
+    46: (3440, [-12.164+39.701j, 13.809-63.594j, 33.403+31.720j, -30.482-2.091j]),
+}

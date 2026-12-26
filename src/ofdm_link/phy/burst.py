@@ -61,6 +61,7 @@ from .codec import (
     information_frame_bit_count,
     map_symbols,
 )
+from .header_v6 import MIDAMBLE_INTERVALS
 from .mcs_table import V5_WIRE_VERSION
 from .ofdm import OfdmNumerology, modulate_ofdm
 from .soft import SoftDemapResult, soft_demap_symbols
@@ -163,6 +164,24 @@ class SampleClockTrackingConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class V6Config:
+    """The new air format (MCS 20-46).  It is always received; ``enabled_tx`` allows sending it.
+
+    ``midamble_symbols`` is the data symbols between two midambles (0: none).
+    """
+
+    enabled_tx: bool = False
+    midamble_symbols: int = 64
+    fec_max_iterations: int = 20
+
+    def __post_init__(self) -> None:
+        if self.midamble_symbols not in MIDAMBLE_INTERVALS:
+            raise BurstValidationError(f"midamble_symbols must be one of {MIDAMBLE_INTERVALS}")
+        if type(self.fec_max_iterations) is not int or self.fec_max_iterations < 1:
+            raise BurstValidationError("fec_max_iterations must be a positive integer")
+
+
+@dataclass(frozen=True, slots=True)
 class BurstConfig:
     """Validated resource and allocation limits for one finite burst."""
 
@@ -183,10 +202,13 @@ class BurstConfig:
     # Wire-v5 receive settings, and the switches that turn either acquisition
     # family off.  The legacy fields above keep their meaning for v1-v4.
     v5: V5RxConfig = field(default_factory=V5RxConfig)
+    v6: V6Config = field(default_factory=V6Config)
 
     def __post_init__(self) -> None:
         if not isinstance(self.v5, V5RxConfig):
             raise BurstValidationError("v5 must be a V5RxConfig")
+        if not isinstance(self.v6, V6Config):
+            raise BurstValidationError("v6 must be a V6Config")
         if not (self.v5.legacy_acquisition or self.v5.v5_acquisition):
             raise BurstValidationError("at least one acquisition family must be enabled")
         if (

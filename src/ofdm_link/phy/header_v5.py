@@ -151,7 +151,12 @@ def encode_v5_header(header: V5Header, *, interleave: bool = True) -> NDArray[np
 
     if not isinstance(header, V5Header):
         raise V5HeaderError("header must be a V5Header")
-    body = _body_value(header)
+    return encode_sig_body(_body_value(header), interleave=interleave)
+
+
+def encode_sig_body(body: int, *, interleave: bool = True) -> NDArray[np.uint8]:
+    """The 144 coded bits, in grid order, of any 48-bit SIG body (v5 or v6)."""
+
     crc = crc16_ccitt_false(body.to_bytes(6, "big"))
     information = np.concatenate(
         (
@@ -174,7 +179,12 @@ def encode_v5_header(header: V5Header, *, interleave: bool = True) -> NDArray[np
 def v5_header_symbols(header: V5Header, *, interleave: bool = True) -> NDArray[np.complex64]:
     """The 144 BPSK SIG symbols in data-carrier order (bit 0 -> +1)."""
 
-    bits = encode_v5_header(header, interleave=interleave)
+    return sig_symbols(encode_v5_header(header, interleave=interleave))
+
+
+def sig_symbols(bits: NDArray[np.uint8]) -> NDArray[np.complex64]:
+    """BPSK of coded SIG bits (bit 0 -> +1)."""
+
     return (1.0 - 2.0 * bits.astype(np.float32)).astype(np.complex64)
 
 
@@ -202,6 +212,22 @@ def decode_v5_header(
     almost all of those as well.
     """
 
+    return parse_v5_body(
+        decode_sig_body(llrs, interleave=interleave),
+        valid_mcs=valid_mcs,
+        max_psdu_bytes=max_psdu_bytes,
+    )
+
+
+def sig_format_version(body: int) -> int:
+    """The format version of a SIG body; it has the same place in every format."""
+
+    return (body >> 44) & 0xF
+
+
+def decode_sig_body(llrs: ArrayLike, *, interleave: bool = True) -> int:
+    """The 48-bit body of 144 SIG LLRs (grid order, positive = bit 0), CRC and pad checked."""
+
     values = np.asarray(llrs, dtype=np.float32)
     if values.shape != (V5_HEADER_CODED_BITS,):
         raise V5HeaderDecodeError(f"SIG needs exactly {V5_HEADER_CODED_BITS} LLRs")
@@ -223,7 +249,13 @@ def decode_v5_header(
         raise V5HeaderIntegrityError("SIG pad bits are not zero")
     if _bits_to_int(decoded[body_end:crc_end]) != crc16_ccitt_false(body.to_bytes(6, "big")):
         raise V5HeaderIntegrityError("SIG CRC-16 failed")
-    format_version = (body >> 44) & 0xF
+    return body
+
+
+def parse_v5_body(body: int, *, valid_mcs: frozenset[int], max_psdu_bytes: int) -> V5Header:
+    """The v5 header in a CRC-checked SIG body, or a :class:`V5HeaderDecodeError`."""
+
+    format_version = sig_format_version(body)
     mcs_index = (body >> 38) & 0x3F
     psdu_length = (body >> 22) & 0xFFFF
     seed = (body >> 15) & 0x7F
