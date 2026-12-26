@@ -110,6 +110,21 @@ def test_unheard_bursts_enter_and_an_idle_node_does_not() -> None:
     assert [driver.step(None)[1] for _ in range(3)] == ["good", "good", "unheard"]
 
 
+def test_unheard_bursts_restart_the_second_and_a_single_empty_report_does_not() -> None:
+    driver = Driver()
+    driver.now()
+    good = [driver.step(15.0)[0] for _ in range(5)]
+    assert driver.step(None)[0] == "long"  # one burst lost: the second goes on
+    good += [driver.step(15.0)[0] for _ in range(5)]
+    assert good == ["long"] * 9 + ["normal"]
+
+    driver = Driver()
+    driver.now()
+    for snr in (15.0,) * 6 + (None,) * 6:
+        assert driver.step(snr)[0] == "long"
+    assert [driver.step(15.0)[0] for _ in range(11)] == ["long"] * 10 + ["normal"]
+
+
 def test_preambles_without_an_snr_are_neither_weak_nor_unheard() -> None:
     driver = Driver().settle()
     for _ in range(4):

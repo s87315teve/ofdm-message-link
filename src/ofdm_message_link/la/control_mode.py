@@ -13,14 +13,15 @@ there is no I/O, clock or thread.
              ``weak``     two SNRs in a row, in as many reports, below ``enter_snr_db``
              ``data``     our data itself is being sent at MCS 20-23
 ``normal``   for ``exit_hold_s`` without a break, and in at least 5 reports: SNR at least
-             ``exit_snr_db``, the peer not silent, data not at MCS 20-23
+             ``exit_snr_db``, the peer not silent, our bursts not ``unheard``, data not at
+             MCS 20-23
 ===========  ============================================================================
 
 A node starts in ``long`` with reason ``start``, and the reason of ``normal`` is
 ``good``.  While ``long`` waits out ``exit_hold_s`` it keeps the reason it had.  A report
-that heard nothing has no SNR: it counts towards ``unheard`` only.  With control packets
-alone, one per report, ``unheard`` takes three reports.  ``fixed`` is the
-reason when ``la.control.mode`` pins the mode.
+that heard nothing has no SNR: it counts towards ``unheard`` only, and a single one does
+not break the hold.  With control packets alone, one per report, ``unheard`` takes three
+reports.  ``fixed`` is the reason when ``la.control.mode`` pins the mode.
 """
 
 from __future__ import annotations
@@ -109,6 +110,8 @@ class ControlModeSelector:
             begin = end - report.window_s
             self._unheard_reports += 1
             self._unheard_sent += sum(begin <= sent < end for sent in self._sent)
+            if self._unheard():
+                self._restart_hold()
         else:
             self._unheard_reports = self._unheard_sent = 0
         snr_db = self._peer_snr_db = report.snr_mean_db
@@ -156,7 +159,7 @@ class ControlModeSelector:
             return "data"
         if self._silent(now_s):
             return "silent"
-        if self._unheard_reports >= REPORTS_TO_ENTER and self._unheard_sent >= SENT_TO_ENTER:
+        if self._unheard():
             return "unheard"
         if self._weak_reports >= REPORTS_TO_ENTER:
             return "weak"
@@ -167,6 +170,9 @@ class ControlModeSelector:
 
         since = self._started_s if self._last_heard_s is None else self._last_heard_s
         return since is not None and now_s - since >= self._settings.silent_s
+
+    def _unheard(self) -> bool:
+        return self._unheard_reports >= REPORTS_TO_ENTER and self._unheard_sent >= SENT_TO_ENTER
 
     def _held(self, now_s: float) -> bool:
         return (
