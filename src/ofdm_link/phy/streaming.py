@@ -20,8 +20,9 @@ from .burst import (
     _decode_burst_with_acquisition,
 )
 from .burst_v5 import probe_v5_burst
+from .burst_v6 import DecodedBlocksBurst
 from .codec import DEFAULT_DUAL_VERSION_FRAME_DECODER, demap_symbols
-from .mcs_table import V5_WIRE_VERSION
+from .mcs_table import V5_WIRE_VERSION, V6_WIRE_VERSION
 from .ofdm import OfdmNumerology
 from .sync import (
     PreambleMeasurement,
@@ -120,6 +121,7 @@ class PayloadFailure:
     # A Turbo block was given up on (opt-in overload protection), so the
     # failure is not an ordinary one and has its own counter.
     abandoned: bool = False
+    v6: bool = False
 
     @classmethod
     def from_error(cls, error: BurstDecodeError) -> PayloadFailure:
@@ -134,17 +136,19 @@ class PayloadFailure:
 
     @classmethod
     def from_burst(cls, burst: AnyDecodedBurst) -> PayloadFailure | None:
-        """The failure a returned burst stands for: a v5 PSDU whose FCS failed.
+        """The failure a returned burst stands for: a v5 PSDU whose FCS failed,
+        or a v6 burst with a bad block.
 
-        A v5 payload whose FCS fails is still returned (its CRC-valid
-        subframes are delivered), but it counts as a payload CRC failure.
+        Such a payload is still returned (its CRC-valid subframes, or its good
+        blocks, are delivered), but it counts as a payload CRC failure.
         """
 
         if getattr(burst, "fcs_ok", True):
             return None
         reasons = tuple(getattr(burst.diagnostics, "early_stop_reasons", ()) or ())
-        return cls(diagnosed=True, crc_failed=True, v5=True,
-                   abandoned=ABANDONED_REASON in reasons)
+        v6 = isinstance(burst, DecodedBlocksBurst)
+        return cls(diagnosed=True, crc_failed=True, v5=not v6,
+                   abandoned=ABANDONED_REASON in reasons, v6=v6)
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,6 +182,12 @@ class StreamingDecoderSnapshot:
     # protection).  Counted here only: not an attempt, failure or CRC failure,
     # so payload BLER keeps its meaning.  Always 0 with protection off.
     payload_abandoned: int = 0
+    # The new air format: bursts whose blocks all passed (also in
+    # ``valid_decoded_bursts``), and its blocks.  A burst with a bad block counts
+    # in ``crc_failures`` and ``psdu_fcs_failures`` like a failed v5 PSDU.
+    bursts_v6: int = 0
+    v6_blocks_ok: int = 0
+    v6_blocks_failed: int = 0
 
 
 class StreamingBurstDecoder:
@@ -257,6 +267,9 @@ class StreamingBurstDecoder:
         self._bursts_v5 = 0
         self._psdu_fcs_failures = 0
         self._payload_abandoned = 0
+        self._bursts_v6 = 0
+        self._v6_blocks_ok = 0
+        self._v6_blocks_failed = 0
         rx = config.v5
         self._legacy_sync = config.sync if rx.legacy_acquisition else None
         self._v5_sync = rx.acquisition if rx.v5_acquisition else None
@@ -301,6 +314,9 @@ class StreamingBurstDecoder:
             bursts_v5=self._bursts_v5,
             psdu_fcs_failures=self._psdu_fcs_failures,
             payload_abandoned=self._payload_abandoned,
+            bursts_v6=self._bursts_v6,
+            v6_blocks_ok=self._v6_blocks_ok,
+            v6_blocks_failed=self._v6_blocks_failed,
         )
 
     def drain_link_snr_db(self) -> tuple[float, ...]:
@@ -627,16 +643,17 @@ class StreamingBurstDecoder:
             self._payload_abandoned += 1
             return
         self._payload_decode_attempts += 1
-        is_v5 = (
-            failure.v5
-            if failure is not None
-            else burst is not None and burst.diagnostics.wire_version == V5_WIRE_VERSION
-        )
+        version = None if burst is None else burst.diagnostics.wire_version
+        if version == V6_WIRE_VERSION:
+            self._v6_blocks_ok += burst.blocks_ok
+            self._v6_blocks_failed += len(burst.blocks) - burst.blocks_ok
         if failure is None:
             self._valid_decoded_bursts += 1
             if burst is not None:
-                if is_v5:
+                if version == V5_WIRE_VERSION:
                     self._bursts_v5 += 1
+                elif version == V6_WIRE_VERSION:
+                    self._bursts_v6 += 1
                 else:
                     self._bursts_legacy += 1
             return
@@ -645,7 +662,7 @@ class StreamingBurstDecoder:
             self._unclassified_decode_failures += 1
         elif failure.crc_failed:
             self._crc_failures += 1
-            if failure.v5:
+            if failure.v5 or failure.v6:
                 self._psdu_fcs_failures += 1
 
     def reset_stream(self) -> None:

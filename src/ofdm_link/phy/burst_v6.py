@@ -1,0 +1,237 @@
+"""Wire-v6 burst: header, block code, payload and opening strung together.
+
+::
+
+    blocks -> LDPC -> scramble -> mapper order -> 128-point OFDM -> after the opening
+    samples -> opening -> CFO -> 128-point OFDM -> NR order -> descramble -> LDPC -> blocks
+
+No algorithm lives here.  A block whose CRC fails is a normal result: it comes
+back as None and the others are delivered.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass
+from functools import lru_cache
+
+import numpy as np
+from numpy.typing import NDArray
+
+from .block_codec import BlockCodec
+from .burst import BurstConfig, BurstDecodeError, BurstValidationError, _require_config
+from .burst_plan import MAX_BURST_SAMPLES, BurstPlan, plan_for_header
+from .codec import MCS
+from .header_v5 import V5HeaderDecodeError
+from .header_v6 import BURST_ID_MODULUS, V6Header
+from .label_order import mapper_to_nr, nr_to_mapper
+from .mcs_table import V6_WIRE_VERSION, McsTableEntry, McsTableError, mcs_entry, v6_entries
+from .opening import OpeningReception, opening_for
+from .payload_layout import KnownCells
+from .payload_ofdm import demodulate, modulate
+from .scrambler import descramble_llrs, scramble_bits
+from .sync_v5 import V5Acquisition, correct_v5_cfo
+
+# What a burst keeps for the constellation.  It goes from a decode worker to the receive
+# loop, and the window draws 512 of a burst's symbols anyway.
+_SHOWN_SYMBOLS = 512
+
+
+@dataclass(frozen=True, slots=True)
+class EncodedBurstV6:
+    """One v6 burst waveform without guards, and what it signals."""
+
+    samples: NDArray[np.complex64]
+    header: V6Header
+    plan: BurstPlan
+
+    @property
+    def sample_count(self) -> int:
+        return int(self.samples.size)
+
+
+@dataclass(frozen=True, slots=True)
+class V6Diagnostics:
+    """How one v6 burst was received.  Plain data; crosses the decode workers' boundary.
+
+    ``sinr_data_db`` compares directly with the reported preamble SNR: signal over
+    everything that is not the expected signal on the header, pilots and midambles.
+    """
+
+    acquisition: V5Acquisition
+    header_noise_variance: float
+    ltf_noise_variance: float
+    sinr_data_db: float
+    assumed_speed_kmh: float | None
+    iterations_per_block: tuple[int, ...]
+    decoder_latency_seconds: float
+    outer_crc_ok: bool
+    # Largest |I| or |Q| over the burst (full scale 1.0).
+    peak: float
+    wire_version: int = V6_WIRE_VERSION
+
+
+@dataclass(frozen=True, slots=True)
+class DecodedBlocksBurst:
+    """One v6 burst's blocks and its half-open range in the input.
+
+    ``blocks[i]`` is None when block ``i`` failed a CRC.
+    """
+
+    blocks: tuple[bytes | None, ...]
+    header: V6Header
+    burst_start: int
+    burst_end: int
+    diagnostics: V6Diagnostics
+    # Some of the equalized data symbols, for the constellation only.
+    payload_symbols: NDArray[np.complex64]
+
+    @property
+    def mcs_index(self) -> int:
+        return self.header.mcs_index
+
+    @property
+    def modulation(self) -> MCS:
+        return mcs_entry(self.header.mcs_index).modulation
+
+    @property
+    def scrambler_seed(self) -> int:
+        return self.header.scrambler_seed
+
+    @property
+    def blocks_ok(self) -> int:
+        return sum(block is not None for block in self.blocks)
+
+    @property
+    def fcs_ok(self) -> bool:
+        """Whether every block of the burst passed."""
+
+        return self.blocks_ok == len(self.blocks)
+
+
+@lru_cache(maxsize=4)
+def _codec(max_iterations: int) -> BlockCodec:
+    return BlockCodec(max_iterations=max_iterations)
+
+
+@lru_cache(maxsize=1)
+def _short_mcs() -> frozenset[int]:
+    return frozenset(e.index for e in v6_entries(include_hidden=True) if e.opening == "short")
+
+
+def encode_burst_v6(
+    blocks: Sequence[bytes],
+    entry: McsTableEntry,
+    config: BurstConfig | None = None,
+    *,
+    scrambler_seed: int,
+    burst_id: int,
+) -> EncodedBurstV6:
+    """Encode equally long ``blocks`` as one v6 burst (first transmission)."""
+
+    settings = _require_config(config)
+    header = V6Header(
+        mcs_index=entry.index,
+        block_count=len(blocks),
+        block_bytes=len(blocks[0]) if blocks else 0,
+        scrambler_seed=scrambler_seed,
+        burst_id=burst_id % BURST_ID_MODULUS,
+        midamble_interval=settings.v6.midamble_symbols,
+    )
+    plan = plan_for_header(header)
+    if plan.sample_count > MAX_BURST_SAMPLES:
+        raise BurstValidationError(
+            f"the burst would be {plan.sample_count} samples, over {MAX_BURST_SAMPLES}"
+        )
+    coded = _codec(settings.v6.fec_max_iterations).encode(blocks, plan.codes)
+    bits = nr_to_mapper(scramble_bits(coded, scrambler_seed), entry.bits_per_symbol)
+    opening = opening_for(plan.opening).transmit((header.to_body(),), settings)
+    samples = np.concatenate((opening, modulate(bits, plan.layout)))
+    samples.setflags(write=False)
+    return EncodedBurstV6(samples, header, plan)
+
+
+def read_v6_header(body: int) -> tuple[V6Header, BurstPlan]:
+    """The header of a short opening and the burst it announces, checked as a receiver must."""
+
+    try:
+        header = V6Header.from_body(body)
+        if header.mcs_index not in _short_mcs():
+            raise V5HeaderDecodeError(
+                f"SIG mcs_index {header.mcs_index} is not a v6 entry with the short opening"
+            )
+        if header.has_sig2:
+            raise V5HeaderDecodeError("retransmissions (SIG2) are not supported yet")
+        plan = plan_for_header(header)
+    except (V5HeaderDecodeError, McsTableError, ValueError) as error:
+        raise BurstDecodeError(f"fixed signaling header decode failed: {error}") from error
+    if plan.sample_count > MAX_BURST_SAMPLES:
+        raise BurstDecodeError(f"signaled burst exceeds {MAX_BURST_SAMPLES} samples")
+    return header, plan
+
+
+def decode_v6_payload(
+    values: NDArray[np.complex64],
+    acquisition: V5Acquisition,
+    settings: BurstConfig,
+    opening: OpeningReception,
+) -> DecodedBlocksBurst:
+    """Decode the burst whose opening is already received."""
+
+    header, plan = read_v6_header(opening.body)
+    start = opening.payload_start
+    end = start + plan.layout.sample_count
+    if end > values.size:
+        raise BurstDecodeError(
+            f"truncated payload: need {end} samples, received {values.size}",
+            required_sample_count=end,
+        )
+    # Windows as early as the opening's, in the opening's phase reference.
+    backoff = settings.v5.fft_backoff_samples
+    samples = correct_v5_cfo(
+        values[start - backoff : end - backoff], start=start - backoff, acquisition=acquisition
+    )
+    received = values[acquisition.stf_start : end]
+    try:
+        payload = demodulate(samples, opening.channel, plan.layout, with_symbols=True)
+        llrs = descramble_llrs(
+            mapper_to_nr(payload.llrs, plan.layout.bits_per_symbol), header.scrambler_seed
+        )
+        started = time.perf_counter()
+        results = _codec(settings.v6.fec_max_iterations).decode(llrs, plan.codes)
+        latency = time.perf_counter() - started
+    except (ValueError, RuntimeError, ImportError) as error:  # ImportError: no LDPC module
+        raise BurstDecodeError(f"payload frame decode failed: {error}") from error
+    return DecodedBlocksBurst(
+        blocks=tuple(result.data if result.ok else None for result in results),
+        header=header,
+        burst_start=acquisition.stf_start,
+        burst_end=end,
+        diagnostics=V6Diagnostics(
+            acquisition=acquisition,
+            header_noise_variance=opening.header_noise_variance,
+            ltf_noise_variance=opening.preamble_noise_variance,
+            sinr_data_db=_joined(opening.header_cells, payload.known).sinr_db,
+            assumed_speed_kmh=payload.assumed_speed_kmh,
+            iterations_per_block=tuple(result.iterations for result in results),
+            decoder_latency_seconds=latency,
+            outer_crc_ok=all(result.ok for result in results),
+            peak=float(max(np.max(np.abs(part)) for part in (received.real, received.imag))),
+        ),
+        payload_symbols=_shown(payload.symbols),
+    )
+
+
+def _joined(first: KnownCells, second: KnownCells) -> KnownCells:
+    """Both parts of a burst as one: energies add, decibels do not."""
+
+    return KnownCells(
+        first.signal + second.signal, first.error + second.error, first.count + second.count
+    )
+
+
+def _shown(symbols: NDArray[np.complex64]) -> NDArray[np.complex64]:
+    """At most ``_SHOWN_SYMBOLS`` of them, from all over the burst: enough for a constellation."""
+
+    return symbols[:: max(1, -(-symbols.size // _SHOWN_SYMBOLS))].copy()

@@ -6,8 +6,9 @@ not need a matching startup MCS.  Keeping resolution in one place still makes
 the two commands in the README a matched pair for the parameters that really
 are shared.
 
-The transmitter sends only wire v5, so its ``--mcs-index`` takes the v5
-indices 8-17; the receiver's is a display hint and accepts the whole table.
+The transmitter's ``--mcs-index`` takes the v5 indices 8-17 and, with
+``phy.v6.enabled_tx``, the v6 ones from 24; the receiver's is a display hint and
+accepts the whole table.
 """
 
 from __future__ import annotations
@@ -24,6 +25,8 @@ from ofdm_link.phy.mcs_table import (
     McsTableEntry,
     mcs_entry,
     v5_entries,
+    v6_entries,
+    why_not_sendable,
 )
 from ofdm_link.radio.uhd import RF_ENABLE_ACKNOWLEDGEMENT, B210Settings
 
@@ -133,7 +136,12 @@ def add_common_arguments(
             )
         ),
     )
-    entries = ALL_MCS_ENTRIES if receiver_display_only else v5_entries(include_hidden=True)
+    entries = (
+        ALL_MCS_ENTRIES
+        if receiver_display_only
+        else (*v5_entries(include_hidden=True), *v6_entries(include_hidden=True))
+    )
+    parser.set_defaults(mcs_index_is_hint=receiver_display_only)
     link.add_argument(
         "--mcs-index",
         type=int,
@@ -614,6 +622,10 @@ def resolve(args: argparse.Namespace) -> ResolvedOptions:
     mcs = selected_entry.modulation if selected_entry is not None else (
         MCS[args.mcs.upper()] if args.mcs else None
     )
+    if selected_entry is not None and not getattr(args, "mcs_index_is_hint", False):
+        reason = why_not_sendable(selected_entry, v6_tx=config.phy.v6.enabled_tx)
+        if reason is not None:
+            raise SystemExit(f"--mcs-index: {reason}")
     try:
         profile = build_phy_profile(
             config,
@@ -739,6 +751,36 @@ def apply_cpu_budget(resolved: ResolvedOptions, args: argparse.Namespace | None 
         line += f"; {resolved.receive_feed_source}"
     print(line, file=sys.stderr, flush=True)
     return budget
+
+
+def check_new_format(resolved: ResolvedOptions) -> None:
+    """Log the new air format's native module; stop if this node may send the format and cannot.
+
+    Call it in ``main`` after :func:`apply_performance_options`, before any engine
+    starts.  Without ``phy.v6.enabled_tx`` a missing module is only a warning: the
+    old format does not need it, and a new burst is then lost like a damaged one.
+    """
+
+    import sys
+
+    from ofdm_link.phy import native_backend
+
+    v6_tx = resolved.profile.v6_tx
+    path, problem = native_backend.new_format_modules(transmit=v6_tx)
+    if problem is None:
+        print(f"[new-format] LDPC module loaded from {path}", file=sys.stderr, flush=True)
+        return
+    rebuild = f"rebuild from the repository root with: {native_backend.REBUILD}"
+    if v6_tx:
+        raise SystemExit(
+            f"phy.v6.enabled_tx is on, but {problem}; {rebuild} (or turn phy.v6.enabled_tx off)"
+        )
+    print(
+        f"[new-format] WARNING: {problem}; bursts of the new format (MCS 20-46) will be lost, "
+        f"the old format is not affected; {rebuild}",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 def settings_for(

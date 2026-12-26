@@ -396,12 +396,17 @@ class UdpDuplexFactory:
     rx_port: int
     peak_amplitude: float = 0.7
     snr_db: float | None = None
+    # Of our own socket; the kernel grants at most net.core.rmem_max.  None: the source's default.
+    receive_buffer_bytes: int | None = None
 
     def __call__(self) -> DuplexEndpoint:
-        from .transport import UdpSampleSink, UdpSampleSource
+        from .transport import DEFAULT_RECEIVE_BUFFER_BYTES, UdpSampleSink, UdpSampleSource
 
         sink = UdpSampleSink(host=self.host, port=self.tx_port, peak_amplitude=self.peak_amplitude)
-        source = UdpSampleSource(bind_host=self.host, port=self.rx_port, snr_db=self.snr_db)
+        source = UdpSampleSource(
+            bind_host=self.host, port=self.rx_port, snr_db=self.snr_db,
+            receive_buffer_bytes=self.receive_buffer_bytes or DEFAULT_RECEIVE_BUFFER_BYTES,
+        )
         return DuplexEndpoint(
             sink, source, description=f"udp TX :{self.tx_port} RX :{self.rx_port}"
         )
@@ -441,21 +446,27 @@ class NodeSpec:
     rx_inline_decode_samples: int = 0
     # --tx-queue-max-wait-ms, in seconds: TransmitWorker.max_queue_wait_s.
     tx_queue_max_wait_s: float | None = None
+    # phy.v6.enabled_tx and la.robust_mcs of the configuration.
+    v6_tx: bool = False
+    robust_mcs: int = 8
 
 
 def la_context(spec: NodeSpec, sample_rate: float):
     """The :class:`~.la.api.LaContext` both the parent check and the child use."""
+
+    from ofdm_link.phy.mcs_table import tx_entries
 
     from .la.api import LaContext
     from .la.thresholds import build_ladder, load_thresholds
 
     thresholds = load_thresholds(spec.thresholds_path)
     return LaContext(
-        ladder=build_ladder(thresholds),
+        ladder=build_ladder(thresholds, tx_entries(v6_tx=spec.v6_tx)),
         thresholds_db=thresholds,
         initial_mcs_index=spec.mcs_index,
         sample_rate=float(sample_rate),
         node_id=spec.node_id,
+        v6_tx=spec.v6_tx,
     )
 
 
@@ -670,6 +681,8 @@ def _node_main(profile, spec: NodeSpec, ui_fps, decode_workers, aggregation, cpu
         own_seed_range=tuple(spec.seed_range),
         # The LA log's "la" lines name the DATA sequence the new MCS starts at.
         next_sequence=lambda: transmitter.next_sequence,
+        robust_mcs=spec.robust_mcs,
+        v6_tx=spec.v6_tx,
     )
     controller.set_tx_gain(spec.tx_gain_db)
     counters = TxCounters()

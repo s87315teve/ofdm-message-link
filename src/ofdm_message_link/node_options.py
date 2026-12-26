@@ -36,7 +36,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from ofdm_link.phy.mcs_table import McsTableEntry, mcs_entry
+from ofdm_link.phy.mcs_table import McsTableEntry, mcs_entry, why_not_sendable
 from ofdm_link.phy.sync_v5 import MAX_FFT_BACKOFF_SAMPLES
 
 from . import log_limits, options
@@ -242,14 +242,12 @@ def _kernel_buffers(value: str) -> int:
     return parsed
 
 
-def _v5_index(value: str) -> int:
+def _mcs_index(value: str) -> int:
     index = int(value)
     try:
-        entry = mcs_entry(index)
+        mcs_entry(index)
     except Exception:
         raise argparse.ArgumentTypeError(f"{value} is not an MCS index") from None
-    if entry.family != "v5":
-        raise argparse.ArgumentTypeError("must be a wire-v5 index, 8-17")
     return index
 
 
@@ -389,7 +387,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help=f"RX-side measurement and reporting module (default: {DEFAULT_REPORTER})")
     la.add_argument("--feedback-reporter-arg", action="append", default=[], metavar="K=V",
                     help="keyword argument for the reporter class, repeatable")
-    la.add_argument("--control-mcs-index", type=_v5_index, default=None, metavar="N",
+    la.add_argument("--control-mcs-index", type=_mcs_index, default=None, metavar="N",
                     help="MCS of control-only bursts (default: the profile's, else 8)")
     la.add_argument("--la-log", default=None, metavar="PATH",
                     help="append every LA decision and feedback report as JSON lines")
@@ -539,6 +537,10 @@ def resolve_node(args: argparse.Namespace) -> NodeSetup:
     control_index = (
         duplex.control_mcs_index if args.control_mcs_index is None else args.control_mcs_index
     )
+    control_entry = mcs_entry(control_index)
+    reason = why_not_sendable(control_entry, v6_tx=resolved.profile.v6_tx)
+    if reason is not None:
+        raise SystemExit(f"--control-mcs-index: {reason}")
     return NodeSetup(
         resolved=resolved,
         node_id=args.node_id,
@@ -557,7 +559,7 @@ def resolve_node(args: argparse.Namespace) -> NodeSetup:
         udp_peer_port=(
             node_ports(peer).udp_sample if args.udp_peer_port is None else args.udp_peer_port
         ),
-        control_entry=mcs_entry(control_index),
+        control_entry=control_entry,
         seed_range=SEED_RANGES[args.node_id],
         gain_profile=args.gain_profile or (),
         warnings=tuple(warnings),

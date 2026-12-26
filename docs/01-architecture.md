@@ -72,6 +72,11 @@ TX 只送 wire v5 的 burst（單位：sample，5 MS/s 時 1 sample = 0.2 µs）
 - Guard 是前後的 zero sample。STF 吸收 radio 開始發射時的 transient，所以前面只要 16 個。
 - 900-byte datagram 一個 burst 時：MCS 8 是 19 600 samples（3.92 ms），MCS 14 是 4 880 samples（0.98 ms）。
 
+新空中格式（wire v6，MCS 24–46，預設只收不送）的 STF、LTF、SIG 和上圖相同，SIG 的版本欄位不同。Payload 換成 128 點
+OFDM（每個 symbol 144 samples、96 個 data carrier），中間夾已知的訓練 symbol 讓移動時的 channel 跟得上，內容是幾個各自
+編碼（LDPC）、各自檢查的塊。因為開頭一樣，偵測與 SIG 只做一次，解出版本才分兩條路；長度由 `phy/burst_plan.py` 算，
+塊的解碼在 decode worker 做。欄位見 [7.12 節](07-reference.md#712-新空中格式wire-v6)。
+
 **接收端先解 SIG 才知道 payload 用哪種 MCS，所以 RX 不必預先設定 MCS。** 但 sample rate 不在
 header 裡：兩端 sample rate 不同，等於對「一個 sample 代表多少時間」有不同解讀，連 preamble 都
 對不上。所以兩端**必須一致的只有 sample rate**。
@@ -216,6 +221,7 @@ PHY library，在 `src/ofdm_link/`：
 | `phy/fec.py` / `phy/turbo.py` / `phy/turbo_native.cpp` | Convolutional code 與 Turbo code；C++ 寫的 decoder |
 | `phy/acq_native.cpp` / `phy/header_native.cpp` / `phy/tx_native.cpp` / `phy/native_backend.py` | Acquisition、SIG probe 與 TX encode 的 C++ 版；`native_backend.py` 決定用 C++ 或 Python 參考實作（[7.10 節](07-reference.md#710-效能開關與-native-模組)） |
 | `phy/ofdm.py` | Subcarrier 配置、IFFT／FFT、cyclic prefix、pilot |
+| `phy/payload_layout.py` / `phy/payload_ofdm.py` / `phy/payload_channel.py` | 新空中格式的資料段（128 點、中間訓練符號）：符號排列與已知值；bits ⇄ sample 與 soft bits；沿 burst 追蹤 channel。不知道用哪種 FEC |
 | `phy/sync.py` | 舊格式 preamble 的產生與偵測、CFO 估計；兩種 acquisition 共用的掃描（`acquire_all`） |
 | `phy/sync_v5.py` | v5 的 STF／LTF、acquisition、LTF 的 channel 與 SNR 量測 |
 | `phy/channel.py` | Channel estimation 與 equalization |
@@ -224,9 +230,15 @@ PHY library，在 `src/ofdm_link/`：
 | `phy/scrambler.py` | 802.11 scrambler |
 | `phy/rate_match.py` / `phy/psdu_codec.py` | TS 36.212 rate matching；PSDU 的 FCS、Turbo encode／decode |
 | `phy/ampdu.py` | A-MPDU 的 delimiter、打包與拆解 |
+| `phy/block_codec.py` / `phy/ldpc_native.cpp` | 新空中格式的碼塊：5G NR 的 CRC、LDPC、rate matching、bit 交錯與軟資訊合併（TS 38.212）。沒有 Python 版 |
+| `phy/label_order.py` | 一個 symbol 裡的 bit 順序：NR（I0 Q0 I1 Q1…）與本專案 mapper（I 全部再 Q 全部）互換 |
 | `phy/burst.py` / `phy/burst_v5.py` | 把上面全部組成一個 burst，以及反過來解一個 burst（舊格式／v5） |
 | `phy/streaming.py` | 從連續的 sample stream 裡找出一個個 burst |
-| `phy/mcs_table.py` | MCS 的定義：舊格式 0–7、v5 8–17 |
+| `phy/mcs_table.py` | MCS 的定義：舊格式 0–7、v5 8–17、新格式 20–46 |
+| `phy/opening.py` | Preamble、training 與 SIG 的收發，v5 與新格式共用；一種開頭一個實作（目前只有一般開頭） |
+| `phy/header_v6.py` / `phy/burst_plan.py` | 新格式的 SIG 欄位（唯一知道 bit 位置的地方）／由欄位算出整個 burst 的長度與每塊的 bit 數 |
+| `phy/payload_ofdm.py`、`payload_channel.py`、`payload_layout.py` / `phy/block_codec.py` | 新格式的 128 點 OFDM payload／LDPC 塊編解碼 |
+| `phy/burst_v6.py` | 把上面幾個串成新格式的 burst，以及反過來 |
 | `radio/uhd.py` | 建立 UHD（USRP）的 source 與 sink，以及 RF 授權閘門 |
 | `radio/simulation.py` | 測試用的 channel 模型（multipath、CFO、sample clock offset） |
 | `runtime/factory.py` | 依設定挑選成對的 encoder／decoder |

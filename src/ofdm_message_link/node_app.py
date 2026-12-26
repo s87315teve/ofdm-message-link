@@ -347,10 +347,11 @@ class ControlServer:
 
 
 def control_handler(worker, monitor: NodeMonitor, *, log_mark: Callable[[str], None],
-                    request_stop: Callable[[], None]) -> Callable[[dict], dict]:
+                    request_stop: Callable[[], None],
+                    v6_tx: bool = False) -> Callable[[dict], dict]:
     """The commands of the control socket, against a ProcessNodeWorker-like object."""
 
-    from ofdm_link.phy.mcs_table import mcs_entry
+    from ofdm_link.phy.mcs_table import mcs_entry, why_not_selectable
 
     def handle(request: dict) -> dict:
         command = request.get("cmd")
@@ -370,8 +371,9 @@ def control_handler(worker, monitor: NodeMonitor, *, log_mark: Callable[[str], N
         if command == "set_mcs":
             value = request.get("mcs")
             entry = None if value is None else mcs_entry(int(value))
-            if entry is not None and (entry.family != "v5" or not entry.tx_visible):
-                return {"ok": False, "error": f"MCS {value} is not a transmit-visible v5 entry"}
+            reason = None if entry is None else why_not_selectable(entry, v6_tx=v6_tx)
+            if reason is not None:
+                return {"ok": False, "error": reason}
             worker.select_mcs_entry(entry)
             return {"ok": True}
         if command == "set_la":
@@ -420,6 +422,7 @@ class HeadlessNode:
         clock: Callable[[], float] = time.monotonic,
         out=sys.stderr,
         events=None,
+        v6_tx: bool = False,
     ) -> None:
         self.worker = worker
         self.events = events
@@ -429,6 +432,7 @@ class HeadlessNode:
         self.ready_file = ready_file
         self.control_port = control_port
         self.duration_s = duration_s
+        self.v6_tx = v6_tx
         self.schedule = node_options.GainSchedule(gain_profile)
         self.clock = clock
         self.out = out
@@ -493,7 +497,7 @@ class HeadlessNode:
                     self.control = ControlServer(
                         self.control_port,
                         control_handler(self.worker, self.monitor, log_mark=self._log_mark,
-                                        request_stop=self.request_stop),
+                                        request_stop=self.request_stop, v6_tx=self.v6_tx),
                     )
                 except OSError as error:
                     print(f"node_app: cannot open control port {self.control_port}: {error}",
@@ -572,6 +576,8 @@ def build_spec(args, setup: node_options.NodeSetup) -> NodeSpec:
         rx_inline_decode_samples=getattr(args, "rx_inline_decode_samples", 0),
         tx_queue_max_wait_s=(None if getattr(args, "tx_queue_max_wait_ms", None) is None
                              else args.tx_queue_max_wait_ms / 1e3),
+        v6_tx=setup.resolved.profile.v6_tx,
+        robust_mcs=setup.resolved.config.la.robust_mcs,
     )
 
 
@@ -685,6 +691,7 @@ def main(argv: list[str] | None = None) -> int:
     spec = build_spec(args, setup)
     validate_algorithms(spec, setup.resolved.profile.sample_rate)
     options.apply_performance_options(args)
+    options.check_new_format(setup.resolved)
     # After --cpu-affinity, so cpu_cores 0 counts the pinned CPUs.
     options.apply_cpu_budget(setup.resolved, args)
     if args.headless:
@@ -714,6 +721,7 @@ def open_events(args, setup: node_options.NodeSetup, spec: NodeSpec, factory):
     if path is None:
         return None
     from ofdm_link import __version__
+    from ofdm_link.phy import native_backend
 
     from .burst_events import CLIPPING_LEVEL, EventLogWriter
 
@@ -742,6 +750,8 @@ def open_events(args, setup: node_options.NodeSetup, spec: NodeSpec, factory):
         "tx_keyed_runs": tx_keyed_runs(factory),
         "snr_fft_advance_samples": setup.resolved.profile.config.phy.rx.snr_fft_advance_samples,
         "fft_backoff_samples": setup.resolved.profile.config.phy.rx.fft_backoff_samples,
+        "v6_tx": spec.v6_tx,
+        "ldpc_module": native_backend.new_format_modules(transmit=False)[0],
     })
     return writer
 
@@ -821,6 +831,7 @@ def run_headless(args, setup: node_options.NodeSetup, spec: NodeSpec) -> int:
         duration_s=args.duration,
         gain_profile=setup.gain_profile,
         events=events,
+        v6_tx=spec.v6_tx,
     )
     signal.signal(signal.SIGTERM, node.request_stop)
     signal.signal(signal.SIGINT, node.request_stop)

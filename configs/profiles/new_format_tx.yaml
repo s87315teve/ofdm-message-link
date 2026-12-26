@@ -1,0 +1,10 @@
+# Add-on overlay: allow sending the new air format (MCS 24-46).  Pass it after
+# the profile that sets frequencies and rates, at both nodes, once both run a
+# version that can receive it.  Which format goes out is then only a matter of
+# the MCS: `set_mcs 33` or a threshold table that lists new entries.
+phy:
+  v6:
+    enabled_tx: true
+
+la:
+  robust_mcs: 24

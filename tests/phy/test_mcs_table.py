@@ -27,6 +27,7 @@ from ofdm_link.phy.mcs_table import (
     MCS_TABLE,
     V5_MCS_TABLE,
     V5_WIRE_VERSION,
+    V6_MCS_TABLE,
     McsTableError,
     describe_mcs_entry,
     mcs_entry,
@@ -195,8 +196,9 @@ def test_v5_entries_have_the_designed_fields_and_spectral_efficiency() -> None:
         assert entry.wire_version == V5_WIRE_VERSION
         assert mcs_entry(entry.index) is entry
         assert mcs_index_for(entry.modulation, "turbo_rm", entry.code_rate) == entry.index
-    assert ALL_MCS_ENTRIES == MCS_TABLE + V5_MCS_TABLE
-    assert [entry.index for entry in ALL_MCS_ENTRIES] == list(range(MAX_MCS_INDEX + 1))
+    assert ALL_MCS_ENTRIES == MCS_TABLE + V5_MCS_TABLE + V6_MCS_TABLE
+    assert [entry.index for entry in ALL_MCS_ENTRIES[:18]] == list(range(18))
+    assert MAX_MCS_INDEX == V6_MCS_TABLE[-1].index
 
 
 def test_v5_entries_are_ordered_within_each_modulation_group() -> None:

@@ -5,9 +5,11 @@ OFDM numerology, preamble, pilots, channel estimation and equalization.  There
 is deliberately no MAC layer on top -- a one-way link has no return path, so
 TDD slots, acknowledgements and ARQ would have nothing to run on.
 
-The transmitter sends only wire-v5 bursts.  Each burst carries one PSDU: an
+The transmitter sends wire-v5 bursts, and wire-v6 ones where ``phy.v6.enabled_tx``
+allows; the MCS chosen for a burst decides which.  A v5 burst carries one PSDU: an
 A-MPDU of one or more serialized frames, one datagram per frame, so several
-small datagrams can share one preamble and SIG.  The receiver decodes v5 and
+small datagrams can share one preamble and SIG.  A v6 burst carries equal blocks,
+each an A-MPDU with its own CRC.  The receiver decodes v5 and
 legacy v1-v4 bursts side by side, because older transmitters stay in use.
 
 Two-way use (``node_app``) adds a link layer on top without changing what a
@@ -28,6 +30,7 @@ from __future__ import annotations
 
 import enum
 import itertools
+import math
 import threading
 import time
 from collections import deque
@@ -48,32 +51,45 @@ from ofdm_link.phy import (
     FrameKind,
     normalized_evm,
 )
-from ofdm_link.phy.ampdu import ampdu_body_length, pack_ampdu, unpack_ampdu
+from ofdm_link.phy.ampdu import (
+    DELIMITER_BYTES,
+    ampdu_body_length,
+    pack_ampdu,
+    pack_blocks,
+    unpack_ampdu,
+    unpack_blocks,
+)
 from ofdm_link.phy.burst import DecodedBurst
 from ofdm_link.phy.burst_v5 import AnyDecodedBurst, encode_burst_v5
+from ofdm_link.phy.burst_v6 import DecodedBlocksBurst, encode_burst_v6
 from ofdm_link.phy.codec import (
     FrameDecodeError,
     deserialize_frame,
     map_symbols,
     serialize_frame,
 )
+from ofdm_link.phy.header_v6 import BURST_ID_MODULUS, MAX_BLOCK_BYTES
 from ofdm_link.phy.mcs_table import (
     V5_WIRE_VERSION,
     McsTableEntry,
     McsTableError,
+    mcs_entry,
     mcs_index_for_wire,
+    tx_entries,
     v5_entries,
+    why_not_sendable,
 )
 from ofdm_link.phy.streaming import StreamingBurstDecoder
-from ofdm_link.runtime.airtime import v5_burst_samples_with_guards
+from ofdm_link.runtime.airtime import v5_burst_samples_with_guards, v6_burst_samples_with_guards
 from ofdm_link.runtime.factory import build_burst_config, select_frame_decoder
 from ofdm_link.runtime.overload import OverloadProtection
 from ofdm_link.runtime.overload import from_environment as overload_from_environment
 from ofdm_link.runtime.segment_decode_pool import DecodePoolError
 
 from . import datagram
-from .aggregation import AggregationLimits, plan_aggregate
+from .aggregation import AggregationLimits, BlockLayout, plan_aggregate, plan_blocks
 from .datagram import Datagram, ReassembledMessage, Reassembler
+from .burst_events import CLIPPING_LEVEL
 from .la.api import BurstReport
 
 DEFAULT_FRAME_PAYLOAD_BYTES = 996
@@ -84,6 +100,8 @@ FRAME_OVERHEAD_BYTES = 11
 # 8192-sample chunks but 751 from 65536.  Large transport chunks are split.
 _DECODER_CHUNK_SAMPLES = 8192
 _SEQUENCE_MODULUS = 1 << 16
+# 104 of 128 (and 52 of 64) carriers are occupied.
+_OCCUPIED_DB = 10.0 * math.log10(128 / 104)
 # Non-zero 802.11 scrambler seeds; 0 would switch the scrambler off.
 _SCRAMBLER_SEEDS = 127
 DEFAULT_SEED_RANGE = (1, _SCRAMBLER_SEEDS)
@@ -143,17 +161,14 @@ def default_v5_entry(modulation: MCS) -> McsTableEntry:
     return (visible or candidates)[0]
 
 
-def require_v5_entry(entry: McsTableEntry) -> McsTableEntry:
-    """Reject legacy formats on the transmit side, saying why."""
+def require_tx_entry(entry: McsTableEntry, *, v6_tx: bool) -> McsTableEntry:
+    """Reject formats this configuration cannot send, saying why."""
 
     if not isinstance(entry, McsTableEntry):
         raise TypeError("mcs_entry must be an McsTableEntry")
-    if entry.family != "v5":
-        raise ValueError(
-            f"MCS {entry.index} is a legacy wire-v{entry.wire_version} format the "
-            "receiver still decodes, but this transmitter sends only wire v5 "
-            "(MCS 8-17)"
-        )
+    reason = why_not_sendable(entry, v6_tx=v6_tx)
+    if reason is not None:
+        raise ValueError(reason)
     return entry
 
 
@@ -175,6 +190,18 @@ class PhyProfile:
     @property
     def center_frequency(self) -> float:
         return float(self.config.phy.center_frequency)
+
+    @property
+    def v6_tx(self) -> bool:
+        """Whether bursts of the new air format (MCS 24-46) may be sent."""
+
+        return bool(self.config.phy.v6.enabled_tx)
+
+    @property
+    def tx_entries(self) -> tuple[McsTableEntry, ...]:
+        """The entries offered for transmit."""
+
+        return tx_entries(v6_tx=self.v6_tx)
 
     @property
     def max_message_payload_bytes(self) -> int:
@@ -208,8 +235,8 @@ def build_phy_profile(
 ) -> PhyProfile:
     """Resolve the PHY working point, rejecting sizes the wire cannot carry.
 
-    ``mcs_entry`` may be a legacy entry, because the receiver takes it only as
-    a display hint; the transmitter enforces v5 itself.  The guards and the
+    ``mcs_entry`` may be an entry this configuration cannot send, because the
+    receiver takes it only as a display hint; the transmitter checks it itself.  The guards and the
     scrambler switch come from ``phy.v5`` unless the guards are given here
     (16 + 64 by default: the 160-sample STF absorbs the radio's leading
     transient, and 64 zeros after a burst flush the transmit filters).
@@ -252,9 +279,17 @@ def build_phy_profile(
     )
     tx_entry = (
         mcs_entry
-        if mcs_entry is not None and mcs_entry.family == "v5"
+        if mcs_entry is not None and why_not_sendable(mcs_entry, v6_tx=profile.v6_tx) is None
         else default_v5_entry(resolved)
     )
+    if profile.v6_tx:
+        largest = frame_payload_bytes + FRAME_OVERHEAD_BYTES + DELIMITER_BYTES
+        if largest > MAX_BLOCK_BYTES:
+            raise ValueError(
+                f"frame_payload_bytes {frame_payload_bytes} does not fit a v6 block: "
+                f"at most {MAX_BLOCK_BYTES - FRAME_OVERHEAD_BYTES - DELIMITER_BYTES} "
+                "with phy.v6.enabled_tx"
+            )
     # Fail at construction rather than on the first typed message.
     MessageTransmitter(profile, mcs_entry=tx_entry).encode_message(
         b"x" * profile.max_message_payload_bytes
@@ -282,7 +317,7 @@ def aggregate_body_length(datagrams: Sequence[Datagram]) -> int:
 
 @dataclass(frozen=True, slots=True)
 class OutgoingBurst:
-    """One v5 waveform transmission carrying one or more datagrams.
+    """One waveform transmission carrying one or more datagrams.
 
     ``samples`` include the guards.  ``sequences[i]`` is the PHY frame
     sequence number of ``datagrams[i]``; they are consecutive because numbers
@@ -301,6 +336,9 @@ class OutgoingBurst:
     psdu_bytes: int
     control_sequences: tuple[int, ...] = ()
     scrambler_seed: int = 0
+    # v6 bursts only: the SIG's burst number and the blocks (``psdu_bytes`` in all).
+    burst_id: int | None = None
+    block_count: int | None = None
 
     @property
     def sequence(self) -> int:
@@ -327,8 +365,11 @@ class OutgoingBurst:
         return int(self.samples.size)
 
 
+_NO_LIMITS = AggregationLimits(enabled=False)
+
+
 class MessageTransmitter:
-    """Turn application bytes into transmittable wire-v5 OFDM bursts.
+    """Turn application bytes into transmittable OFDM bursts.
 
     Fragmenting and encoding are separate steps so that the transmit worker
     can decide, burst by burst, how many queued datagrams to aggregate; that
@@ -359,7 +400,7 @@ class MessageTransmitter:
         entry = default_v5_entry(profile.mcs) if mcs_entry is None else mcs_entry
         self._profile = profile
         self._burst_config = build_burst_config(profile.config)
-        self._mcs_entry = require_v5_entry(entry)
+        self._mcs_entry = require_tx_entry(entry, v6_tx=profile.v6_tx)
         # ``phy.v5.scrambler: false`` (seed 0) is an experiment toggle only.
         self._scrambler = profile.scrambler if scrambler is None else bool(scrambler)
         self._codec_lock = threading.Lock()
@@ -369,6 +410,7 @@ class MessageTransmitter:
         self._next_sequence = 0
         self._control_sequence = itertools.count()
         self._seed_counter = itertools.count()
+        self._burst_ids = itertools.count()  # v6 bursts
         self._message_ids = itertools.count(1)
         self._origin = datagram.local_origin()
         self._guard_pre = np.zeros(profile.guard_pre_samples, dtype=np.complex64)
@@ -403,9 +445,9 @@ class MessageTransmitter:
         return self._next_sequence
 
     def select_mcs_entry(self, entry: McsTableEntry) -> None:
-        """Apply one complete v5 format atomically to the next encoded burst."""
+        """Apply one complete format atomically to the next encoded burst."""
 
-        require_v5_entry(entry)
+        require_tx_entry(entry, v6_tx=self._profile.v6_tx)
         with self._codec_lock:
             self._mcs_entry = entry
 
@@ -424,13 +466,36 @@ class MessageTransmitter:
         )
 
     def burst_sample_count(self, entry: McsTableEntry, body_bytes: int) -> int:
-        """On-air samples of a burst with this A-MPDU body, guards included."""
+        """On-air samples of a v5 burst with this A-MPDU body, guards included."""
 
         return v5_burst_samples_with_guards(
             entry,
             body_bytes,
             self._profile.guard_pre_samples,
             self._profile.guard_post_samples,
+        )
+
+    def _plan_blocks(
+        self,
+        entry: McsTableEntry,
+        lengths: Sequence[int],
+        limits: AggregationLimits,
+        *,
+        minimum: int,
+    ) -> BlockLayout:
+        return plan_blocks(
+            lengths,
+            lambda block_bytes, count: v6_burst_samples_with_guards(
+                entry,
+                block_bytes,
+                count,
+                self._burst_config.v6.midamble_symbols,
+                self._profile.guard_pre_samples,
+                self._profile.guard_post_samples,
+            ),
+            self._profile.sample_rate,
+            limits,
+            minimum=minimum,
         )
 
     def plan_burst(
@@ -450,6 +515,12 @@ class MessageTransmitter:
 
         chosen = self.active_mcs_entry if entry is None else entry
         extras = [int(length) for length in extra_mpdu_lengths]
+        if chosen.family == "v6":
+            if not datagrams:
+                return 0
+            lengths = [*extras, *(mpdu_length(piece) for piece in datagrams)]
+            layout = self._plan_blocks(chosen, lengths, limits, minimum=len(extras) + 1)
+            return layout.mpdu_count - len(extras)
         take = plan_aggregate(
             [*extras, *(mpdu_length(piece) for piece in datagrams)],
             lambda body: self.burst_sample_count(chosen, body),
@@ -467,7 +538,7 @@ class MessageTransmitter:
         entry: McsTableEntry | None = None,
         control_payloads: Sequence[bytes] = (),
     ) -> OutgoingBurst:
-        """Encode ``datagrams`` as the subframes of one v5 burst, in order.
+        """Encode ``datagrams`` as the subframes of one burst, in order.
 
         ``entry`` pins the format the caller planned the aggregate with, so an
         MCS change between planning and encoding cannot stretch a burst past
@@ -487,7 +558,12 @@ class MessageTransmitter:
             raise ValueError("a burst needs at least one datagram or control payload")
         if any(type(payload) is not bytes for payload in controls):
             raise TypeError("control payloads must be bytes")
-        chosen = self.active_mcs_entry if entry is None else require_v5_entry(entry)
+        chosen = (
+            self.active_mcs_entry
+            if entry is None
+            else require_tx_entry(entry, v6_tx=self._profile.v6_tx)
+        )
+        v6 = chosen.family == "v6"
         with self._codec_lock:
             control_sequences = tuple(
                 next(self._control_sequence) % _SEQUENCE_MODULUS for _ in controls
@@ -497,9 +573,10 @@ class MessageTransmitter:
                 self._next_sequence = (sequences[-1] + 1) % _SEQUENCE_MODULUS
             seed = (
                 next(self._seed_counter) % self._seed_count + self._seed_low
-                if self._scrambler
+                if self._scrambler or v6  # a v6 SIG cannot say "no scrambler"
                 else 0
             )
+            burst_id = next(self._burst_ids) % BURST_ID_MODULUS if v6 else None
         mpdus = [
             serialize_frame(
                 Frame(
@@ -524,9 +601,23 @@ class MessageTransmitter:
             )
             for sequence, piece in zip(sequences, pieces, strict=True)
         ]
-        encoded = encode_burst_v5(
-            pack_ampdu(mpdus), chosen, self._burst_config, scrambler_seed=seed
-        )
+        if v6:
+            layout = self._plan_blocks(
+                chosen, [len(mpdu) for mpdu in mpdus], _NO_LIMITS, minimum=len(mpdus)
+            )
+            encoded = encode_burst_v6(
+                pack_blocks(mpdus, layout.block_bytes, layout.counts),
+                chosen,
+                self._burst_config,
+                scrambler_seed=seed,
+                burst_id=burst_id,
+            )
+            payload_bytes = layout.block_bytes * len(layout.counts)
+        else:
+            encoded = encode_burst_v5(
+                pack_ampdu(mpdus), chosen, self._burst_config, scrambler_seed=seed
+            )
+            payload_bytes = encoded.header.psdu_length
         samples = np.concatenate(
             (self._guard_pre, encoded.samples, self._guard_post)
         ).astype(np.complex64, copy=False)
@@ -536,10 +627,12 @@ class MessageTransmitter:
             datagrams=pieces,
             mcs_index=chosen.index,
             modulation=chosen.modulation,
-            wire_version=V5_WIRE_VERSION,
-            psdu_bytes=encoded.header.psdu_length,
+            wire_version=chosen.wire_version,
+            psdu_bytes=payload_bytes,
             control_sequences=control_sequences,
             scrambler_seed=seed,
+            burst_id=burst_id,
+            block_count=len(layout.counts) if v6 else None,
         )
 
     def encode_message(self, message: bytes) -> tuple[OutgoingBurst, ...]:
@@ -1172,13 +1265,14 @@ class MessageReceiver:
             mcs = burst.mcs_index
             sf_ok = after.subframes_ok - before.subframes_ok
             sf_bad = after.subframes_bad - before.subframes_bad
-            fcs = bool(burst.result.fcs_ok)
+            fcs = _payload_ok(burst)
         diagnostics = burst.diagnostics
         self._burst_recorder.link(
             getattr(burst, "burst_start", None), kind, mcs,
             None if report is None else report.first_sequence, sf_ok, sf_bad,
             None if report is None else report.subframes_lost, fcs,
             nv_sig=diagnostics.header_noise_variance, nv_dec=diagnostics.ltf_noise_variance,
+            v6=v6_event_fields(burst) if isinstance(burst, DecodedBlocksBurst) else None,
         )
         return delivered
 
@@ -1215,12 +1309,13 @@ class MessageReceiver:
         return delivered
 
     def _accept_psdu(self, burst, quality) -> list[ReceivedMessage]:
-        """Unpack a v5 A-MPDU and deliver every subframe whose CRC-32 passed.
+        """Unpack a v5 A-MPDU or v6 blocks; deliver every subframe whose CRC-32 passed.
 
         Delivery does not wait for the PSDU's FCS: a failed FCS means some
         bytes are wrong, and each frame's own CRC-32 says which frames those
         were.  Dropping the whole burst would turn one damaged code block
-        into the loss of every datagram it shared a burst with.
+        into the loss of every datagram it shared a burst with.  A v6 block has
+        to pass its own CRC first: a short one has only 16 bits of it.
         """
 
         seed = getattr(burst, "scrambler_seed", None)
@@ -1233,7 +1328,9 @@ class MessageReceiver:
                 own_seed_drops=self._stats.own_seed_drops + 1,
             )
             return []
-        parsed = unpack_ampdu(burst.body)
+        v6 = isinstance(burst, DecodedBlocksBurst)
+        parsed = unpack_blocks(burst.blocks) if v6 else unpack_ampdu(burst.body)
+        fcs_ok = _payload_ok(burst)
         context = _BurstContext(
             wire_version=burst.diagnostics.wire_version,
             modulation=burst.modulation,
@@ -1283,7 +1380,7 @@ class MessageReceiver:
         self._stats = replace(
             self._stats,
             psdus_received=self._stats.psdus_received + 1,
-            psdus_fcs_failed=self._stats.psdus_fcs_failed + (0 if burst.result.fcs_ok else 1),
+            psdus_fcs_failed=self._stats.psdus_fcs_failed + (0 if fcs_ok else 1),
             subframes_ok=self._stats.subframes_ok + good,
             subframes_bad=self._stats.subframes_bad + bad,
             bad_delimiters=self._stats.bad_delimiters + parsed.bad_delimiters,
@@ -1291,13 +1388,17 @@ class MessageReceiver:
         )
         if first_sequence is not None:
             self._observe(context, first_sequence, is_ours=any_ours, subframes=good)
-        if first_data is not None:
+        # A v6 burst with failed blocks and no DATA is reported too: how it was
+        # received tells the peer's link adaptation why.
+        if first_data is not None or (v6 and not fcs_ok):
             self._report_burst(
                 context,
                 first_data,
                 data_ok,
                 missing_before,
-                fcs_ok=bool(burst.result.fcs_ok),
+                fcs_ok=fcs_ok,
+                sinr_data_db=burst.diagnostics.sinr_data_db if v6 else None,
+                clipped=burst.diagnostics.peak >= CLIPPING_LEVEL if v6 else None,
             )
         return delivered
 
@@ -1329,11 +1430,13 @@ class MessageReceiver:
     def _report_burst(
         self,
         context: _BurstContext,
-        first_sequence: int,
+        first_sequence: int | None,
         subframes_ok: int,
         missing_before: int,
         *,
         fcs_ok: bool | None,
+        sinr_data_db: float | None = None,
+        clipped: bool | None = None,
     ) -> None:
         self._burst_reports.append(
             BurstReport(
@@ -1344,6 +1447,8 @@ class MessageReceiver:
                 subframes_ok=subframes_ok,
                 subframes_lost=self._bounded_lost(self._tracker.missing - missing_before),
                 fcs_ok=fcs_ok,
+                sinr_data_db=sinr_data_db,
+                clipped=clipped,
             )
         )
 
@@ -1462,6 +1567,35 @@ def _constellation(mcs: MCS) -> NDArray[np.complex64]:
     return map_symbols(patterns, mcs)
 
 
+def _payload_ok(burst) -> bool:
+    """Whether the whole payload checked: a v5 PSDU's FCS, all of a v6 burst's blocks."""
+
+    if isinstance(burst, DecodedBlocksBurst):
+        return burst.fcs_ok
+    return bool(burst.result.fcs_ok)
+
+
+def v6_event_fields(burst: DecodedBlocksBurst) -> dict[str, object]:
+    """What a ``burst`` event line says about a v6 burst besides the common fields.
+
+    There are no retransmissions yet, so ``try`` is 1, ``orig_bid`` null and
+    ``blk_comb`` (blocks that needed combining) 0.
+    """
+
+    return {
+        "fmt": "v6",
+        "pre": mcs_entry(burst.mcs_index).opening,
+        "bid": burst.header.burst_id,
+        "try": 1,
+        "orig_bid": None,
+        "blk_n": len(burst.blocks),
+        "blk_ok": burst.blocks_ok,
+        "blk_comb": 0,
+        "mid": burst.header.midamble_interval,
+        "sinr_db": round(burst.diagnostics.sinr_data_db, 3),
+    }
+
+
 def burst_modulation(burst: AnyDecodedBurst) -> MCS:
     """Payload constellation of a decoded burst of either family."""
 
@@ -1469,8 +1603,15 @@ def burst_modulation(burst: AnyDecodedBurst) -> MCS:
 
 
 def burst_quality(burst: AnyDecodedBurst) -> tuple[float | None, float | None]:
-    """:func:`measure_quality` for one decoded burst; runs in decode workers."""
+    """:func:`measure_quality` for one decoded burst; runs in decode workers.
 
+    A v6 burst brings only some of its equalized symbols: its effective SNR is ``sinr_data_db``
+    scaled from the sample rate to the occupied carriers, and the EVM that SNR's.
+    """
+
+    if isinstance(burst, DecodedBlocksBurst):
+        snr_db = burst.diagnostics.sinr_data_db + _OCCUPIED_DB
+        return 10.0 ** (-snr_db / 20.0), snr_db
     return measure_quality(burst.payload_symbols, burst_modulation(burst))
 
 

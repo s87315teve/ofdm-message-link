@@ -15,6 +15,14 @@ clause 5.1.4.1) onto an exact number of OFDM symbols, so any rate is
 reachable.  Several v5 entries share one modulation, so the (modulation, wire
 version) pair no longer identifies a format and the v5 SIG carries the index
 itself.  The receiver keeps decoding the legacy entries; only v5 is sent.
+
+Indices 20-46 are the new air format (wire v6): NR LDPC blocks on a 128-point
+payload.  Index ``20 + r`` is row ``r`` of the 5G table 5.1.3.1-1 (TS 38.214);
+rows this link does not use are gaps.  20-23 need the long-range opening
+(``opening == "long"``), which this version does not have yet.
+
+Compare entries by :attr:`McsTableEntry.spectral_efficiency`, never by index:
+v6's 24 is slower than v5's 9.
 """
 
 from __future__ import annotations
@@ -28,10 +36,12 @@ from .codec import MCS
 from .rate_match import RateMatchPlan, rate_match_plan
 from .turbo import turbo_coded_bit_count
 
-FecScheme = Literal["turbo", "convolutional", "uncoded", "turbo_rm"]
-McsFamily = Literal["legacy", "v5"]
+FecScheme = Literal["turbo", "convolutional", "uncoded", "turbo_rm", "ldpc"]
+McsFamily = Literal["legacy", "v5", "v6"]
+OpeningKind = Literal["short", "long"]
 
 V5_WIRE_VERSION = 5
+V6_WIRE_VERSION = 6
 # v5 keeps the legacy numerology (802.11a carrier map, 48 data carriers per
 # OFDM symbol), so the payload grid is a constant here rather than config.
 V5_DATA_CARRIERS = 48
@@ -52,7 +62,8 @@ class McsTableEntry:
     ``code_rate_inverse`` is the mother code: the transmitted rate of a legacy
     entry, and the Turbo coder's 1/3 for a rate-matched one.  ``rate`` is the
     nominal transmitted rate for both.  ``tx_visible`` is False for entries the
-    receiver decodes but the transmit menu should not offer.
+    receiver decodes but the transmit menu should not offer.  ``opening`` is
+    the preamble and header the entry is sent with.
     """
 
     index: int
@@ -62,6 +73,7 @@ class McsTableEntry:
     wire_version: int
     rate: Fraction
     tx_visible: bool = True
+    opening: OpeningKind = "short"
 
     def __post_init__(self) -> None:
         if not isinstance(self.rate, Fraction) or not 0 < self.rate <= 1:
@@ -71,6 +83,9 @@ class McsTableEntry:
                 raise McsTableError(
                     "turbo_rm entries are wire-v5 rate matchings of the 1/3 mother code"
                 )
+        elif self.fec_scheme == "ldpc":
+            if self.wire_version != V6_WIRE_VERSION:
+                raise McsTableError("ldpc entries are wire v6")
         elif self.rate != Fraction(1, self.code_rate_inverse):
             raise McsTableError("a legacy entry's rate is 1/code_rate_inverse")
 
@@ -78,12 +93,14 @@ class McsTableEntry:
     def family(self) -> McsFamily:
         """Which SIG format and receive path carry this entry."""
 
-        return "v5" if self.wire_version == V5_WIRE_VERSION else "legacy"
+        return {V5_WIRE_VERSION: "v5", V6_WIRE_VERSION: "v6"}.get(self.wire_version, "legacy")
 
     @property
     def code_rate(self) -> str:
         """Nominal rate as it appears in configuration and telemetry."""
 
+        if self.fec_scheme == "ldpc":
+            return f"{int(self.rate * 1024)}/1024"  # as the 5G table writes it
         return _rate_label(self.rate)
 
     @property
@@ -103,16 +120,25 @@ class McsTableEntry:
 
         return float(self.bits_per_symbol * self.rate)
 
+    @property
+    def data_symbols_per_sample(self) -> float:
+        """Data constellation symbols per payload sample (pilots and prefix taken off)."""
+
+        return 96 / 144 if self.family == "v6" else 48 / 80
+
     def coded_bit_count(self, information_bit_count: int) -> int:
         """Return the exact transmitted length for this format.
 
         For a rate-matched entry this is ``G``: whole OFDM symbols, no pad.
+        A v6 burst's length depends on its blocks: ask ``burst_plan``.
         """
 
         if type(information_bit_count) is not int or information_bit_count < 0:
             raise McsTableError(
                 "information_bit_count must be a non-negative integer"
             )
+        if self.fec_scheme == "ldpc":
+            raise McsTableError("the length of a v6 burst comes from burst_plan")
         if self.fec_scheme == "turbo_rm":
             return (
                 V5_DATA_CARRIERS
@@ -178,7 +204,34 @@ V5_MCS_TABLE: tuple[McsTableEntry, ...] = (
     _v5(17, MCS.QAM64, Fraction(3, 4)),
 )
 
-ALL_MCS_ENTRIES: tuple[McsTableEntry, ...] = MCS_TABLE + V5_MCS_TABLE
+
+
+def _v6(row: int, modulation: MCS, rate_1024: int) -> McsTableEntry:
+    long = row < 4
+    return McsTableEntry(
+        20 + row, modulation, "ldpc", 3, V6_WIRE_VERSION, Fraction(rate_1024, 1024),
+        tx_visible=not long, opening="long" if long else "short",
+    )
+
+
+# Wire v6: rows of TS 38.214 table 5.1.3.1-1.
+V6_MCS_TABLE: tuple[McsTableEntry, ...] = (
+    _v6(0, MCS.QPSK, 120),
+    _v6(1, MCS.QPSK, 157),
+    _v6(2, MCS.QPSK, 193),
+    _v6(3, MCS.QPSK, 251),
+    _v6(4, MCS.QPSK, 308),
+    _v6(7, MCS.QPSK, 526),
+    _v6(9, MCS.QPSK, 679),
+    _v6(13, MCS.QAM16, 490),
+    _v6(16, MCS.QAM16, 658),
+    _v6(19, MCS.QAM64, 517),
+    _v6(22, MCS.QAM64, 666),
+    _v6(24, MCS.QAM64, 772),
+    _v6(26, MCS.QAM64, 873),
+)
+
+ALL_MCS_ENTRIES: tuple[McsTableEntry, ...] = MCS_TABLE + V5_MCS_TABLE + V6_MCS_TABLE
 
 MAX_MCS_INDEX = ALL_MCS_ENTRIES[-1].index
 
@@ -197,6 +250,51 @@ def v5_entries(*, include_hidden: bool = False) -> tuple[McsTableEntry, ...]:
     if include_hidden:
         return V5_MCS_TABLE
     return tuple(entry for entry in V5_MCS_TABLE if entry.tx_visible)
+
+
+def why_not_sendable(entry: McsTableEntry, *, v6_tx: bool) -> str | None:
+    """Why a transmitter cannot send this entry; None if it can.
+
+    ``v6_tx`` is the configuration's ``phy.v6.enabled_tx``.
+    """
+
+    if entry.family == "legacy":
+        return (
+            f"MCS {entry.index} is a legacy wire-v{entry.wire_version} format the "
+            "receiver still decodes, but this transmitter sends only wire v5 "
+            "(MCS 8-17) and v6 (MCS 24-46)"
+        )
+    if entry.opening == "long":
+        return f"MCS {entry.index} needs the long-range opening, which is not supported yet"
+    if entry.family == "v6" and not v6_tx:
+        return (
+            f"MCS {entry.index} is a new-format entry; "
+            "sending it needs phy.v6.enabled_tx: true"
+        )
+    return None
+
+
+def why_not_selectable(entry: McsTableEntry, *, v6_tx: bool) -> str | None:
+    """:func:`why_not_sendable`, and also refuses the entries kept for experiments."""
+
+    reason = why_not_sendable(entry, v6_tx=v6_tx)
+    if reason is None and not entry.tx_visible:
+        reason = f"MCS {entry.index} is not a transmit-visible entry"
+    return reason
+
+
+def tx_entries(*, v6_tx: bool) -> tuple[McsTableEntry, ...]:
+    """The entries offered for transmit, by index: v5's, and v6's if the configuration allows."""
+
+    return v5_entries() + (v6_entries() if v6_tx else ())
+
+
+def v6_entries(*, include_hidden: bool = False) -> tuple[McsTableEntry, ...]:
+    """Return the wire-v6 entries; by default only those this version can send."""
+
+    if include_hidden:
+        return V6_MCS_TABLE
+    return tuple(entry for entry in V6_MCS_TABLE if entry.tx_visible)
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,7 +370,7 @@ def _v5_symbol_count(entry: McsTableEntry, information_bit_count: int) -> int:
 
 
 def mcs_entry(index: int) -> McsTableEntry:
-    """Return the entry addressed by one index, legacy or v5."""
+    """Return the entry addressed by one index, of any family."""
 
     if type(index) is not int:
         raise McsTableError("mcs_index must be an integer")
@@ -351,11 +449,14 @@ def describe_mcs_entry(entry: McsTableEntry) -> str:
         "turbo_rm": "Turbo",
         "convolutional": "Conv",
         "uncoded": "Uncoded",
+        "ldpc": "LDPC",
     }[entry.fec_scheme]
     modulation = {MCS.QPSK: "QPSK", MCS.QAM16: "16QAM", MCS.QAM64: "64QAM"}[
         entry.modulation
     ]
+    # The operator should see at once why 20-23 cannot be selected.
+    note = " [long-range opening, not supported yet]" if entry.opening == "long" else ""
     return (
         f"MCS {entry.index} — {modulation}, {scheme} r{entry.code_rate} "
-        f"({entry.spectral_efficiency:.2f} b/sym)"
+        f"({entry.spectral_efficiency:.2f} b/sym){note}"
     )

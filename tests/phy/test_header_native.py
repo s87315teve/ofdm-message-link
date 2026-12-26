@@ -14,14 +14,13 @@ from native_corpus import CASES, Case, build
 from ofdm_link.phy import BurstConfig, BurstDecodeError, native_backend
 from ofdm_link.phy.burst import _decode_burst_with_acquisition
 from ofdm_link.phy.burst_v5 import (
-    _SIG_LLR_CLIP,
     _native_header_constants,
     _valid_mcs,
     probe_v5_burst,
 )
 from ofdm_link.phy.channel import RefinedChannel, equalize_with_pilots, refine_channel_estimate
 from ofdm_link.phy.codec import DEFAULT_DUAL_VERSION_FRAME_DECODER, demap_symbols
-from ofdm_link.phy.header_v5 import V5HeaderDecodeError, decode_v5_header
+from ofdm_link.phy.header_v5 import V5_HEADER_LLR_CLIP, V5HeaderDecodeError, decode_v5_header
 from ofdm_link.phy.streaming import StreamingBurstDecoder, _rebased
 from ofdm_link.phy.sync import acquire_all
 from ofdm_link.phy.sync_v5 import (
@@ -74,7 +73,7 @@ def _python_sig_llrs(values, acquisition, settings):
     return np.clip(
         4.0 * equalized.data_symbols.reshape(-1).real
         / (equalized.noise_enhancement.reshape(-1) * refined.noise_variance),
-        -_SIG_LLR_CLIP, _SIG_LLR_CLIP,
+        -V5_HEADER_LLR_CLIP, V5_HEADER_LLR_CLIP,
     ).astype(np.float32)
 
 

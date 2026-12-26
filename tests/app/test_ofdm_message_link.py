@@ -1394,7 +1394,8 @@ def test_app_starts_from_the_command_line_without_aborting(module, argv):
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[2]
-    environment = {**os.environ, "QT_QPA_PLATFORM": "offscreen", "PYTHONPATH": str(root)}
+    environment = {**os.environ, "QT_QPA_PLATFORM": "offscreen",
+                   "PYTHONPATH": str(root / "src")}
     process = subprocess.Popen(
         [sys.executable, "-u", "-m", module, *argv],
         cwd=root,

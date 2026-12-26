@@ -52,12 +52,11 @@ from .burst import (
     _require_config,
     realignment_shifts,
 )
+from .burst_v6 import DecodedBlocksBurst, decode_v6_payload, read_v6_header
 from .channel import (
     _TRAINING_BPSK_V1,
     SMOOTHING_RESIDUAL_LIMIT,
-    ChannelEstimate,
     EqualizedBatch,
-    RefinedChannel,
     _numerology_indices,
     _smoothing_projection,
     equalize_with_pilots,
@@ -69,9 +68,12 @@ from .header_v5 import (
     V5_MIN_PSDU_BYTES,
     V5Header,
     V5HeaderDecodeError,
-    decode_v5_header,
+    decode_sig_body,
+    parse_v5_body,
+    sig_format_version,
     v5_header_symbols,
 )
+from .header_v6 import V6_FORMAT_VERSION
 from .mcs_table import (
     V5_WIRE_VERSION,
     McsTableEntry,
@@ -82,18 +84,21 @@ from .mcs_table import (
     v5_payload_geometry,
 )
 from .ofdm import OfdmNumerology, modulate_ofdm, pilot_symbols
+from .opening import (
+    SHORT_OPENING,
+    average_with_sig,
+    known_symbol_noise,
+    receive_sig,
+    short_preamble,
+)
 from .psdu_codec import PsduDecodeResult, RateMatchedTurboCodec
 from .turbo import DEFAULT_EXTRINSIC_SCALE
 from .scrambler import descramble_llrs, scramble_bits
 from .soft import SoftDemapResult, decision_error_power, soft_demap_symbols
 from .sync_v5 import (
     V5_FIXED_LENGTH,
-    V5_SIG_OFFSET,
     V5Acquisition,
     correct_v5_cfo,
-    generate_ltf,
-    generate_stf,
-    measure_ltf_pair,
 )
 
 PSDU_FCS_BYTES = 4
@@ -109,8 +114,6 @@ WORST_CASE_SFO_PPM = 50.0
 V5_MAX_TRACKED_BURST_SAMPLES = round(
     SampleClockTrackingConfig().max_abs_timing_shift_samples / (WORST_CASE_SFO_PPM * 1e-6)
 )
-# Header LLRs are clipped like every other LLR before the Viterbi sees them.
-_SIG_LLR_CLIP = 64.0
 _DEFAULT_NUMEROLOGY = OfdmNumerology()
 
 
@@ -188,7 +191,7 @@ class DecodedPsduBurst:
         return (self.burst_start, self.burst_end)
 
 
-AnyDecodedBurst = DecodedBurst | DecodedPsduBurst
+AnyDecodedBurst = DecodedBurst | DecodedPsduBurst | DecodedBlocksBurst
 
 
 def _require_v5_entry(entry: McsTableEntry) -> McsTableEntry:
@@ -219,11 +222,11 @@ def _valid_mcs() -> frozenset[int]:
     return frozenset(entry.index for entry in v5_entries(include_hidden=True))
 
 
-@lru_cache(maxsize=1)
-def _preamble() -> NDArray[np.complex64]:
-    preamble = np.concatenate((generate_stf(), generate_ltf())).astype(np.complex64)
-    preamble.setflags(write=False)
-    return preamble
+def _v5_header(body: int, max_psdu_bytes: int) -> V5Header:
+    try:
+        return parse_v5_body(body, valid_mcs=_valid_mcs(), max_psdu_bytes=max_psdu_bytes)
+    except (V5HeaderDecodeError, ValueError) as error:
+        raise BurstDecodeError(f"fixed signaling header decode failed: {error}") from error
 
 
 def encode_burst_v5(
@@ -277,7 +280,7 @@ def encode_burst_v5(
     )
     if payload.ofdm_symbol_count != geometry.ofdm_symbol_count or payload.padding_symbol_count:
         raise BurstValidationError("payload does not fill whole OFDM symbols")
-    samples = np.concatenate((_preamble(), sig.samples, payload.samples)).astype(
+    samples = np.concatenate((short_preamble(), sig.samples, payload.samples)).astype(
         np.complex64, copy=False
     )
     if samples.size > settings.max_burst_samples:
@@ -291,8 +294,11 @@ def _decode_v5_acquired(
     settings: BurstConfig,
     *,
     input_noise_variance: float | None = None,
-) -> DecodedPsduBurst:
-    """Decode one v5 burst whose preamble is already acquired.
+) -> DecodedPsduBurst | DecodedBlocksBurst:
+    """Decode one burst whose v5 preamble is already acquired.
+
+    A v6 burst starts with the same preamble; the SIG's version hands it to
+    :mod:`.burst_v6`.
 
     Rejections mirror the legacy path's messages so the stream counts them
     the same way: "fixed signaling header decode failed: ..." and
@@ -303,76 +309,18 @@ def _decode_v5_acquired(
     rx = settings.v5
     numerology = settings.numerology
     stf_start = acquisition.stf_start
-    sig_start = stf_start + V5_SIG_OFFSET
     fixed_end = stf_start + V5_FIXED_LENGTH
-    if fixed_end > values.size:
-        # Wait for the SIG rather than give the burst up: the preamble was
-        # found, and a stream that cut the segment short can extend it.
-        raise BurstDecodeError(
-            "truncated burst before the fixed signaling header",
-            required_sample_count=fixed_end,
-        )
-    # Every FFT window -- LTF, SIG, payload -- starts this many samples into
-    # its cyclic prefix, so the linear phase it costs is the same everywhere
-    # and the LTF channel estimate carries it to the data.
     backoff = rx.fft_backoff_samples
-
-    try:
-        # ``values`` were checked by the caller (_input_samples, or the
-        # stream's buffer, which is checked on the way in).
-        ltf = measure_ltf_pair(
-            values,
-            acquisition,
-            numerology,
-            average=rx.ltf_average,
-            backoff=backoff,
-            assume_finite=True,
+    sig = receive_sig(values, acquisition, settings)
+    if sig_format_version(sig.body) == V6_FORMAT_VERSION:
+        return decode_v6_payload(
+            values, acquisition, settings,
+            SHORT_OPENING.receive(values, acquisition, settings, sig),
         )
-        if ltf is None:
-            raise BurstDecodeError(
-                "fixed signaling header decode failed: the LTF pair is unusable"
-            )
-        refined = (
-            refine_channel_estimate(
-                ltf.least_squares,
-                numerology,
-                preamble_noise_variance=ltf.noise_variance,
-                preamble_degrees_of_freedom=ltf.degrees_of_freedom,
-                averaged_symbols=2 if rx.ltf_average else 1,
-            )
-            if rx.channel_smoothing
-            else RefinedChannel(ltf.least_squares, ltf.noise_variance, False)
-        )
-        channel = refined.estimate
-        corrected_sig = correct_v5_cfo(
-            values[sig_start - backoff : fixed_end - backoff],
-            start=sig_start - backoff,
-            acquisition=acquisition,
-        )
-        equalized_sig = equalize_with_pilots(
-            corrected_sig,
-            channel,
-            numerology,
-            first_symbol_index=0,
-            pilot_version=settings.pilot_version,
-            common_phase_only=True,
-        )
-        sig_symbols = equalized_sig.data_symbols.reshape(-1)
-        enhancement = equalized_sig.noise_enhancement.reshape(-1)
-        sig_llrs = np.clip(
-            4.0 * sig_symbols.real / (enhancement * refined.noise_variance),
-            -_SIG_LLR_CLIP,
-            _SIG_LLR_CLIP,
-        ).astype(np.float32)
-        header = decode_v5_header(
-            sig_llrs,
-            valid_mcs=_valid_mcs(),
-            max_psdu_bytes=rx.max_psdu_bytes,
-        )
-    except BurstDecodeError:
-        raise
-    except (V5HeaderDecodeError, ValueError) as error:
-        raise BurstDecodeError(f"fixed signaling header decode failed: {error}") from error
+    ltf, refined = sig.ltf, sig.refined
+    corrected_sig, equalized_sig = sig.corrected_sig, sig.equalized_sig
+    channel = refined.estimate
+    header = _v5_header(sig.body, rx.max_psdu_bytes)
 
     entry = mcs_entry(header.mcs_index)
     geometry = v5_payload_geometry(entry, header.psdu_length)
@@ -392,8 +340,9 @@ def _decode_v5_acquired(
     if rx.channel_smoothing and (rx.sig_channel_training or rx.delay_window == "auto"):
         least_squares, averaged = ltf.least_squares, 2 if rx.ltf_average else 1
         if rx.sig_channel_training:
-            least_squares, averaged = _with_sig_training(
-                least_squares, averaged, corrected_sig, header, equalized_sig, settings
+            least_squares, averaged = average_with_sig(
+                least_squares, averaged, corrected_sig, v5_header_symbols(header),
+                equalized_sig, settings,
             )
         channel = refine_channel_estimate(
             least_squares,
@@ -404,9 +353,9 @@ def _decode_v5_acquired(
             select_delay_window=rx.delay_window == "auto",
         ).estimate
     elif rx.sig_channel_training:
-        channel, _ = _with_sig_training(
-            ltf.least_squares, 2 if rx.ltf_average else 1, corrected_sig, header,
-            equalized_sig, settings,
+        channel, _ = average_with_sig(
+            ltf.least_squares, 2 if rx.ltf_average else 1, corrected_sig,
+            v5_header_symbols(header), equalized_sig, settings,
         )
     noise_variance = {
         "max": max(header_noise, refined.noise_variance),
@@ -573,7 +522,7 @@ def probe_v5_burst(
     not apply here (header backend ``python``, a custom numerology, or the
     payload already in ``values``); the caller then runs the full decoder.
     The LTF measurement, smoothing and SIG equalization run in
-    ``_header_native``; :func:`decode_v5_header` (native Viterbi) reads the
+    ``_header_native``; :func:`decode_sig_body` (native Viterbi) reads the
     LLRs.  The decode workers keep the Python functions.
     """
 
@@ -602,13 +551,13 @@ def probe_v5_burst(
     if status != 0:
         raise BurstDecodeError(f"fixed signaling header decode failed: {payload}")
     try:
-        header = decode_v5_header(
-            np.frombuffer(payload, dtype=np.float32),
-            valid_mcs=_valid_mcs(),
-            max_psdu_bytes=rx.max_psdu_bytes,
-        )
+        body = decode_sig_body(np.frombuffer(payload, dtype=np.float32))
     except (V5HeaderDecodeError, ValueError) as error:
         raise BurstDecodeError(f"fixed signaling header decode failed: {error}") from error
+    if sig_format_version(body) == V6_FORMAT_VERSION:
+        required = stf_start + read_v6_header(body)[1].sample_count
+        return required if required > values.size else None
+    header = _v5_header(body, rx.max_psdu_bytes)
     entry = mcs_entry(header.mcs_index)
     geometry = v5_payload_geometry(entry, header.psdu_length)
     logical_burst_end = stf_start + V5_FIXED_LENGTH + _BLOCK_LENGTH * geometry.ofdm_symbol_count
@@ -637,45 +586,6 @@ def _native_header_constants(pilot_version: int) -> tuple:
         np.ascontiguousarray(indices.pilot_indices, dtype=np.int64).tobytes(),
         np.ascontiguousarray(indices.data_indices, dtype=np.int64).tobytes(),
         np.ascontiguousarray(expected, dtype=np.complex128).tobytes(),
-    )
-
-
-def _with_sig_training(
-    least_squares: ChannelEstimate,
-    averaged: int,
-    corrected_sig: NDArray[np.complex64],
-    header: V5Header,
-    equalized_sig: EqualizedBatch,
-    settings: BurstConfig,
-) -> tuple[ChannelEstimate, int]:
-    """The LTF estimate averaged with the three decoded SIG symbols as training.
-
-    A SIG whose CRC passed is known on every active carrier: its BPSK data
-    and its pilots.  Each symbol's estimate is turned back by the common
-    phase the SIG equalizer measured against the LTF estimate (CFO residue,
-    phase noise), so all estimates share the LTF's phase reference; the
-    timing they share through the FFT backoff needs nothing.  Returns the
-    per-carrier average and how many symbols it holds.
-    """
-
-    numerology = settings.numerology
-    indices = _numerology_indices(numerology)
-    block = numerology.fft_size + numerology.cp_length
-    blocks = corrected_sig.reshape(-1, block)[:, numerology.cp_length:]
-    received = np.fft.fft(blocks, axis=1, norm="ortho")[:, indices.active_bins]
-    known = np.empty(received.shape, dtype=np.complex128)
-    known[:, indices.data_indices] = v5_header_symbols(header).reshape(received.shape[0], -1)
-    known[:, indices.pilot_indices] = pilot_symbols(
-        received.shape[0], first_symbol_index=0, version=settings.pilot_version
-    )
-    rotation = np.exp(-1j * np.asarray(equalized_sig.common_phase_rad))[:, None]
-    total = averaged * least_squares.coefficients.astype(np.complex128) + np.sum(
-        received / known * rotation, axis=0
-    )
-    count = averaged + received.shape[0]
-    return (
-        ChannelEstimate((total / count).astype(np.complex64), least_squares.active_carriers),
-        count,
     )
 
 
@@ -716,6 +626,4 @@ def _sig_noise_variance(header: V5Header, equalized_sig: EqualizedBatch) -> floa
     imbalance, which are identical in L1 and L2 and cancel there.
     """
 
-    reference = v5_header_symbols(header).reshape(equalized_sig.data_symbols.shape)
-    error = np.abs(equalized_sig.data_symbols - reference) ** 2
-    return float(max(np.mean(error / equalized_sig.noise_enhancement), 1e-12))
+    return known_symbol_noise(v5_header_symbols(header), equalized_sig)

@@ -110,16 +110,27 @@ class BurstEvent(NamedTuple):
     fcs: bool | None
     nv_sig: float | None = None
     nv_dec: float | None = None
+    # A decoded v6 burst's further fields by name (:data:`V6_FIELDS`), else None.
+    v6: dict[str, Any] | None = None
 
 
-BURST_FIELDS = BurstEvent._fields
+#: The fields every ``burst`` line has.
+BURST_FIELDS = BurstEvent._fields[:-1]
+#: The fields a ``burst`` line has as well when the burst was a decoded one of the
+#: new format: ``fmt`` (``"v6"``), ``pre`` (opening: ``short`` or ``long``), ``bid``
+#: (burst number, 0-1023), ``try`` (1: first transmission), ``orig_bid`` (of a
+#: retransmission), ``blk_n``, ``blk_ok``, ``blk_comb`` (blocks sent, decoded, and
+#: decoded only by combining), ``mid`` (data symbols between midambles) and
+#: ``sinr_db`` (SNR over the whole burst, on the scale of ``snr_db``).
+V6_FIELDS = ("fmt", "pre", "bid", "try", "orig_bid", "blk_n", "blk_ok", "blk_comb", "mid",
+             "sinr_db")
 
 
 class _Open:
     """A record still waiting for an outcome (mutable, child side only)."""
 
     __slots__ = ("off", "mono", "wall", "snr_db", "noise_var", "signal_power", "peak",
-                 "hdr", "pl", "link", "noise", "pending_payload")
+                 "hdr", "pl", "link", "noise", "v6", "pending_payload")
 
     def __init__(self, off: int, mono: float, wall: float, snr_db, noise_var,
                  signal_power) -> None:
@@ -134,6 +145,7 @@ class _Open:
         self.pl: str | None = None
         self.link: tuple | None = None
         self.noise: tuple = (None, None)
+        self.v6: dict[str, Any] | None = None
         self.pending_payload = False
 
 
@@ -197,12 +209,13 @@ class BurstEventRecorder:
     def link(self, burst_start: int | None, kind: str, mcs: int | None, seq: int | None,
              sf_ok: int | None, sf_bad: int | None, lost: int | None,
              fcs: bool | None, *, nv_sig: float | None = None,
-             nv_dec: float | None = None) -> None:
+             nv_dec: float | None = None, v6: dict[str, Any] | None = None) -> None:
         """What a decoded burst carried (from :meth:`MessageReceiver._accept`).
 
         ``nv_sig`` and ``nv_dec`` are the decoder's SIG and LTF noise
         variances (``BurstDiagnostics.header_noise_variance`` and
-        ``ltf_noise_variance``), None when the burst has none.
+        ``ltf_noise_variance``), None when the burst has none.  ``v6`` holds
+        the :data:`V6_FIELDS` of a burst of the new format.
         """
 
         record = self._find(burst_start)
@@ -211,6 +224,7 @@ class BurstEventRecorder:
             return
         record.link = (kind, mcs, seq, sf_ok, sf_bad, lost, fcs)
         record.noise = (nv_sig, nv_dec)
+        record.v6 = v6
         self._finish(record)
 
     def dropped(self, count: int) -> None:
@@ -418,7 +432,7 @@ class BurstEventRecorder:
             events.append(BurstEvent(
                 record.off, dev_t, record.mono, record.wall, record.snr_db, record.noise_var,
                 record.signal_power, peak, None if peak is None else peak >= CLIPPING_LEVEL,
-                record.hdr, record.pl, *link, *record.noise,
+                record.hdr, record.pl, *link, *record.noise, record.v6,
             ))
         if self._locked is True and self._last_peer_off is not None:
             end_dev = (self._device_time(self._stream_end, anchors, offsets)
@@ -515,7 +529,7 @@ class EventLogWriter:
 
     def start(self, meta: dict[str, Any]) -> None:
         self._write("start", {"schema": EVENTS_SCHEMA, "version": EVENTS_SCHEMA_VERSION,
-                              "sample_rate": self.sample_rate, "burst_fields": list(BURST_FIELDS),
+                              "sample_rate": self.sample_rate, "burst_fields": list(BURST_FIELDS), "v6_fields": list(V6_FIELDS),
                               **meta})
 
     def stop(self, extra: dict[str, Any] | None = None) -> None:
@@ -610,7 +624,8 @@ class EventLogWriter:
             self._write("overflow", {"source": "rx_time", "off": off, "dev_t": dev_t,
                                      "lost": lost})
         for row in batch.get("events", ()):
-            fields = dict(zip(BURST_FIELDS, row, strict=True))
+            *common, v6 = row
+            fields = dict(zip(BURST_FIELDS, common, strict=True))
             mono, wall = fields.pop("mono"), fields.pop("wall")
             for key in ("snr_db", "peak"):
                 fields[key] = _round(fields[key], 3)
@@ -619,6 +634,7 @@ class EventLogWriter:
                 fields[key] = _significant(fields[key], 4)
             if fields["dev_t"] is not None:
                 fields["dev_t"] = round(fields["dev_t"], 9)
+            fields.update(v6 or {})
             self._write("burst", fields, mono=mono, wall=wall)
         for state, off, mono, wall, *rest in batch.get("locks", ()):
             dev_t = rest[0] if rest else None
@@ -776,6 +792,7 @@ def read_events(path: str, kinds: Iterable[str] | None = None) -> list[dict[str,
 
 __all__ = [
     "BURST_FIELDS",
+    "V6_FIELDS",
     "CLIPPING_LEVEL",
     "DEFAULT_LOCK_TIMEOUT_S",
     "EVENTS_SCHEMA",

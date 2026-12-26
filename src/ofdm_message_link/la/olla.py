@@ -56,7 +56,14 @@ offset: what was learned before the operator stepped in stays valid.)
 Stale: with no accepted report for ``stale_after_s``, or when reports keep
 arriving but none has heard a burst sent more than ``stale_after_s`` ago
 (no preambles and no DATA subframes: the forward link is dead), the MCS
-steps down one rung per ``stale_step_s``, not below ``fallback_mcs``.
+steps down one rung per ``stale_step_s``, not below ``fallback_mcs`` (default:
+the slowest rung).
+
+Reports about bursts of the new format also carry the SNR seen over the whole
+burst.  The smaller of it (median) and the preamble SNR is used, so an error
+the preamble does not show counts too, the distortion of a clipped burst among
+them.  The share of bursts that clipped is only reported: holding the rate on
+it as well would leave a link that always clips at its slowest entry.
 
 The ladder offers discrete rates, so the realised loss reaches the target
 only where the SNR sits near a threshold.  Elsewhere the best rung loses
@@ -69,7 +76,7 @@ import math
 import time
 from collections.abc import Mapping
 
-from ofdm_link.phy.mcs_table import McsTableEntry
+from ofdm_link.phy.mcs_table import McsTableEntry, tx_entries
 
 from .api import (
     Decision,
@@ -109,7 +116,7 @@ class OllaLinkAdaptation:
         min_dwell_s: float = 0.10,
         stale_after_s: float = 0.5,
         stale_step_s: float = 0.5,
-        fallback_mcs: int = 8,
+        fallback_mcs: int | None = None,
         skip_outer_on_overflow: bool = True,
         outer_loop: bool = True,
         thresholds: str | None = None,
@@ -126,12 +133,14 @@ class OllaLinkAdaptation:
             raise ValueError("snr_drop_reports must be at least 1")
         if thresholds is not None:
             self._thresholds: Mapping[int, float] = load_thresholds(thresholds)
-            self._ladder: tuple[McsTableEntry, ...] = build_ladder(self._thresholds)
+            self._ladder: tuple[McsTableEntry, ...] = build_ladder(
+                self._thresholds, tx_entries(v6_tx=context.v6_tx)
+            )
         else:
             self._thresholds = context.thresholds_db
             self._ladder = tuple(context.ladder)
         if not self._ladder:
-            raise ValueError("the MCS ladder is empty: no v5 entry has a threshold")
+            raise ValueError("the MCS ladder is empty: no entry the node may send has a threshold")
         self.target_loss = float(target_loss)
         self.step_down_db = float(step_down_db)
         self.step_up_db = (
@@ -154,7 +163,11 @@ class OllaLinkAdaptation:
         self.stale_step_s = float(stale_step_s)
         self.skip_outer_on_overflow = bool(skip_outer_on_overflow)
         self.outer_loop = bool(outer_loop)
-        self._floor = self._position(rung_at_or_below(self._ladder, fallback_mcs).index)
+        self._floor = (
+            0
+            if fallback_mcs is None
+            else self._position(rung_at_or_below(self._ladder, fallback_mcs).index)
+        )
 
         self._cur = self._position(
             rung_at_or_below(self._ladder, context.initial_mcs_index).index
@@ -262,6 +275,8 @@ class OllaLinkAdaptation:
 
         if fresh_snr:
             snr = float(report.snr_mean_db)
+            if report.sinr_median_db is not None:
+                snr = min(snr, float(report.sinr_median_db))
             low = (
                 self._snr_f is not None
                 and self.snr_drop_db is not None

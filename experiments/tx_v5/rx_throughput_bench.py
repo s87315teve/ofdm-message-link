@@ -335,13 +335,19 @@ class MemorySource:
 
 
 def _drain_events(events, counts) -> None:
-    """Parent-process stand-in: take display events until the sentinel."""
+    """Parent-process stand-in: take the engine's event batches until the sentinel."""
 
+    taken: dict[str, int] = {}
     while True:
-        item = events.get()
-        if item is None:
-            return
-        counts[item[0]] = counts.get(item[0], 0) + 1
+        try:
+            batch = events.get(timeout=1.0)
+        except queue.Empty:
+            continue
+        for kind, _value in batch:
+            if kind == "end":
+                counts.update(taken)
+                return
+            taken[kind] = taken.get(kind, 0) + 1
 
 
 class NullSink:
@@ -389,10 +395,10 @@ def run(args) -> dict:
     drain = None
     if args.sink == "engine":
         from ofdm_link.runtime.segment_decode_pool import _safe_context
-        from ofdm_message_link.engine import _EVENT_DEPTH, _EventSink
+        from ofdm_message_link.engine import _EventQueue, _EventSink
 
         context = _safe_context()
-        events = context.Queue(maxsize=_EVENT_DEPTH)
+        events = _EventQueue(context)
         manager_counts = context.Manager().dict()
         drain = context.Process(target=_drain_events, args=(events, manager_counts))
         drain.start()
@@ -468,7 +474,8 @@ def run(args) -> dict:
     timers.restore()
     event_counts = {}
     if drain is not None:
-        events.put(None)
+        sink.flush_events()
+        events.put_batch([("end", None)])
         drain.join(10.0)
         event_counts = dict(manager_counts)
 
@@ -511,6 +518,7 @@ def run(args) -> dict:
         if pool_snapshot is None
         else {name: getattr(pool_snapshot, name) for name in type(pool_snapshot).__slots__},
         "events": event_counts,
+        "events_dropped": sink.dropped,
         "stages_s": {
             label: {
                 "s": round(seconds, 4),
@@ -549,6 +557,7 @@ def _summary(result: dict) -> str:
         f"process CPU {result['process_cpu_s']} s  pool CPU {result['pool_workers_cpu_s']} s",
         f"  frames {result['frames_decoded']}/{result['bursts_sent']}  "
         f"missing {result['missing']}  delivered {result['messages_delivered']}",
+        f"  engine events taken {sum(result['events'].values())}  dropped {result['events_dropped']}",
         "  stages (inclusive, s per stream second):",
     ]
     for label, value in result["stages_s"].items():

@@ -4,10 +4,20 @@
 
 ## main（v3.0.0 之後，還沒有 tag）
 
-空中格式沒變。`node_app` 多了 IQ 錄製與 gain 紀錄的欄位，要用它們的部署副本才需要換。
+**送出的東西沒變，但收端多認得一種新空中格式**（wire v6，MCS 24–46，[7.12 節](docs/07-reference.md#712-新空中格式wire-v6)）。預設不送；要送時兩端先都換成這一版。做過單元測試、錯誤率模擬與兩個 node 經 UDP 對接（`experiments/v6_link/`），還沒有空中測試。`node_app` 另外多了 IQ 錄製與 gain 紀錄的欄位。
 
+- 新格式的設定：`phy.v6.enabled_tx`（預設 `false`）、`phy.v6.midamble_symbols`、`phy.v6.fec.max_iterations`、`la.robust_mcs`；附加 profile `new_format_tx.yaml`。`set_mcs 12`／`set_mcs 33` 當場切換新舊。MCS 20–23 列在表裡，但需要的遠距開頭還沒做，選到會說明。
+- `--events`：新格式的 `burst` 行多 `fmt`、`pre`、`bid`、`try`、`orig_bid`、`blk_n`、`blk_ok`、`blk_comb`、`mid`、`sinr_db`；`start` 行多 `v6_fields`、`v6_tx`。舊格式的 `burst` 行不變。stats 的 `rx.decoder` 多 `bursts_v6`、`v6_blocks_ok`、`v6_blocks_failed`。
+- FEEDBACK 多一個 TLV 0x11（新格式 burst 的整段 SNR 與截波比例），收到新格式才送。
+- Link adaptation 一律比每個 symbol 的 bit 數，不比編號：`LinkController` 多 `robust_mcs`、`v6_tx`，`LaContext` 多 `v6_tx`；`olla` 的 `fallback_mcs` 預設由 8 改成表裡最慢的一級（預設的表就是 8），有新格式的回報時用整段 SNR 與 preamble SNR 較小的那個；截波的比例只記錄與回報。`BurstReport` 多 `sinr_data_db`、`clipped`；新格式的 burst 全部的 DATA 都壞時也會有一份，`first_sequence` 是 `None`，自訂 reporter 要能處理。
+- 拿掉 `link.require_v5_entry`（改成 `require_tx_entry`）與 `la.controller.ROBUST_MAX_MCS`。
+- `_ldpc_native` 沒編好時，`phy.v6.enabled_tx` 開著的 app 啟動就停，並印出重編指令；沒開的只警告，舊格式照收。載入的路徑寫在 stderr 與 `--events` 的 `start` 行（`ldpc_module`）（[7.10 節](docs/07-reference.md#710-效能開關與-native-模組)）。
+- `experiments/v6_link/`（新）：新舊格式的封包遺失、雜訊誤判、兩個 node 經 UDP 對接。
+- `UdpDuplexFactory`、`UdpSampleSource` 多 `receive_buffer_bytes`（模擬傳輸的接收緩衝，預設同以前的 2 MB）。
 - `node_app`：`--events` 的 `gain` 行多 `old_db`、`source`、`off_before`、`off_after`（[7.11 節](docs/07-reference.md#711-逐-burst-的接收事件--events)）；control socket 的 `set_gain` 多收選填的 `source`。改 gain 的行為與回覆不變。
 - `node_app`：control socket 新增 `iq_start`、`iq_stop`，鏈路執行中把接收 IQ 錄成 `<path>.iq16` 與 `<path>.json`（`iq_record.py`，[7.9 節](docs/07-reference.md#79-node_app雙向-node-的命令列)的「IQ 錄製」）。寫不及時丟 IQ，不讓接收等；沒在錄時收發和以前一樣。
+- `phy/block_codec.py`（新）：5G NR 的 LDPC 編解碼（TS 38.212，長塊低碼率在塊內切 2 段），新空中格式用。多一個 C++ 模組 `_ldpc_native`，x86-64 需要 AVX2；來源在 `third_party/ocudu`。
+- `phy/payload_ofdm.py`（新）：新空中格式的資料段，128 點 OFDM、中間訓練符號、依時間相關加權的 channel 估計、逐 symbol 的雜訊。`_tx_native` 多一個 `modulate_payload`，要重編。
 - `experiments/keyed_probe/`：接收機被旁邊的 Wi-Fi 壓低時，不再判成發射端偏低。舊的判讀用在 2026-12-19 的錄音上會得到相反的結論。
 - `experiments/rx_two_host/`（新）：PC 與 GB10 互錄 IQ，之後任何版本的接收端都能用同一份錄音比較。沒有自動測試。
 - `docs/06`：UDP 模擬整個 burst 不見時，檢查 `net.core.rmem_max`。

@@ -171,3 +171,83 @@ def unpack_ampdu(body: bytes) -> AmpduParseResult:
         position = start + length
         position += _padding(position)
     return AmpduParseResult(tuple(mpdus), tuple(offsets), bad, resyncs)
+
+
+# -- blocks of the new air format --------------------------------------------
+#
+# A block is an A-MPDU of its own: whole subframes only, so a lost block costs
+# exactly the MPDUs in it.  What is left of the block is filled with delimiters
+# of length 0, and fewer than 4 last bytes with zeros.
+
+_FILL = _delimiter(0)
+
+
+def subframe_length(mpdu_length: int) -> int:
+    """Bytes one MPDU takes in a block, before alignment."""
+
+    _validate_length(mpdu_length)
+    return DELIMITER_BYTES + mpdu_length
+
+
+def split_into_blocks(mpdu_lengths: Sequence[int], block_bytes: int) -> tuple[int, ...] | None:
+    """How many of the MPDUs, in order, go in each block; None if one is longer than a block."""
+
+    counts: list[int] = []
+    position = block_bytes + 1  # the first MPDU opens a block
+    for length in mpdu_lengths:
+        size = subframe_length(length)
+        if size > block_bytes:
+            return None
+        start = position + _padding(position)
+        if start + size > block_bytes:
+            counts.append(0)
+            start = 0
+        counts[-1] += 1
+        position = start + size
+    return tuple(counts)
+
+
+def pack_blocks(
+    mpdus: Sequence[bytes], block_bytes: int, counts: Sequence[int]
+) -> tuple[bytes, ...]:
+    """The blocks holding ``mpdus`` as :func:`split_into_blocks` divided them."""
+
+    blocks = []
+    first = 0
+    for count in counts:
+        block = bytearray(pack_ampdu(mpdus[first : first + count]))
+        first += count
+        if len(block) > block_bytes:
+            raise ValueError(f"{len(block)} bytes of subframes do not fit {block_bytes}")
+        block += bytes(min(_padding(len(block)), block_bytes - len(block)))
+        fills, rest = divmod(block_bytes - len(block), DELIMITER_BYTES)
+        blocks.append(bytes(block + _FILL * fills + bytes(rest)))
+    return tuple(blocks)
+
+
+def unpack_blocks(blocks: Sequence[bytes | None]) -> AmpduParseResult:
+    """MPDU candidates of a burst's blocks; a block that failed (None) contributes nothing.
+
+    The others passed their CRC, so there is nothing to resynchronize to: a block
+    is read up to its fill.  ``offsets`` count from the start of the first block.
+    """
+
+    mpdus: list[bytes] = []
+    offsets: list[int] = []
+    bad = base = 0
+    for block in blocks:
+        if block is None:
+            continue
+        position = 0
+        while position + DELIMITER_BYTES <= len(block):
+            length = _delimiter_length_at(block, position)
+            if length is None:
+                bad += block[position : position + DELIMITER_BYTES] != _FILL
+                break
+            start = position + DELIMITER_BYTES
+            mpdus.append(block[start : start + length])
+            offsets.append(base + start)
+            position = start + length
+            position += _padding(position)
+        base += len(block)
+    return AmpduParseResult(tuple(mpdus), tuple(offsets), bad, 0)

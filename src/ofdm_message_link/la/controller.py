@@ -34,7 +34,12 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Protocol, TextIO
 
-from ofdm_link.phy.mcs_table import McsTableEntry, McsTableError, mcs_entry
+from ofdm_link.phy.mcs_table import (
+    McsTableEntry,
+    McsTableError,
+    mcs_entry,
+    why_not_selectable,
+)
 
 from ..line_writer import CLOSE_TIMEOUT_S, BackgroundLineWriter
 from .api import (
@@ -88,9 +93,11 @@ STALE_AFTER_S = 0.5
 """Feedback older than this counts as stale in the statistics, unless the
 algorithm has its own ``stale_after_s`` (then that one, so both agree)."""
 ROBUST_FEEDBACK_S = 0.1
-"""A report goes in a control-only burst at the control MCS if no burst at
-MCS <= ``ROBUST_MAX_MCS`` carried feedback for this long."""
-ROBUST_MAX_MCS = 9
+"""A report goes in a control-only burst at the control MCS if no robust burst
+carried feedback for this long."""
+ROBUST_RATE_FACTOR = 1.75
+"""A burst is robust up to this many times the bits per symbol of the robust MCS
+(``la.robust_mcs``): MCS 8 and 9 with 8, MCS 24 and 27 with 24."""
 IDLE_POLL_S = 0.02
 """Longest idle sleep of the transmit worker while a report may become due
 (the reporter's ``period_s`` when it has one): a DATA burst received while
@@ -177,14 +184,6 @@ def _log_line(line: Mapping[str, Any]) -> str:
     return json.dumps(line, default=str) + "\n"
 
 
-def _allowed_entry(index: int) -> McsTableEntry | None:
-    try:
-        entry = mcs_entry(index)
-    except McsTableError:
-        return None
-    return entry if entry.family == "v5" and entry.tx_visible else None
-
-
 class LinkController:
     """BurstPolicy, ControlHandler and ReceiveObserver of one node."""
 
@@ -206,6 +205,8 @@ class LinkController:
         own_seed_range: tuple[int, int] | None = None,
         next_sequence: Callable[[], int] | None = None,
         la_log_background: bool = False,
+        robust_mcs: int = 8,
+        v6_tx: bool = False,
     ) -> None:
         if mode not in {"auto", "fixed"}:
             raise ValueError("mode must be 'auto' or 'fixed'")
@@ -221,6 +222,10 @@ class LinkController:
         self._reporter = reporter
         self._ladder = tuple(ladder)
         self._control_entry = control_entry
+        self._robust_efficiency = (
+            ROBUST_RATE_FACTOR * mcs_entry(robust_mcs).spectral_efficiency
+        )
+        self._v6_tx = bool(v6_tx)
         self._mode = mode
         self._clock = clock
         self._la_log = la_log
@@ -291,6 +296,16 @@ class LinkController:
 
     # -- helpers ------------------------------------------------------------
 
+    def _is_robust(self, entry: McsTableEntry) -> bool:
+        return entry.spectral_efficiency <= self._robust_efficiency
+
+    def _allowed_entry(self, index: int) -> McsTableEntry | None:
+        try:
+            entry = mcs_entry(index)
+        except McsTableError:
+            return None
+        return entry if why_not_selectable(entry, v6_tx=self._v6_tx) is None else None
+
     def _failed(self, counter: str, what: str, error: BaseException) -> None:
         self._counts[counter] += 1
         self._last_error = f"{what}: {type(error).__name__}: {error}"
@@ -356,7 +371,7 @@ class LinkController:
         self._stale = stale
 
     def _entry_for(self, decision: Decision, events: list) -> McsTableEntry:
-        entry = _allowed_entry(decision.mcs_index)
+        entry = self._allowed_entry(decision.mcs_index)
         if entry is None:
             entry = rung_at_or_below(self._ladder, decision.mcs_index)
             self._counts["invalid_decisions"] += 1
@@ -450,7 +465,7 @@ class LinkController:
                 self._last_robust_t is None or now - self._last_robust_t >= ROBUST_FEEDBACK_S
             )
             standalone = (
-                not idle and data_entry.index > ROBUST_MAX_MCS and robust_overdue
+                not idle and not self._is_robust(data_entry) and robust_overdue
             )
             control_only = idle or standalone
             flags = FLAG_CONTROL_ONLY if control_only else FLAG_TX_QUEUE_NONEMPTY
@@ -463,7 +478,7 @@ class LinkController:
                 return ControlPlan()
             self._report_in_plan = report.report_seq
             carrier = self._control_entry if control_only else data_entry
-            if carrier.index <= ROBUST_MAX_MCS:
+            if self._is_robust(carrier):
                 self._last_robust_t = now
             self._counts["feedback_sent"] += 1
             events.append(
@@ -660,8 +675,9 @@ class LinkController:
                 self._mode = "auto"
                 events.append(("mode", {"t": now, "mode": "auto"}))
             else:
-                if _allowed_entry(entry.index) is None:
-                    raise ValueError(f"MCS {entry.index} is not a transmit-visible v5 entry")
+                reason = why_not_selectable(entry, v6_tx=self._v6_tx)
+                if reason is not None:
+                    raise ValueError(reason)
                 self._mode = "fixed"
                 self._fixed_entry = entry
                 events.append(("mode", {"t": now, "mode": "fixed", "mcs_index": entry.index}))

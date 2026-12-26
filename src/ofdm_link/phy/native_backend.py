@@ -16,6 +16,9 @@ the environment, so it reaches the engine child and every decode worker:
 ``auto`` uses the native module when it imports and falls back with one
 warning when it does not; ``native`` makes a missing module an error.  The
 apps' ``--native-backend`` sets ``OFDM_LINK_NATIVE`` before any child starts.
+
+The LDPC module of the new air format has no Python version, so it is no piece
+with a choice; :func:`new_format_modules` tells what of that format is there.
 """
 
 from __future__ import annotations
@@ -32,6 +35,8 @@ PIECES = {
     "turbo": "ofdm_link.phy._turbo_native",
     "tx": "ofdm_link.phy._tx_native",
 }
+LDPC_MODULE = "ofdm_link.phy._ldpc_native"
+REBUILD = "python setup.py build_ext --inplace"
 CHOICES = ("auto", "python", "native")
 GLOBAL_ENV = "OFDM_LINK_NATIVE"
 
@@ -110,6 +115,25 @@ def describe() -> dict[str, str]:
     """``{piece: "native" | "python"}`` as resolved now; for logs and stats."""
 
     return {piece: ("native" if uses_native(piece) else "python") for piece in PIECES}
+
+
+def new_format_modules(*, transmit: bool) -> tuple[str | None, str | None]:
+    """``(file, problem)``: the LDPC module's file, None if it does not import, and
+    what keeps this process from receiving bursts of the new air format -- with
+    ``transmit``, also from sending them -- or None."""
+
+    try:
+        path = importlib.import_module(LDPC_MODULE).__file__
+    except ImportError as error:
+        return None, f"{LDPC_MODULE} does not import ({error})"
+    if transmit:
+        try:
+            tx = module("tx")
+        except NativeBackendError as error:
+            return path, str(error)
+        if tx is not None and not hasattr(tx, "modulate_payload"):
+            return path, f"{tx.__file__} is an old build without modulate_payload"
+    return path, None
 
 
 def _read(name: str) -> str | None:

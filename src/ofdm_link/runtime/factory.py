@@ -30,6 +30,7 @@ from ofdm_link.phy import (
     map_symbols,
     soft_demap_symbols,
 )
+from ofdm_link.phy.burst import V6Config
 from ofdm_link.phy.burst_header import (
     CONVOLUTIONAL_R13_BURST_HEADER_VERSION,
     UNCODED_BURST_HEADER_VERSION,
@@ -346,4 +347,9 @@ def build_burst_config(config: LinkConfig) -> BurstConfig:
         turbo_extrinsic_scale=rx.turbo_extrinsic_scale,
     )
     require_current_native_turbo()
-    return BurstConfig(numerology=numerology, sync=sync, v5=v5)
+    v6 = V6Config(
+        enabled_tx=config.phy.v6.enabled_tx,
+        midamble_symbols=config.phy.v6.midamble_symbols,
+        fec_max_iterations=config.phy.v6.fec_max_iterations,
+    )
+    return BurstConfig(numerology=numerology, sync=sync, v5=v5, v6=v6)
