@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from ofdm_link.phy import long_stream, native_backend, sync_long
+from ofdm_link.phy import burst_v6, long_stream, native_backend, sync_long
 from ofdm_link.phy.burst import BurstConfig, BurstDecodeError, V6Config
 from ofdm_link.phy.burst_v5 import encode_burst_v5
 from ofdm_link.phy.burst_v6 import encode_burst_v6
@@ -72,6 +72,17 @@ def _receive(stream, cuts, *, segments=False, config=LISTENING):
     decoder.close()
     return [(b.burst_start, _contents(b), decoder.snr_at(b.burst_start)) for b in out], (
         decoder.snapshot())
+
+
+def test_a_long_burst_is_never_received_again(monkeypatch) -> None:
+    """Receiving again is for the short preamble's frequency offset; here every burst asks for it."""
+
+    monkeypatch.setattr(burst_v6, "_CFO_SHARE", -1.0)
+    stream, sent = _stream((20, 24, 23, 46))
+    got, _ = _receive(stream, [])
+    assert sorted((start, contents) for start, contents, _ in got) == [
+        (start, contents) for start, _, contents in sent
+    ]
 
 
 def test_long_and_short_bursts_come_out_the_same_however_the_stream_is_cut() -> None:

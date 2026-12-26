@@ -4,12 +4,15 @@
 
 ## main（v3.0.0 之後，還沒有 tag）
 
-**送出的東西沒變，但收端多認得一種新空中格式**（wire v6，MCS 20–46，[7.12 節](docs/07-reference.md#712-新空中格式wire-v6)）。預設不送；要送時兩端先都換成這一版。做過單元測試、錯誤率模擬、兩個 node 經 UDP 對接（`experiments/v6_link/`），與一次桌上的空中測試（2026-12-26，兩台 B210 相距約 30 cm、雙向同時、各級固定 MCS）：MCS 24–42 的 burst 遺失都不到 1 %，沒有溢位或晚送；MCS 42、44、46 有一個不隨 SNR 下降的遺失底（44、46 約 1.6–3 %），原因還不知道。移動中還沒測。`node_app` 另外多了 IQ 錄製與 gain 紀錄的欄位。
+**送出的東西沒變，但收端多認得一種新空中格式**（wire v6，MCS 20–46，[7.12 節](docs/07-reference.md#712-新空中格式wire-v6)）。預設不送；要送時兩端先都換成這一版。做過單元測試、錯誤率模擬、兩個 node 經 UDP 對接（`experiments/v6_link/`），與一次桌上的空中測試（2026-12-26，兩台 B210 相距約 30 cm、雙向同時、各級固定 MCS）：MCS 24–42 的 burst 遺失都不到 1 %，沒有溢位或晚送；MCS 42、44、46 當時有一個不隨 SNR 下降的遺失底（44、46 約 1.6–3 %），來自 B210 自己的發射開始或結束時，自己收訊的相位跳約 0.3 rad、約 10 µs。收端已修（見下面兩條），第一條在同一張桌上再量過：RSU 收的都沒有遺失，車端收的 MCS 42、44、46 剩 0.30、0.32、0.16 %，剩下的原因沒找到。移動中還沒測。`node_app` 另外多了 IQ 錄製與 gain 紀錄的欄位。
 
 - 新格式的設定：`phy.v6.enabled_tx`（預設 `false`）、`phy.v6.midamble_symbols`、`phy.v6.fec.max_iterations`、`la.robust_mcs`；附加 profile `new_format_tx.yaml`。`set_mcs 12`／`set_mcs 33` 當場切換新舊。
 - 遠距用的 MCS 20–23（長前導、SIG 送 6 次）可以收、可以送：`phy.v6.long_rx`（預設 `true`，偵測在自己的執行緒）、`phy.v6.midamble_symbols_long`。`_sync_long_native` 沒編好時，會送新格式的 app 啟動就停，其他的警告。stats 的 `rx.decoder` 多 `detected_long_candidates`、`long_rx_dropped_samples`、`long_rx`（`on`／`off`／`failed`）、`long_rx_errors`、`long_rx_last_error`；偵測出錯時重起，連續 5 次才放棄。遠距 burst 的 `--events` 行 `pre` 是 `long`。
 - `node_app` 開著 `phy.v6.enabled_tx` 時，control burst 依對方聽我們的情況在 `la.robust_mcs` 與 `la.robust_mcs_long` 之間換（`la.control.*`），每份 feedback 都自己走一個 control burst，只有接收統計的最多每 100 ms 一份；`--control-mcs-index` 這時不用。stats 多 `la.control_mode`，`--la-log` 多 `control_mode` 行，`--events` 的 `start` 行多 `long_rx`、`control_mode`、`robust_mcs_long`。`NodeSpec` 多 `robust_mcs_long`、`control_mode`，`LinkController` 多 `long_control_entry`、`control_mode`。
 - 收到過新格式之後，sequence 缺號要等遠距偵測看過那段才算遺失，缺號之後那個 burst 的回報與 `--events` 行跟著等（通常約 1 ms）。
+- 收新格式時，pilot 誤差超過前後 8 個 symbol 中位數 4 倍的 symbol 用自己的 pilot 重算相位與雜訊，不再讓一兩個 symbol 帶著飽和的錯誤 LLR 弄壞一塊（`payload_ofdm.py`）。空中格式不變。
+- 收新格式（短開頭）時，若 payload 的 pilot 說前導量錯了頻偏（占誤差超過 5 %），就校正後整個再收一次，留 `sinr_db` 較好的那次（`burst_v6.py`）。跳動落在長訓練符號時，MCS 42–46 的 burst 本來會整個壞掉。那個 burst 的解碼時間約多 74–94 %，其他的不變。**只有模擬過，還沒上空中。**
+- 晚到的同一個 sequence 來兩次時，遺失只扣一次（接重送之前要有的）。
 - `UdpSampleSource` 沒收到東西時一次給 12 288 個 sample（原本 4 096），最後一個遠距 burst 才判得出來。
 - `--events`：新格式的 `burst` 行多 `fmt`、`pre`、`bid`、`try`、`orig_bid`、`blk_n`、`blk_ok`、`blk_comb`、`mid`、`sinr_db`；`start` 行多 `v6_fields`、`v6_tx`。舊格式的 `burst` 行不變。stats 的 `rx.decoder` 多 `bursts_v6`、`v6_blocks_ok`、`v6_blocks_failed`。
 - FEEDBACK 多一個 TLV 0x11（新格式 burst 的整段 SNR 與截波比例），收到新格式才送。

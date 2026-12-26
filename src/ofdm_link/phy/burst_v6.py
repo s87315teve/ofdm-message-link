@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 import numpy as np
@@ -29,11 +29,11 @@ from .header_v5 import V5HeaderDecodeError
 from .header_v6 import BURST_ID_MODULUS, V6Header, V6Sig2
 from .label_order import mapper_to_nr, nr_to_mapper
 from .mcs_table import V6_WIRE_VERSION, McsTableEntry, McsTableError, mcs_entry, v6_entries
-from .opening import OpeningReception, opening_for
+from .opening import SHORT_OPENING, OpeningReception, opening_for
 from .opening_long import LONG_OPENING, receive_long_sig
 from .opening_sig2 import receive_sig2
-from .payload_layout import KnownCells
-from .payload_ofdm import demodulate, modulate
+from .payload_layout import KnownCells, PayloadLayout
+from .payload_ofdm import PayloadReception, demodulate, modulate
 from .scrambler import descramble_llrs, scramble_bits
 from .segment_order import to_air_order, to_codec_order
 from .sync_long import LongCandidate
@@ -42,6 +42,9 @@ from .sync_v5 import V5Acquisition, correct_v5_cfo
 # What a burst keeps for the constellation.  It goes from a decode worker to the receive
 # loop, and the window draws 512 of a burst's symbols anyway.
 _SHOWN_SYMBOLS = 512
+# A burst is received again when the frequency offset its preamble got wrong makes more
+# than this share of its error.  With noise alone it makes 0.5 %, at any SNR.
+_CFO_SHARE = 0.05
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,14 +257,14 @@ def decode_v6_payload(
             f"truncated payload: need {end} samples, received {values.size}",
             required_sample_count=end,
         )
-    # Windows as early as the opening's, in the opening's phase reference.
-    backoff = settings.v5.fft_backoff_samples
-    samples = correct_v5_cfo(
-        values[start - backoff : end - backoff], start=start - backoff, acquisition=acquisition
-    )
     received = values[acquisition.stf_start : end]
     try:
-        payload = demodulate(samples, opening.channel, plan.layout, with_symbols=True)
+        payload = _receive_payload(values, acquisition, settings, opening, plan.layout)
+        # The long preamble measures the offset over its whole length: no jump gets it that wrong.
+        if payload.cfo_share > _CFO_SHARE and opening.kind == SHORT_OPENING.kind:
+            acquisition, opening, payload = _receive_again(
+                values, acquisition, settings, header, opening, payload, plan.layout
+            )
         llrs = descramble_llrs(
             mapper_to_nr(payload.llrs, plan.layout.bits_per_symbol), header.scrambler_seed
         )
@@ -290,6 +293,60 @@ def decode_v6_payload(
         payload_symbols=_shown(payload.symbols),
         sig2=sig2,
     )
+
+
+def _receive_payload(
+    values: NDArray[np.complex64],
+    acquisition: V5Acquisition,
+    settings: BurstConfig,
+    opening: OpeningReception,
+    layout: PayloadLayout,
+) -> PayloadReception:
+    # Windows as early as the opening's, in the opening's phase reference.
+    start = opening.payload_start - settings.v5.fft_backoff_samples
+    samples = correct_v5_cfo(
+        values[start : start + layout.sample_count], start=start, acquisition=acquisition
+    )
+    return demodulate(samples, opening.channel, layout, with_symbols=True)
+
+
+def _receive_again(
+    values: NDArray[np.complex64],
+    acquisition: V5Acquisition,
+    settings: BurstConfig,
+    header: V6Header,
+    opening: OpeningReception,
+    payload: PayloadReception,
+    layout: PayloadLayout,
+) -> tuple[V5Acquisition, OpeningReception, PayloadReception]:
+    """Opening and payload once more, with the frequency offset the payload's pilots found.
+
+    The preamble measures the offset between its two long training symbols.  When this
+    node's own signal comes on or goes off between them (``payload_ofdm``, hit symbols),
+    that is up to 0.07 subcarriers wrong.  The pilots follow the phase from symbol to
+    symbol, but nothing takes out the leakage between carriers, which leaves an SINR of
+    11-15 dB: too little for the higher 64QAM rates, whatever the SNR.  Of the two
+    receptions the one with the better SINR is kept.
+    """
+
+    corrected = replace(
+        acquisition, normalized_cfo=acquisition.normalized_cfo + 64.0 * payload.residual_cfo
+    )
+    try:
+        again = SHORT_OPENING.receive(values, corrected, settings)
+        if again.body != opening.body:
+            return acquisition, opening, payload
+        if header.has_sig2:
+            _, again = receive_sig2(values, header, again, corrected, settings)
+    except BurstDecodeError:
+        return acquisition, opening, payload
+    second = _receive_payload(values, corrected, settings, again, layout)
+    if (
+        _joined(again.header_cells, second.known).sinr_db
+        <= _joined(opening.header_cells, payload.known).sinr_db
+    ):
+        return acquisition, opening, payload
+    return corrected, again, second
 
 
 def _joined(first: KnownCells, second: KnownCells) -> KnownCells:

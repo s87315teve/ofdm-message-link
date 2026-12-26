@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
+from ofdm_link.phy import burst_v6
 from ofdm_link.phy.burst import BurstConfig, BurstDecodeError
 from ofdm_link.phy.burst_v5 import encode_burst_v5
 from ofdm_link.phy.burst_v6 import (
@@ -91,10 +94,11 @@ def test_only_the_hit_block_is_lost() -> None:
     blocks, burst = _burst(36, count=6, block_bytes=943)
     stream = _channel(_padded(burst), 28.0)
     layout = burst.plan.layout
-    # An interferer over the middle of the third block.
+    # An interferer over the middle of the third block, for a third of it: 1000 samples
+    # are not enough, the symbols they hit count for little (payload_ofdm, hit symbols).
     middle = 400 + burst.plan.opening_samples + int(layout.sample_count * 2.5 / 6)
     rng = np.random.default_rng(5)
-    stream[middle - 200 : middle + 200] += 3 * (rng.normal(size=400) + 1j * rng.normal(size=400))
+    stream[middle - 800 : middle + 800] += 3 * (rng.normal(size=1600) + 1j * rng.normal(size=1600))
     decoder = StreamingBurstDecoder()
     (received,) = decoder.feed(stream)
     assert received.blocks[2] is None
@@ -104,6 +108,54 @@ def test_only_the_hit_block_is_lost() -> None:
     assert (snapshot.v6_blocks_ok, snapshot.v6_blocks_failed) == (5, 1)
     assert snapshot.crc_failures == snapshot.psdu_fcs_failures == 1
     assert snapshot.valid_decoded_bursts == 0
+
+
+@pytest.mark.parametrize("count", [1, 6])
+def test_a_phase_jump_in_the_long_training_symbols_costs_nothing(count: int, monkeypatch) -> None:
+    """This node's own signal going on or off there makes the frequency offset 0.05 subcarriers wrong."""
+
+    blocks, burst = _burst(46, count=count, block_bytes=943)
+    stream = _channel(_padded(burst), 26.0)
+    stream[400 + 256 : 400 + 356] *= np.exp(0.4j)  # from the middle of the pair on
+    (received,) = StreamingBurstDecoder().feed(stream)
+    assert received.blocks == blocks
+    assert received.diagnostics.acquisition.normalized_cfo == pytest.approx(0.05, abs=0.002)
+    # Without the second reception every block is lost: the test does hit what it means to hit.
+    monkeypatch.setattr("ofdm_link.phy.burst_v6._CFO_SHARE", np.inf)
+    (received,) = StreamingBurstDecoder().feed(stream)
+    assert received.blocks == (None,) * count
+    assert received.diagnostics.acquisition.normalized_cfo > 0.09
+
+
+def test_the_better_of_the_two_receptions_is_kept(monkeypatch) -> None:
+    """The first one is right, but its pilots are made to report an offset that is not there."""
+
+    receive_payload = burst_v6._receive_payload
+    seen = []
+
+    def misled(*args):
+        payload = receive_payload(*args)
+        seen.append(payload.sinr_data_db)
+        return replace(payload, residual_cfo=0.05 / 64) if len(seen) == 1 else payload
+
+    monkeypatch.setattr(burst_v6, "_receive_payload", misled)
+    blocks, burst = _burst(46, count=6, block_bytes=943)
+    (received,) = StreamingBurstDecoder().feed(_channel(_padded(burst), 26.0))
+    assert len(seen) == 2 and seen[1] < seen[0] - 5.0
+    assert received.blocks == blocks
+    assert received.diagnostics.acquisition.normalized_cfo == pytest.approx(0.05, abs=0.002)
+
+
+@pytest.mark.parametrize(("mcs", "snr_db"), [(24, 6.0), (36, 14.0), (46, 26.0)])
+def test_a_burst_that_was_not_hit_is_received_once(mcs: int, snr_db: float, monkeypatch) -> None:
+    def never(*_args):
+        raise AssertionError("received again")
+
+    monkeypatch.setattr("ofdm_link.phy.burst_v6._receive_again", never)
+    for count in (1, 4):
+        blocks, burst = _burst(mcs, count=count, block_bytes=907)
+        (received,) = StreamingBurstDecoder().feed(_channel(_padded(burst), snr_db, seed=count))
+        assert received.blocks == blocks
 
 
 def test_noise_weak_bursts_and_cut_ones_never_raise() -> None:

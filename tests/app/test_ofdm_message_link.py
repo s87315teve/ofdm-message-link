@@ -132,6 +132,22 @@ def test_sequence_tracker_does_not_invent_loss_from_a_late_burst():
     assert tracker.missing == 0
 
 
+def test_sequence_tracker_counts_a_burst_that_comes_late_twice_once():
+    tracker = _SequenceTracker()
+    tracker.observe(65533)
+    tracker.observe(3, open_at=5000)  # 65534 .. 2 may still come
+    for sequence in (65535, 65535, 1, 65535):
+        tracker.observe(sequence, late=True)
+    assert tracker.settle(5000) == 3
+    assert (tracker.gaps, tracker.missing) == (1, 3)
+
+    tracker.observe(5, open_at=9000)
+    for _ in range(2):
+        tracker.observe(4, late=True)
+    assert tracker.settle(9000) == 0
+    assert (tracker.gaps, tracker.missing) == (1, 3)
+
+
 def test_payload_preview_keeps_readable_text():
     assert qt_runtime.preview_payload("hello  \n 世界".encode()) == "hello 世界"
 

@@ -65,6 +65,19 @@ def test_a_retransmission_is_read_however_the_stream_is_cut(chunk: int, segments
     assert counters.header_decode_success == 3 and counters.header_decode_failure == 0
 
 
+def test_a_retransmission_whose_preamble_got_the_offset_wrong_is_received_again() -> None:
+    blocks = _blocks(3, 943)
+    sig2 = V6Sig2(1001, (0, 4, 31), rv=0, retransmission=2, base_graph=1)
+    burst = encode_burst_v6(
+        blocks, mcs_entry(46), CONFIG, scrambler_seed=10, burst_id=6, sig2=sig2
+    )
+    stream = _noisy(burst.samples, 26.0, cfo=0.05)
+    stream[900 + 256 : 900 + 356] *= np.exp(0.4j)  # from the middle of the long pair on
+    (received,), _ = _receive(stream, 100_000, segments=False)
+    assert (received.blocks, received.sig2) == (blocks, sig2)
+    assert received.diagnostics.acquisition.normalized_cfo == pytest.approx(0.05, abs=0.002)
+
+
 def test_a_second_header_that_fails_is_a_failed_header() -> None:
     sig2 = V6Sig2(1, (0,), rv=0, retransmission=1, base_graph=2)
     burst = encode_burst_v6(

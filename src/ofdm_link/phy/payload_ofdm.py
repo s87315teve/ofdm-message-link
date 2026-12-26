@@ -25,6 +25,12 @@ the window (up to 8 data symbols) fills up with the noise the opening measured.
 Where the windows of a payload differ no more than chance makes them, they are
 drawn towards their mean: steady noise is averaged over the whole payload.
 
+**Hit symbols.**  When this node's own signal comes on or goes off, the phase of
+what a B210 receives jumps by about 0.3 rad for 10 us: one or two symbols are 12 dB
+worse than their neighbours, and LLRs scaled for the neighbours' noise are wrong and
+sure of it, which costs a high-rate block.  A symbol whose pilots are that far off
+gets a common phase and a noise variance of its own, from its own pilots.
+
 **DC.**  A receiver's DC offset is not removed here.  With a frequency offset
 corrected it is a tone between the null and carrier +-1.  30 dB below the signal
 it costs 64QAM 0.07 dB and the others nothing (experiments/v6_payload); the B210s
@@ -72,6 +78,9 @@ _NOISE_HALF_WINDOW = 8
 # With fewer pilots than this in the window the opening's noise makes up the difference.
 # The cut window at the end of a longer payload, 9 symbols, holds more.
 _MIN_NOISE_CARRIERS = 64
+# A symbol is hit when its pilots' error is this many times the median of the window's.
+# With noise alone about 5 symbols in a million are.
+_HIT_RATIO = 4.0
 # Noise floor relative to the signal: caps the SNR of a noiseless input at 60 dB.
 _MIN_NOISE = 1e-6
 
@@ -85,7 +94,8 @@ class PayloadReception:
     Add the header's before turning it into decibels; ``sinr_data_db`` is the
     payload's alone.  ``noise_variance`` is what the LLRs of each data symbol were
     scaled with.  ``assumed_speed_kmh`` is the channel model used between the
-    midambles, None without midambles.  ``symbols`` are the equalized data symbols
+    midambles, None without midambles.  ``residual_cfo`` is the frequency offset
+    that was left in the samples, in cycles per sample.  ``symbols`` are the equalized data symbols
     in the order of the bits, only when asked for.
     """
 
@@ -93,11 +103,19 @@ class PayloadReception:
     known: KnownCells
     noise_variance: NDArray[np.float64]
     assumed_speed_kmh: float | None
+    residual_cfo: float
     symbols: NDArray[np.complex64] | None = None
 
     @property
     def sinr_data_db(self) -> float:
         return self.known.sinr_db
+
+    @property
+    def cfo_share(self) -> float:
+        """How much of the error is the residual frequency offset leaking between carriers."""
+
+        leaked = np.pi**2 / 3.0 * (self.residual_cfo * FFT_SIZE) ** 2
+        return leaked * self.known.signal / max(self.known.error, 1e-30)
 
 
 def modulate(bits: ArrayLike, layout: PayloadLayout) -> NDArray[np.complex64]:
@@ -157,7 +175,18 @@ def demodulate(
     expected = response[:, PILOT_COLUMNS] * pilots
     error = np.abs(received[rows][:, PILOT_COLUMNS] - expected[rows]) ** 2
     error = np.sum(error, axis=1, dtype=np.float64)
-    noise = _windowed_noise(error, tracked.pilot_freedom, channel.noise_variance)
+    hit, usual = _hit_symbols(error)
+    noise = _windowed_noise(
+        np.where(hit, usual, error), tracked.pilot_freedom, channel.noise_variance
+    )
+    if np.any(hit):
+        struck = rows[hit]
+        seen = received[struck][:, PILOT_COLUMNS] * np.conj(expected[struck])
+        turn = np.exp(1j * np.angle(np.sum(seen, axis=1, keepdims=True))).astype(np.complex64)
+        response[struck] *= turn
+        left = np.abs(received[struck][:, PILOT_COLUMNS] - expected[struck] * turn) ** 2
+        own = np.sum(left, axis=1, dtype=np.float64) / (PILOT_COLUMNS.size - 0.5)
+        noise[hit] = np.maximum(noise[hit], own)
     noise = np.maximum(noise, _MIN_NOISE * float(np.mean(np.abs(response) ** 2)))
 
     # Energies per known cell; the error by its degrees of freedom, then for all cells.
@@ -181,8 +210,26 @@ def demodulate(
         known=known,
         noise_variance=noise,
         assumed_speed_kmh=tracked.assumed_speed_kmh,
+        residual_cfo=tracked.frequency / (2.0 * np.pi * SYMBOL_SAMPLES),
         symbols=(cells / gain).reshape(-1) if with_symbols else None,
     )
+
+
+def _hit_symbols(error: NDArray[np.float64]) -> tuple[NDArray[np.bool_], NDArray[np.float64]]:
+    """Which data symbols are far worse than those around them, and what is usual there.
+
+    The median of a window stays put when a few of its symbols are hit, and
+    follows noise that is higher for longer: that is the window average's job.
+    """
+
+    half = _NOISE_HALF_WINDOW
+    if error.size <= 2 * half:
+        usual = np.full(error.size, np.median(error))
+    else:
+        windows = np.lib.stride_tricks.sliding_window_view(error, 2 * half + 1)
+        middle = np.partition(windows, half, axis=1)[:, half]
+        usual = np.concatenate((np.repeat(middle[:1], half), middle, np.repeat(middle[-1:], half)))
+    return error > _HIT_RATIO * usual, usual
 
 
 def _windowed_noise(
