@@ -61,8 +61,9 @@ the slowest rung).
 
 Reports about bursts of the new format also carry the SNR seen over the whole
 burst.  The smaller of it (median) and the preamble SNR is used, so an error
-the preamble does not show counts too; and while some of those bursts clipped
-the peer's ADC there is no step up.
+the preamble does not show counts too, the distortion of a clipped burst among
+them.  The share of bursts that clipped is only reported: holding the rate on
+it as well would leave a link that always clips at its slowest entry.
 
 The ladder offers discrete rates, so the realised loss reaches the target
 only where the SNR sits near a threshold.  Elsewhere the best rung loses
@@ -307,8 +308,6 @@ class OllaLinkAdaptation:
             if self._threshold(position) + self.hysteresis_up_db <= self._snr_eff:
                 cand = position
                 break
-        if report.clipped_share:
-            cand = None
         self._up_cand = None if self._frozen else cand
         if cand is None or self._frozen:
             self._up_count = 0
