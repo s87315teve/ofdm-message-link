@@ -31,4 +31,6 @@ python ../v6_long/mode_udp.py report $OUT/mode
 
 - SNR 是 preamble SNR，和程式回報的同一個定義。
 - `long_chain.py`、`opening_limit.py` 與 `false_long.py` 的 short、long 都是跑到時間到為止，所以次數隨機器快慢變，記在 JSON。
+- `mode_udp.py` 的 `between-*` 固定在 4.5 dB：看的是「不來回跳」，允許最多一次因 `weak` 換到遠距（一個短前導的 SNR 估計有約 0.7 dB 的起伏）。
+  啟動後頭 0.4 秒左右送進去的封包（約 17 個）在 node 起好之前，不會到。
 - 參考模擬（NumPy、還沒寫這些模組時做的）在 PRISM 的 `results/lotus_pond/2026-12-26_phy_upgrade/remote_sim_summary.txt`：白雜訊、900 B、MCS 20 的 1 % 門檻是 −6.4 dB。12-26 用這裡的程式跑的結果在同一層的 `long_p5/`。

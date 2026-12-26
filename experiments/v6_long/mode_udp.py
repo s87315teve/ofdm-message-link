@@ -94,9 +94,11 @@ for _data in ("idle", "data"):
     _add(f"fade-{_data}",
          [(0, *_both), (4, *_both), (13, -3.0, GOOD), (16, -3.0, GOOD), (25, *_both), (27, *_both)],
          {1: [("long", 8.5, 10.0 + TO_LONG_S), ("normal", 20.0, 20.5 + TO_NORMAL_S)], 2: []})
-    # Between the two limits nothing may change, wherever it came from.
+    # Between the two limits there is no way back to normal, so no hopping.  One change to long
+    # may come: the SNR of a single short preamble is off by 0.7 dB rms, and two reports in a
+    # row below 3 dB are "weak" (seen in 1 of the first 4 runs).
     _add(f"between-{_data}",
-         [(0, *_both), (4, *_both), (5, 4.5, 4.5), (15, 4.5, 4.5)], {1: [], 2: []})
+         [(0, *_both), (4, *_both), (5, 4.5, 4.5), (15, 4.5, 4.5)], {1: [], 2: []}, may_weaken=True)
     _add(f"restart-{_data}",
          [(0, *_both), (13, *_both)],
          {1: [("long", 4.0, 7.0 + TO_LONG_S), ("normal", 7.0, 7.0 + 1.0 + TO_NORMAL_S)]},
@@ -276,15 +278,18 @@ def run(case: str, out: Path) -> bool:
                 traffic.close()
             for item in (*relays, *writers):
                 (item.close if isinstance(item, Relay) else item.stop)()
-        changes = {node: _changes(folder, node, begin[0]) for node in ports}
+        logs = {node: _la_log(folder, node, begin[0]) for node in ports}
         bursts = {node: _bursts(folder, node) for node in ports}
+    changes = {node: rows for node, (rows, _) in logs.items()}
     problems = failures + [
         f"node {node}: {problem}" for node in ports
-        for problem in _judge(changes[node], plan["expect"].get(node), plan.get("restart"))]
+        for problem in _judge(changes[node], plan["expect"].get(node), plan)]
     result = {
         "case": case, "seed": SEED, "timetable": [[str(v) if v == CUT else v for v in row]
                                                   for row in plan["table"]],
-        "changes": changes, "bursts_received": bursts,
+        "changes": changes,
+        "reported_snr_db": {node: reports for node, (_, reports) in logs.items()},
+        "bursts_received": bursts,
         "packets": None if traffic is None else {"sent": traffic.sent, "delivered": traffic.got},
         "long_samples_not_searched": {
             node: value["decoder"].long_rx_dropped_samples for node, value in counters.items()},
@@ -295,14 +300,15 @@ def run(case: str, out: Path) -> bool:
         "seconds": round(time.perf_counter() - started, 1),
     }
     write_result(out, case, result)
-    print(json.dumps(result))
+    print(json.dumps({key: result[key] for key in ("case", "changes", "packets", "problems")}))
     return result["passed"]
 
 
-def _changes(folder: str, node: int, begin: float) -> list[dict]:
-    """Every change of the node's control mode, seconds from the start of the timetable."""
+def _la_log(folder: str, node: int, begin: float) -> tuple[list[dict], list[tuple]]:
+    """Changes of the node's control mode, and (time, SNR) of each report on how the peer
+    hears it; seconds from the start of the timetable."""
 
-    rows = []
+    rows, reports = [], []
     for life in (0, 1):
         path = Path(folder) / f"{node}-{life}.la"
         if path.exists():
@@ -311,7 +317,9 @@ def _changes(folder: str, node: int, begin: float) -> list[dict]:
                 if record["event"] == "control_mode":
                     rows.append({"t": round(record["t"] - begin, 3), "life": life,
                                  "mode": record["mode"], "reason": record["reason"]})
-    return rows
+                elif record["event"] == "feedback":
+                    reports.append((round(record["t"] - begin, 3), record["snr_mean_db"]))
+    return rows, reports
 
 
 def _bursts(folder: str, node: int) -> dict[str, int]:
@@ -326,7 +334,7 @@ def _bursts(folder: str, node: int) -> dict[str, int]:
     return dict(sorted(counts.items()))
 
 
-def _judge(changes: list[dict], expect: list[tuple] | None, restart) -> list[str]:
+def _judge(changes: list[dict], expect: list[tuple] | None, plan: dict) -> list[str]:
     """Changes of mode after the start against what the case expects."""
 
     problems = []
@@ -339,10 +347,12 @@ def _judge(changes: list[dict], expect: list[tuple] | None, restart) -> list[str
         second = [row for row in modes if row["life"] == 1]
         if [row["mode"] for row in second] != ["long", "normal"]:
             problems.append(f"changes after the restart: {[row['mode'] for row in second]}")
-        elif second[1]["t"] > restart[1] + 1.0 + TO_NORMAL_S:
+        elif second[1]["t"] > plan["restart"][1] + 1.0 + TO_NORMAL_S:
             problems.append(f"normal only at {second[1]['t']} s")
         return problems
     after = [row for row in modes if row["t"] > (settled[0] if settled else 0.0)]
+    if plan.get("may_weaken") and [row["reason"] for row in after] == ["weak"]:
+        return problems
     if [row["mode"] for row in after] != [mode for mode, *_ in expect]:
         return [*problems, f"changes {[(row['mode'], row['t']) for row in after]}, "
                            f"expected {[mode for mode, *_ in expect]}"]
