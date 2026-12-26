@@ -1003,8 +1003,8 @@ def test_after_a_pause_a_packet_each_way_now_and_then_is_answered_at_once(old_co
         return step % 230 == 0
 
     link = _Link(_no_loss, old_control=old_control)
-    link.run(3.02, offers=offers)  # the STATUS for the packets sent at 2.99 are on their way
-    link.pause = (link.now, link.now + 1.0)
+    link.run(3.0, offers=offers)
+    link.pause = (link.now, link.now + 1.0)  # the STATUS for the packets sent at 2.99 wait
     link.run(1.1, offers=offers)
     assert all(end.sender.peer_busy_until > link.now for end in link.ends)
     link.run(10.0, offers=offers)
