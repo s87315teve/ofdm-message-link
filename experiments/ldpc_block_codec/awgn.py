@@ -6,6 +6,7 @@
     awgn.py run --out FILE.jsonl --rates 2:308,6:873 --copies 2        two receptions of the same bits, combined
     awgn.py run --out FILE.jsonl --rates 2:308 --decoder sionna        the same blocks and noise, Sionna's decoder
     awgn.py report FILE.jsonl ...                                      thresholds
+    awgn.py start FILE.jsonl                                           where another decoder's curve should --start
 
 SNR is Es/N0 per data symbol, of one copy.  A block fills whole OFDM symbols of 96 data subcarriers, so the real rate
 is a little below the nominal one.  Mapping and soft demapping are the project's.  A curve starts at the Shannon limit
@@ -65,8 +66,12 @@ class Sionna:
         torch.set_num_threads(1)
         encoder = LDPC5GEncoder(plan.info_bits, 2 * plan.info_bits, bg=f"bg{plan.base_graph}", device="cpu")
         self.torch, self.plan, self.k, self.z = torch, plan, encoder.k_ldpc, encoder.z
-        self.decoder = LDPCBPDecoder(encoder.pcm, num_iter=iterations, device="cpu")
         self.positions = transmitted_positions(plan, plan.output_bits[0], 0)
+        # Parity never sent says nothing: leave out the end of the graph that only leads to it.
+        last = 2 * self.z + (self.positions % (plan.soft_value_count // plan.segments)).max()
+        self.columns = max(self.z * (last // self.z + 1), self.k + 4 * self.z)
+        matrix = encoder.pcm[: self.columns - self.k, : self.columns]
+        self.decoder = LDPCBPDecoder(matrix, num_iter=iterations, device="cpu")
 
     def failures(self, receptions: list[np.ndarray], blocks: list[bytes]) -> int:
         llrs = np.sum(receptions, axis=0).reshape(len(blocks), -1)
@@ -74,7 +79,8 @@ class Sionna:
         soft = np.reshape(soft, (len(blocks) * self.plan.segments, -1))
         full = np.hstack((np.zeros((len(soft), 2 * self.z)), soft)).astype(np.float32)
         full[:, self.plan.info_bits : self.k] = 100.0
-        bits = self.decoder(self.torch.tensor(-full)).numpy()  # Sionna: positive = bit 1
+        # Sionna: positive = bit 1.
+        bits = self.decoder(self.torch.tensor(-full[:, : self.columns])).numpy()
         carried = self.plan.info_bits - (24 if self.plan.segments > 1 else 0)
         bits = bits[:, :carried].reshape(len(blocks), -1)[:, : 8 * self.plan.block_bytes]
         decided = np.packbits(bits.astype(np.uint8), axis=1)
@@ -96,7 +102,10 @@ def run_point(decoder, plan: BlockCodePlan, args, rate: int, snr_db: float) -> t
         receptions = []
         for _ in range(args.copies):
             noise = rng.normal(size=(symbols.size, 2)) @ (1, 1j) * math.sqrt(noise_variance / 2)
-            llrs = soft_demap_symbols(symbols + noise, mode, noise_variance).llrs
+            # One block at a time: the demapper takes at most 300,000 symbols.
+            llrs = np.concatenate([
+                soft_demap_symbols(part, mode, noise_variance).llrs for part in np.split(symbols + noise, BATCH)
+            ])
             receptions.append(mapper_to_nr(llrs, plan.bits_per_symbol) * (1 - 2 * mask.astype(np.float32)))
         failed += decoder.failures(receptions, blocks)
         blocks_sent += BATCH
@@ -118,7 +127,9 @@ def run(args) -> None:
         known = done.get(curve, {})
         decoder = None
         efficiency = plan.total_info_bits / symbols
-        snr_db = round(10 * math.log10((2**efficiency - 1) / args.copies), 1)
+        snr_db = args.start
+        if snr_db is None:
+            snr_db = round(10 * math.log10((2**efficiency - 1) / args.copies), 1)
         while True:
             point = known.get(snr_db)
             if point is None:
@@ -163,6 +174,14 @@ def report(args) -> None:
         print("| " + " | ".join((*map(str, key), *cells)) + " |")
 
 
+def start(args) -> None:
+    """The measured SNR 0.1 to 0.2 dB below the 1 % point of one curve."""
+
+    points = [json.loads(line) for line in args.file.read_text().splitlines()]
+    target = threshold([(point["snr_db"], point["failed"] / point["blocks"]) for point in points], 0.01)
+    print(max(point["snr_db"] for point in points if point["snr_db"] <= target - 0.1))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(required=True)
@@ -178,12 +197,16 @@ def main() -> None:
     runner.add_argument("--iterations", type=int, default=20)
     runner.add_argument("--blocks", type=int, default=3000, help="most blocks per point")
     runner.add_argument("--errors", type=int, default=60, help="a point ends early at this many failed blocks")
+    runner.add_argument("--start", type=float, help="first SNR, dB; default the Shannon limit")
     runner.add_argument("--step", type=float, default=0.1)
     runner.add_argument("--stop", type=float, default=0.005)
     runner.add_argument("--seed", type=int, default=1)
     reporter = commands.add_parser("report")
     reporter.set_defaults(call=report)
     reporter.add_argument("files", type=Path, nargs="+")
+    starter = commands.add_parser("start")
+    starter.set_defaults(call=start)
+    starter.add_argument("file", type=Path)
     args = parser.parse_args()
     args.call(args)
 

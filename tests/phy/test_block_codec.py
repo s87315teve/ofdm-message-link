@@ -73,8 +73,9 @@ def test_clean_vectors_decode_at_every_size_rate_and_rv() -> None:
         rv = int(row["rv"])
         bits = CODEC.encode([block], plan, rv)
         (result,) = CODEC.decode(8.0 - 16.0 * bits, plan, rv)
-        # At high rates the other rv miss too many systematic bits to decode alone.
-        if rv == 0 or plan.output_bits[0] >= 3 * plan.total_info_bits or result.ok:
+        # Another rv may miss the bits a decoder needs to start; graph 2 rv 1 does even at 308/1024.
+        # Erasure peeling on Sionna's matrices solves exactly the rows that decode here.
+        if rv == 0 or plan.output_bits[0] >= plan.soft_value_count or result.ok:
             assert (result.ok, result.data, result.llr) == (True, block, None), row
 
 
@@ -190,14 +191,17 @@ def test_soft_values_are_llrs_in_fixed_steps_whatever_the_burst_level() -> None:
         assert received.size == bits.size and set(received) == {expected}
 
 
-def test_repeated_bits_add_up() -> None:
-    plan = BlockCodePlan(20, 2, 2, (4000,))  # several times round the circular buffer
-    bits = CODEC.encode(random_blocks(plan), plan)
-    assert plan.output_bits[0] > 2 * plan.soft_value_count
-    flipped = np.where(np.arange(bits.size) < 2000, bits, 1 - bits)  # undecodable
-    (result,) = CODEC.decode(0.4 * (1.0 - 2.0 * flipped), plan)
-    assert result.llr is not None
-    assert np.abs(result.llr).max() > round(0.4 / SOFT_VALUE_STEP)
+def test_repeated_bits_add_up_before_they_are_rounded() -> None:
+    # K' = 176, Z = 30: the buffer is 1500 long with filler at 116..239.  Two times round it in
+    # QPSK, the interleaver sends the first round on the first bit of each symbol.
+    plan = BlockCodePlan(20, 2, 2, (2 * 1376,))
+    llrs = np.random.default_rng(5).normal(0.0, 3.0, (1376, 2)).astype(np.float32)
+
+    (result,) = CODEC.decode(llrs.ravel(), plan)
+
+    assert result.llr is not None and not result.llr[116:240].any()
+    received = np.delete(result.llr, np.s_[116:240])
+    np.testing.assert_array_equal(received, np.round(llrs.sum(axis=1) / SOFT_VALUE_STEP))
 
 
 # Alone these need about 1.3 dB and -2.7 dB; two receptions gain 3 dB. Each is 2 dB short.
