@@ -167,16 +167,19 @@ class SampleClockTrackingConfig:
 class V6Config:
     """The new air format (MCS 20-46).  It is always received; ``enabled_tx`` allows sending it.
 
-    ``midamble_symbols`` is the data symbols between two midambles (0: none).
+    ``midamble_symbols`` is the data symbols between two midambles (0: none), and
+    ``midamble_symbols_long`` the same for the long-range rates, MCS 20-23.
     """
 
     enabled_tx: bool = False
     midamble_symbols: int = 64
+    midamble_symbols_long: int = 32
     fec_max_iterations: int = 20
 
     def __post_init__(self) -> None:
-        if self.midamble_symbols not in MIDAMBLE_INTERVALS:
-            raise BurstValidationError(f"midamble_symbols must be one of {MIDAMBLE_INTERVALS}")
+        for name in ("midamble_symbols", "midamble_symbols_long"):
+            if getattr(self, name) not in MIDAMBLE_INTERVALS:
+                raise BurstValidationError(f"{name} must be one of {MIDAMBLE_INTERVALS}")
         if type(self.fec_max_iterations) is not int or self.fec_max_iterations < 1:
             raise BurstValidationError("fec_max_iterations must be a positive integer")
 

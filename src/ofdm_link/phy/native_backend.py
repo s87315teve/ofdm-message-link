@@ -10,8 +10,9 @@ the environment, so it reaches the engine child and every decode worker:
     per-piece variables say.
 ``OFDM_LINK_NATIVE_<PIECE>``
     The same for one piece: ``ACQ`` (preamble acquisition), ``HEADER`` (the
-    v5 header probe), ``TURBO`` (the Turbo decoder kernel) and ``TX`` (rate
-    matching, mapping and OFDM modulation on transmit).
+    v5 header probe), ``SYNC_LONG`` (long-preamble detection), ``TURBO`` (the
+    Turbo decoder kernel) and ``TX`` (rate matching, mapping and OFDM modulation
+    on transmit).
 
 ``auto`` uses the native module when it imports and falls back with one
 warning when it does not; ``native`` makes a missing module an error.  The
@@ -29,6 +30,7 @@ from types import ModuleType
 PIECES = {
     "acq": "ofdm_link.phy._acq_native",
     "header": "ofdm_link.phy._header_native",
+    "sync_long": "ofdm_link.phy._sync_long_native",
     "turbo": "ofdm_link.phy._turbo_native",
     "tx": "ofdm_link.phy._tx_native",
 }

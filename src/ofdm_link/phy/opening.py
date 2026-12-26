@@ -1,9 +1,8 @@
 """The part of a burst before its payload: preamble and header, sent and received.
 
 An :class:`Opening` is one way to do it.  The short one (STF, LTF, 3 SIG symbols;
-exactly the v5 burst's) is the only one here.  The rate table also names a "long"
-one for MCS 20-23; :func:`opening_for` says it is not supported yet.  Adding it is
-one more class with the same four methods.
+exactly the v5 burst's) is here; the long one, for MCS 20-23, is in
+:mod:`.opening_long`.
 
 An opening carries 48-bit header bodies and does not know their fields: v5 and v6
 bursts share the short opening, and the body's version nibble tells them apart.
@@ -37,6 +36,7 @@ from .header_v5 import (
 )
 from .ofdm import modulate_ofdm, pilot_symbols
 from .payload_channel import InitialChannel
+from .sync_long import LongCandidate
 from .sync_v5 import (
     V5_FIXED_LENGTH,
     V5_SIG_OFFSET,
@@ -58,7 +58,7 @@ _LTF_ESTIMATE_ERROR = 20.0 / 104.0
 
 
 class UnsupportedOpeningError(BurstValidationError):
-    """Raised when an MCS needs an opening this version does not have."""
+    """Raised when an entry names an opening this version does not have."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,7 +76,8 @@ class OpeningReception:
 
     ``body`` is the CRC-checked 48-bit header.  ``payload_start`` indexes the
     buffer the opening was received from.  ``channel`` averages every known
-    symbol of the opening.
+    symbol of the opening.  ``acquisition`` is given when the opening refined it:
+    the payload's frequency offset is then corrected with this one.
     """
 
     body: int
@@ -85,6 +86,8 @@ class OpeningReception:
     header_cells: KnownCells
     header_noise_variance: float
     preamble_noise_variance: float
+    kind: str = "short"
+    acquisition: LongCandidate | None = None
 
 
 class Opening(Protocol):
@@ -311,15 +314,15 @@ class ShortOpening:
 
 
 SHORT_OPENING = ShortOpening()
-_OPENINGS: dict[str, Opening] = {SHORT_OPENING.kind: SHORT_OPENING}
 
 
 def opening_for(kind: str) -> Opening:
-    """The opening of that kind; :class:`UnsupportedOpeningError` if there is none yet."""
+    """The opening of that kind; :class:`UnsupportedOpeningError` if there is none."""
 
-    try:
-        return _OPENINGS[kind]
-    except KeyError:
-        raise UnsupportedOpeningError(
-            f"the {kind} opening (long range, MCS 20-23) is not supported yet"
-        ) from None
+    if kind == "short":
+        return SHORT_OPENING
+    if kind == "long":
+        from .opening_long import LONG_OPENING  # which imports this module
+
+        return LONG_OPENING
+    raise UnsupportedOpeningError(f"there is no {kind!r} opening")

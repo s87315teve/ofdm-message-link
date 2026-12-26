@@ -635,13 +635,14 @@ LA 演算法（預設演算法 `olla` 的參數、ladder）與怎麼寫自己的
 
 ## 7.10 效能開關與 native 模組
 
-**Native 模組。** `pip install -e .`（或 `python setup.py build_ext --inplace`）編譯五個 C++17 extension，
+**Native 模組。** `pip install -e .`（或 `python setup.py build_ext --inplace`）編譯六個 C++17 extension，
 每個只負責一件事，Python 函式的介面都沒變：
 
 | 模組 | 取代的 Python 實作 | 用在 |
 |---|---|---|
 | `_acq_native` | `sync.acquire_all` 底下兩種 preamble 的偵測：lag-32 相關、DC／tone 的 steady 修正、legacy coherent、v5 M128 gate、NMS、STF coherent、LTF 精細時序與 CFO | Receive owner |
 | `_header_native` | v5 header probe：LTF pair 量測、channel smoothing、SIG 等化，交出 SIG LLR（`channel.py` 沒改，workers 照舊） | Receive owner |
+| `_sync_long_native` | `sync_long._scan_reference`：遠距長前導的兩級偵測 | `sync_long.LongSyncWorker` 自己的執行緒；還沒接進串流接收端 |
 | `_turbo_native` | Turbo decoder：新的 float32 kernel（`decode`）；原本的 double kernel 保留為 `decode_reference` | Decode workers |
 | `_tx_native` | `rate_match`、`map_symbols`、`modulate_ofdm`；新空中格式的 `payload_ofdm.modulate` | 發送端（仍在 engine 裡） |
 | `_ldpc_native` | 沒有 Python 版；`block_codec.py` 的 LDPC（OCUDU，見 [`third_party/`](../third_party/README.md)） | 發送端與 decode workers，只有新格式的 burst |
@@ -655,7 +656,7 @@ aarch64 的 NEON 版還沒編過也沒測過。
 | 變數 | 值 |
 |---|---|
 | `OFDM_LINK_NATIVE` | `auto`（預設）、`python`、`native`，套用到全部；`python` 會蓋過下面每一個 |
-| `OFDM_LINK_NATIVE_ACQ`、`_HEADER`、`_TURBO`、`_TX` | 只設一塊 |
+| `OFDM_LINK_NATIVE_ACQ`、`_HEADER`、`_SYNC_LONG`、`_TURBO`、`_TX` | 只設一塊 |
 
 `auto`：模組 import 失敗就退回 Python，警告一次。`native`：import 失敗就報錯。Turbo 的 `python` 是原本的 double kernel
 （沒有 Python 版的 max-log decoder）。`--native-backend` 會在任何子 process 啟動前設好 `OFDM_LINK_NATIVE`。等價性由

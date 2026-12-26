@@ -29,9 +29,11 @@ from .header_v6 import BURST_ID_MODULUS, V6Header
 from .label_order import mapper_to_nr, nr_to_mapper
 from .mcs_table import V6_WIRE_VERSION, McsTableEntry, McsTableError, mcs_entry, v6_entries
 from .opening import KnownCells, OpeningReception, opening_for
+from .opening_long import LONG_OPENING, receive_long_sig
 from .payload_layout import ACTIVE_CARRIERS, FFT_SIZE, PILOT_CARRIERS, PayloadLayout
 from .payload_ofdm import demodulate, modulate
 from .scrambler import descramble_llrs, scramble_bits
+from .sync_long import LongCandidate
 from .sync_v5 import V5Acquisition, correct_v5_cfo
 
 _NO_SYMBOLS = np.zeros(0, dtype=np.complex64)
@@ -60,7 +62,7 @@ class V6Diagnostics:
     everything that is not the expected signal on the header, pilots and midambles.
     """
 
-    acquisition: V5Acquisition
+    acquisition: V5Acquisition | LongCandidate
     header_noise_variance: float
     ltf_noise_variance: float
     sinr_data_db: float
@@ -116,9 +118,9 @@ def _codec(max_iterations: int) -> BlockCodec:
     return BlockCodec(max_iterations=max_iterations)
 
 
-@lru_cache(maxsize=1)
-def _short_mcs() -> frozenset[int]:
-    return frozenset(e.index for e in v6_entries(include_hidden=True) if e.opening == "short")
+@lru_cache(maxsize=2)
+def _mcs_with(opening: str) -> frozenset[int]:
+    return frozenset(e.index for e in v6_entries(include_hidden=True) if e.opening == opening)
 
 
 def encode_burst_v6(
@@ -138,7 +140,10 @@ def encode_burst_v6(
         block_bytes=len(blocks[0]) if blocks else 0,
         scrambler_seed=scrambler_seed,
         burst_id=burst_id % BURST_ID_MODULUS,
-        midamble_interval=settings.v6.midamble_symbols,
+        midamble_interval=(
+            settings.v6.midamble_symbols_long if entry.opening == "long"
+            else settings.v6.midamble_symbols
+        ),
     )
     plan = plan_for_header(header)
     if plan.sample_count > MAX_BURST_SAMPLES:
@@ -153,14 +158,17 @@ def encode_burst_v6(
     return EncodedBurstV6(samples, header, plan)
 
 
-def read_v6_header(body: int) -> tuple[V6Header, BurstPlan]:
-    """The header of a short opening and the burst it announces, checked as a receiver must."""
+def read_v6_header(body: int, opening: str = "short") -> tuple[V6Header, BurstPlan]:
+    """The header of an opening and the burst it announces, checked as a receiver must.
+
+    An MCS that is not sent with the ``opening`` it came in means a false detection.
+    """
 
     try:
         header = V6Header.from_body(body)
-        if header.mcs_index not in _short_mcs():
+        if header.mcs_index not in _mcs_with(opening):
             raise V5HeaderDecodeError(
-                f"SIG mcs_index {header.mcs_index} is not a v6 entry with the short opening"
+                f"SIG mcs_index {header.mcs_index} is not a v6 entry with the {opening} opening"
             )
         if header.has_sig2:
             raise V5HeaderDecodeError("retransmissions (SIG2) are not supported yet")
@@ -172,15 +180,38 @@ def read_v6_header(body: int) -> tuple[V6Header, BurstPlan]:
     return header, plan
 
 
+def probe_long_burst(
+    values: NDArray[np.complex64], candidate: LongCandidate, settings: BurstConfig
+) -> int:
+    """Where the burst of a detected long preamble ends in ``values``, from its header.
+
+    :class:`BurstDecodeError` if there is no header, as for a short opening.
+    """
+
+    body = receive_long_sig(values, candidate, settings).body
+    return candidate.start + read_v6_header(body, "long")[1].sample_count
+
+
+def decode_long_burst(
+    values: NDArray[np.complex64], candidate: LongCandidate, config: BurstConfig | None = None
+) -> DecodedBlocksBurst:
+    """Decode the burst (MCS 20-23) of a detected long preamble."""
+
+    settings = _require_config(config)
+    opening = LONG_OPENING.receive(values, candidate, settings)
+    return decode_v6_payload(values, candidate, settings, opening)
+
+
 def decode_v6_payload(
     values: NDArray[np.complex64],
-    acquisition: V5Acquisition,
+    acquisition: V5Acquisition | LongCandidate,
     settings: BurstConfig,
     opening: OpeningReception,
 ) -> DecodedBlocksBurst:
     """Decode the burst whose opening is already received."""
 
-    header, plan = read_v6_header(opening.body)
+    header, plan = read_v6_header(opening.body, opening.kind)
+    acquisition = opening.acquisition or acquisition
     start = opening.payload_start
     end = start + plan.layout.sample_count
     if end > values.size:
