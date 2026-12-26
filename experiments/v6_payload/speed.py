@@ -60,6 +60,8 @@ def main() -> None:
         received = (samples + noise * np.sqrt(0.01 / 2)).astype(np.complex64)
         channel = InitialChannel(np.ones(52, complex), 0.01, 5, -192.0)
         calls = {"demodulate": lambda r=received, c=channel, p=layout: demodulate(r, c, p)}
+        calls["demodulate with symbols"] = lambda r=received, c=channel, p=layout: demodulate(
+            r, c, p, with_symbols=True)
         for backend in ("native", "python"):
             calls[f"modulate_{backend}"] = lambda b=bits, p=layout: modulate(b, p)
         for step, call in calls.items():

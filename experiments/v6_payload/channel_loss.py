@@ -204,8 +204,9 @@ def one_burst(condition: dict, rate: tuple, rng: np.random.Generator) -> dict:
         llrs = demap(shifted, response, variance[rows] * 10 ** (shift / 10), bits_per_symbol)
         reference.append(information(llrs, towards))
     got = information(result.llrs, towards)
-    segment = np.searchsorted(layout.midamble_positions, rows)
-    true_segment_noise = np.bincount(segment, variance[rows]) / np.bincount(segment)
+    # The true noise over the receiver's window: 8 data symbols on either side, cut at the ends.
+    window = np.ones(17)
+    windowed = np.convolve(variance[rows], window)[8:-8] / np.convolve(np.ones(rows.size), window)[8:-8]
     power = float(np.mean(np.abs(response) ** 2))
     return {
         "information": got,
@@ -214,7 +215,7 @@ def one_burst(condition: dict, rate: tuple, rng: np.random.Generator) -> dict:
         "speed": result.assumed_speed_kmh,
         "sinr_data_db": result.sinr_data_db,
         "true_snr_db": 10 * math.log10(power / float(np.mean(variance)) * 52 / 64),
-        "noise_ratio": (result.noise_variance / true_segment_noise).tolist(),
+        "noise_ratio": float(np.mean(result.noise_variance / windowed)),
     }
 
 
@@ -236,7 +237,7 @@ def run(case: str, out: Path, bursts: int) -> None:
         "loss_limit_reached": int(np.sum((losses <= SHIFTS[0]) | (losses >= SHIFTS[-1]))),
         "speeds_chosen": {str(v): speeds.count(v) for v in sorted(set(speeds), key=str)},
         "sinr_minus_true_snr_db": round(float(np.median([r["sinr_data_db"] - r["true_snr_db"] for r in rows])), 3),
-        "noise_ratio_mean": round(float(np.mean(np.concatenate([r["noise_ratio"] for r in rows]))), 3),
+        "noise_ratio_mean": round(float(np.mean([r["noise_ratio"] for r in rows])), 3),
         "seconds": round(time.perf_counter() - started, 1),
         "per_burst_loss_db": [round(float(v), 3) for v in losses],
     }
