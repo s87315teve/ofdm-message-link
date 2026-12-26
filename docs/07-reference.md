@@ -633,7 +633,7 @@ LA 演算法（預設演算法 `olla` 的參數、ladder）與怎麼寫自己的
 
 ## 7.10 效能開關與 native 模組
 
-**Native 模組。** `pip install -e .`（或 `python setup.py build_ext --inplace`）編譯四個 C++17 extension，
+**Native 模組。** `pip install -e .`（或 `python setup.py build_ext --inplace`）編譯五個 C++17 extension，
 每個只負責一件事，Python 函式的介面都沒變：
 
 | 模組 | 取代的 Python 實作 | 用在 |
@@ -642,9 +642,10 @@ LA 演算法（預設演算法 `olla` 的參數、ladder）與怎麼寫自己的
 | `_header_native` | v5 header probe：LTF pair 量測、channel smoothing、SIG 等化，交出 SIG LLR（`channel.py` 沒改，workers 照舊） | Receive owner |
 | `_turbo_native` | Turbo decoder：新的 float32 kernel（`decode`）；原本的 double kernel 保留為 `decode_reference` | Decode workers |
 | `_tx_native` | `rate_match`、`map_symbols`、`modulate_ofdm` | 發送端（仍在 engine 裡） |
+| `_ldpc_native` | 沒有 Python 版；`block_codec.py` 的 LDPC（OCUDU，見 [`third_party/`](../third_party/README.md)） | 還沒接進收發端 |
 
 全部計算時都會放開 GIL。編譯只用 `-O3 -std=c++17 -ffp-contract=off`，沒有 `-march` 或任何 ISA 旗標，同一份原始碼在
-aarch64（Jetson）也能編。
+aarch64（Jetson）也能編。例外是 `_ldpc_native`：x86-64 上用 `-mavx2` 編，沒有 AVX2 的 CPU 不能用它；第一次用到才載入，其他模組不受影響。
 
 **Backend 開關。** 每一塊都可以選 native 或 Python 參考實作，用環境變數（engine 與 decode workers 會繼承）：
 

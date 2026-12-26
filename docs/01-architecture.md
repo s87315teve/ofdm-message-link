@@ -224,6 +224,8 @@ PHY library，在 `src/ofdm_link/`：
 | `phy/scrambler.py` | 802.11 scrambler |
 | `phy/rate_match.py` / `phy/psdu_codec.py` | TS 36.212 rate matching；PSDU 的 FCS、Turbo encode／decode |
 | `phy/ampdu.py` | A-MPDU 的 delimiter、打包與拆解 |
+| `phy/block_codec.py` / `phy/ldpc_native.cpp` | 新空中格式的碼塊：5G NR 的 CRC、LDPC、rate matching、bit 交錯與軟資訊合併（TS 38.212）。還沒接進收發端 |
+| `phy/label_order.py` | 一個 symbol 裡的 bit 順序：NR（I0 Q0 I1 Q1…）與本專案 mapper（I 全部再 Q 全部）互換 |
 | `phy/burst.py` / `phy/burst_v5.py` | 把上面全部組成一個 burst，以及反過來解一個 burst（舊格式／v5） |
 | `phy/streaming.py` | 從連續的 sample stream 裡找出一個個 burst |
 | `phy/mcs_table.py` | MCS 的定義：舊格式 0–7、v5 8–17 |
