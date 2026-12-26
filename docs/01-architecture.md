@@ -221,7 +221,7 @@ PHY library，在 `src/ofdm_link/`：
 | `phy/fec.py` / `phy/turbo.py` / `phy/turbo_native.cpp` | Convolutional code 與 Turbo code；C++ 寫的 decoder |
 | `phy/acq_native.cpp` / `phy/header_native.cpp` / `phy/tx_native.cpp` / `phy/native_backend.py` | Acquisition、SIG probe 與 TX encode 的 C++ 版；`native_backend.py` 決定用 C++ 或 Python 參考實作（[7.10 節](07-reference.md#710-效能開關與-native-模組)） |
 | `phy/ofdm.py` | Subcarrier 配置、IFFT／FFT、cyclic prefix、pilot |
-| `phy/payload_layout.py` / `phy/payload_ofdm.py` / `phy/payload_channel.py` | 新空中格式的資料段（128 點、中間訓練符號）：符號排列與已知值；bits ⇄ sample 與 soft bits；沿 burst 追蹤 channel。不知道用哪種 FEC，還沒接進收發端 |
+| `phy/payload_layout.py` / `phy/payload_ofdm.py` / `phy/payload_channel.py` | 新空中格式的資料段（128 點、中間訓練符號）：符號排列與已知值；bits ⇄ sample 與 soft bits；沿 burst 追蹤 channel。不知道用哪種 FEC |
 | `phy/sync.py` | 舊格式 preamble 的產生與偵測、CFO 估計；兩種 acquisition 共用的掃描（`acquire_all`） |
 | `phy/sync_v5.py` | v5 的 STF／LTF、acquisition、LTF 的 channel 與 SNR 量測 |
 | `phy/channel.py` | Channel estimation 與 equalization |
@@ -230,7 +230,7 @@ PHY library，在 `src/ofdm_link/`：
 | `phy/scrambler.py` | 802.11 scrambler |
 | `phy/rate_match.py` / `phy/psdu_codec.py` | TS 36.212 rate matching；PSDU 的 FCS、Turbo encode／decode |
 | `phy/ampdu.py` | A-MPDU 的 delimiter、打包與拆解 |
-| `phy/block_codec.py` / `phy/ldpc_native.cpp` | 新空中格式的碼塊：5G NR 的 CRC、LDPC、rate matching、bit 交錯與軟資訊合併（TS 38.212）。還沒接進收發端 |
+| `phy/block_codec.py` / `phy/ldpc_native.cpp` | 新空中格式的碼塊：5G NR 的 CRC、LDPC、rate matching、bit 交錯與軟資訊合併（TS 38.212）。沒有 Python 版 |
 | `phy/label_order.py` | 一個 symbol 裡的 bit 順序：NR（I0 Q0 I1 Q1…）與本專案 mapper（I 全部再 Q 全部）互換 |
 | `phy/burst.py` / `phy/burst_v5.py` | 把上面全部組成一個 burst，以及反過來解一個 burst（舊格式／v5） |
 | `phy/streaming.py` | 從連續的 sample stream 裡找出一個個 burst |

@@ -647,8 +647,12 @@ LA 演算法（預設演算法 `olla` 的參數、ladder）與怎麼寫自己的
 | `_ldpc_native` | 沒有 Python 版；`block_codec.py` 的 LDPC（OCUDU，見 [`third_party/`](../third_party/README.md)） | 發送端與 decode workers，只有新格式的 burst |
 
 全部計算時都會放開 GIL。編譯只用 `-O3 -std=c++17 -ffp-contract=off`，沒有 `-march` 或任何 ISA 旗標，同一份原始碼在
-aarch64（Jetson）也能編。例外是 `_ldpc_native`：x86-64 上用 `-mavx2` 編，沒有 AVX2 的 CPU 不能用它；第一次用到才載入，其他模組不受影響；
-aarch64 的 NEON 版還沒編過也沒測過。
+aarch64（Jetson）也能編。例外是 `_ldpc_native`：x86-64 上用 `-mavx2` 編，沒有 AVX2 的 CPU 不能用它；其他模組不受影響。
+aarch64 用 NEON 版，在 DGX Spark 上編過、測過（2026-12-26）：量過的 MCS 20、24、39 的 1 % 門檻和 PC 相同；剛過門檻時單核解碼時間是 PC 的 1.6–1.7 倍。
+
+**`_ldpc_native` 沒編好時**：`phy.v6.enabled_tx` 開著，三支 app 啟動就停，印出原因與重編指令（`_tx_native` 是沒有
+`modulate_payload` 的舊檔時也是）；沒開時 `rx_app`、`node_app` 只警告，舊格式照收，新格式的 burst 像壞掉的一樣丟掉。載入成功時
+stderr 有一行 `[new-format] LDPC module loaded from <路徑>`，`--events` 的 `start` 行有 `ldpc_module`。
 
 **Backend 開關。** 每一塊都可以選 native 或 Python 參考實作，用環境變數（engine 與 decode workers 會繼承）：
 
@@ -882,7 +886,7 @@ listener callback（見 `node_engine.ProcessNodeWorker`），或在自己的程�
 
 | `k` | 什麼時候 | 欄位 |
 |---|---|---|
-| `start` | 開檔時 | `version`、`sample_rate`、`burst_fields`、`package_version`、`argv`、`peer_id`、`transport`、`serial`、`tx_freq_hz`、`rx_freq_hz`、`tx_gain_db`、`rx_gain_db`、`tx_lo_offset_hz`、`tx_bandwidth_hz`、`mcs_index`、`link_adaptation`、`lock_timeout_s`、`clipping_level`；v2.1.1 起加 `snr_fft_advance_samples`（`snr_db` 用的 FFT window 提早量，0 = v2.1.0 的估計；v2.1.0 的檔案沒有這個欄位，當時一律是 0）與 `tx_settle_guard_s`（B210 每個 burst 前的零值保護段，秒；預設 0.00025，其他 transport 是 `null`。v2.1.0 的檔案沒有這個欄位，當時一律 250 µs）；v2.3.0 之後加 `fft_backoff_samples`（decoder 的 FFT window 提早量，`nv_dec` 用的就是它，預設 3）；v2.4.0 之後加 `tx_lead_s`（B210 每個 burst 的 `tx_time` 排在裝置時間之後多少，秒；預設 0.05，`--tx-lead-ms`；其他 transport 是 `null`。沒有這個欄位的檔一律是 0.05。加入時沒有升版本號，`package_version` 仍是 2.4.0，要看 `start` 行有沒有這個 key）；`tx_keyed_runs`（`--tx-keyed-runs`，`true`／`false`，其他 transport 是 `null`；沒有這個 key 的檔一律是 `false`） |
+| `start` | 開檔時 | `version`、`sample_rate`、`burst_fields`、`package_version`、`argv`、`peer_id`、`transport`、`serial`、`tx_freq_hz`、`rx_freq_hz`、`tx_gain_db`、`rx_gain_db`、`tx_lo_offset_hz`、`tx_bandwidth_hz`、`mcs_index`、`link_adaptation`、`lock_timeout_s`、`clipping_level`；v2.1.1 起加 `snr_fft_advance_samples`（`snr_db` 用的 FFT window 提早量，0 = v2.1.0 的估計；v2.1.0 的檔案沒有這個欄位，當時一律是 0）與 `tx_settle_guard_s`（B210 每個 burst 前的零值保護段，秒；預設 0.00025，其他 transport 是 `null`。v2.1.0 的檔案沒有這個欄位，當時一律 250 µs）；v2.3.0 之後加 `fft_backoff_samples`（decoder 的 FFT window 提早量，`nv_dec` 用的就是它，預設 3）；v2.4.0 之後加 `tx_lead_s`（B210 每個 burst 的 `tx_time` 排在裝置時間之後多少，秒；預設 0.05，`--tx-lead-ms`；其他 transport 是 `null`。沒有這個欄位的檔一律是 0.05。加入時沒有升版本號，`package_version` 仍是 2.4.0，要看 `start` 行有沒有這個 key）；`tx_keyed_runs`（`--tx-keyed-runs`，`true`／`false`，其他 transport 是 `null`；沒有這個 key 的檔一律是 `false`）；v3.0.0 之後加 `ldpc_module`（新格式的 LDPC 模組從哪個檔載入，載入不了是 `null`） |
 | `burst` | 每個 preamble 一行（下表） | |
 | `lock` | 失鎖與重新鎖定 | `state`（`acquired`／`lost`）、`off`、`stream_t`（= `off / sample_rate`）、`dev_t`（v2.1.1 起：轉換時的裝置時間，沒有 `rx_time` 的 transport 是 `null`；v2.1.0 的檔案沒有這個欄位） |
 | `rx_time` | UHD 的 `rx_time` tag（開始時一個，每次 overflow 或 retune 一個） | `off`、`dev_t`：這個 sample 的裝置時間 |
@@ -988,6 +992,8 @@ CPU 時間，各 5 次的中位數，兩輪）**：關閉時 0.412 與 0.398 s�
 [`new_format_tx.yaml`](../configs/profiles/new_format_tx.yaml)）；關著時送出的東西和以前完全一樣。
 **用哪個格式只看 MCS 編號**：8–17 是 v5，24–46 是新格式，`set_mcs 12` 與 `set_mcs 33` 可以當場切換，RX 不必知道。
 自動選速率由門檻表決定：表裡有哪些編號就用哪些，所以預設的表（只有 8–17）不會送新格式。
+`olla` 對新格式看 preamble SNR 與 `sinr_db` 中位數較小的那個；截波的比例只記錄與回報，不擋升級，因為截波的失真已經在 `sinr_db`
+裡。要用新格式時，表裡**只列新的編號**：混用時兩種格式看的 SNR 不同，模擬中會在新舊之間來回跳。
 
 `phy.v6`：
 
