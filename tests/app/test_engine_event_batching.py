@@ -282,6 +282,36 @@ def test_the_receive_worker_flushes_an_iteration_that_ends_in_continue():
     assert channel.events()[-1][1] == "ValueError: decoder broke"
 
 
+def test_the_receive_worker_says_what_happened_to_the_long_range_detector():
+    class Receiver:
+        news = ["the long-range detector was restarted: ValueError: broke"]
+
+        def feed(self, samples, **_kwargs):
+            return ()
+
+        def drain_observations(self):
+            return ()
+
+        def take_long_rx_error(self):
+            return self.news.pop() if self.news else None
+
+    channel = _Channel()
+    sink = _sink(channel)
+    source = _OneChunk()
+    source._chunks *= 3
+    worker = ReceiveWorker(Receiver(), sink, sink, min_feed_samples=0)
+    worker.start()
+    worker.attach(source)
+    try:
+        deadline = time.monotonic() + 5.0
+        while source._chunks and time.monotonic() < deadline:
+            time.sleep(0.005)
+    finally:
+        worker.stop()
+    failed = [value for kind, value in channel.events() if kind == "failed"]
+    assert failed == ["the long-range detector was restarted: ValueError: broke"]
+
+
 # ------------------------------------------------ through the processes
 
 

@@ -373,6 +373,38 @@ def test_a_retransmission_teaches_the_controller_nothing(v6) -> None:
     node.receiver.close()
 
 
+@pytest.mark.parametrize("workers", [1, 2])
+def test_loss_of_both_classes_is_the_same_in_stats_reports_and_events(v6, workers) -> None:
+    """Long bursts, which are late, among short ones; four of them are not sent."""
+
+    rates = (20, 20, 24, 24, 23, 23, 33, 33) * 4
+    unsent = (9, 14, 20, 26)
+    transmitter = MessageTransmitter(v6)
+    parts = [np.zeros(500)]
+    for number, mcs in enumerate(rates):
+        samples = transmitter.encode_datagrams(
+            _pieces(transmitter, bytes([number]) * 100), entry=mcs_entry(mcs),
+            reliable={0} if number % 3 else ()).samples
+        parts += [np.zeros(20 + samples.size) if number in unsent else samples, np.zeros(20)]
+    stream = (0.1 * np.concatenate((*parts, np.zeros(30_000)))).astype(np.complex64)
+    receiver = MessageReceiver(v6, max_sequence_gap=1024, decode_workers=workers)
+    recorder = BurstEventRecorder(v6.sample_rate)
+    receiver.enable_burst_events(recorder)
+    reports = []
+    for start in range(0, stream.size, 8192):
+        receiver.feed(stream[start : start + 8192])
+        reports += receiver.drain_burst_reports()
+        assert sum(r.subframes_lost for r in reports) == receiver.stats.missing_bursts
+    receiver.flush(60.0)
+    receiver.close()
+    reports += receiver.drain_burst_reports()
+    events = recorder.drain()[0]
+    assert len(reports) == len(events) == len(rates) - len(unsent)
+    assert receiver.stats.missing_bursts == receiver.stats.sequence_gaps == len(unsent)
+    assert sum(report.subframes_lost for report in reports) == len(unsent)
+    assert sum(event.lost for event in events) == len(unsent)
+
+
 def test_runs_of_sequences() -> None:
     assert sequence_runs([]) == []
     assert sequence_runs([5, 6, 9, 10, 11]) == [[5, 2], [9, 3]]

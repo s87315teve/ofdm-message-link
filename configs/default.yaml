@@ -74,14 +74,15 @@ phy:
     # Samples every v5 FFT window (LTF, SIG, payload) starts inside its
     # cyclic prefix: tolerance for late timing and clock drift (0-8).
     fft_backoff_samples: 3
-  # The new air format (MCS 24-46: LDPC in independent blocks, 128-point OFDM).
+  # The new air format (MCS 20-46: LDPC in independent blocks, 128-point OFDM).
   # It is always received; the MCS of a burst says which format it is in.
   v6:
     # Allow sending it.  Both ends must run a version that knows it first.
     # While false every index above 17 is refused and nothing else changes.
     enabled_tx: false
     # Listen for the long-range opening (MCS 20-23) too: a detector on a thread of
-    # its own, about 0.1 of a core.
+    # its own, about 0.1 of a core.  Where this is false the peer must have
+    # la.control.mode: normal, or this node does not hear its control bursts.
     long_rx: true
     # Data symbols between two midambles (0: none, 32, 64 or 128); _long: MCS 20-23.
     midamble_symbols: 64

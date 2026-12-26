@@ -75,3 +75,21 @@ def test_a_node_that_sends_the_new_format_takes_its_control_rates_from_la() -> N
     assert not any("control-mcs-index" in line for line in _spec()[1])
     old, _ = _spec("--control-mcs-index", "9", overlays=())
     assert old.control_mcs_index == 9 and not old.v6_tx
+
+
+def test_the_control_settings_reach_the_node(tmp_path) -> None:
+    path = tmp_path / "far.yaml"
+    path.write_text("la: {robust_mcs_long: 22, control: {mode: long, enter_snr_db: 1,"
+                    " exit_snr_db: 4.5, silent_s: 0.8, exit_hold_s: 2}}\n")
+    spec, _ = _spec(overlays=(NEW_FORMAT, str(path)))
+    assert spec.robust_mcs_long == 22
+    assert spec.control_mode == ControlModeSettings("long", 1.0, 4.5, 0.8, 2.0)
+
+
+def test_a_sender_that_does_not_listen_for_the_long_opening_is_warned(tmp_path) -> None:
+    path = tmp_path / "deaf.yaml"
+    path.write_text("phy: {v6: {long_rx: false}}\n")
+    for overlays, warned in (((NEW_FORMAT, str(path)), True), ((NEW_FORMAT,), False),
+                             ((str(path),), False)):
+        warnings = _spec(overlays=overlays)[1]
+        assert any("la.control.mode: normal" in line for line in warnings) is warned

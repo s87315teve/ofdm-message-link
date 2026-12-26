@@ -17,6 +17,10 @@ there is no I/O, clock or thread.
              MCS 20-23
 ===========  ============================================================================
 
+"Report" above is :data:`WINDOW_S` of what the peer reported: shorter ones are put
+together, their SNR weighted by the preambles heard, so the outcome does not depend on how
+often the peer reports.
+
 A node starts in ``long`` with reason ``start``, and the reason of ``normal`` is
 ``good``.  While ``long`` waits out ``exit_hold_s`` it keeps the reason it had.  A report
 that heard nothing has no SNR: it counts towards ``unheard`` only, and a single one does
@@ -37,6 +41,9 @@ Mode = Literal["normal", "long"]
 REPORTS_TO_ENTER = 2
 SENT_TO_ENTER = 3
 REPORTS_TO_EXIT = 5
+# Reports are judged once they cover this long, a little less than the 0.1 s between two
+# reports of a peer that has nothing but statistics to send.
+WINDOW_S = 0.095
 # Sent bursts are kept this long, to be matched with the window of a late report.
 _SENT_HISTORY_S = 3.0
 
@@ -64,6 +71,17 @@ class ControlDecision:
     reason: str
 
 
+@dataclass(slots=True)
+class _Window:
+    """The reports since the last judgement, put together."""
+
+    begin_s: float
+    preambles: int = 0
+    unheard_sent: int = 0  # sent while a report heard nothing
+    snr_db_sum: float = 0.0
+    snr_weight: int = 0
+
+
 class ControlModeSelector:
     """Feed it what happens, in time order; ask :meth:`decide` before each control packet."""
 
@@ -75,6 +93,8 @@ class ControlModeSelector:
         self._last_heard_s: float | None = None
         self._session: int | None = None
         self._sent: deque[float] = deque()
+        self._window: _Window | None = None
+        self._judged_s: float | None = None  # end of the last window
         self._peer_snr_db: float | None = None
         self._weak_reports = 0
         self._unheard_reports = 0
@@ -104,19 +124,37 @@ class ControlModeSelector:
             # The peer restarted: its counts start again, and so does the evidence.
             self._session = report.session_id
             self._weak_reports = self._unheard_reports = self._unheard_sent = 0
+            self._window = self._judged_s = None
             self._restart_hold()
+        end = now_s - report.age_s
+        begin = end - report.window_s
+        window = self._window
+        if window is None:
+            since = begin if self._judged_s is None else min(begin, self._judged_s)
+            window = self._window = _Window(since)
+        window.preambles += report.preambles
         if report.preambles == 0:
-            end = now_s - report.age_s
-            begin = end - report.window_s
+            window.unheard_sent += sum(begin <= sent < end for sent in self._sent)
+        if report.snr_mean_db is not None:
+            weight = max(report.preambles, 1)
+            window.snr_db_sum += weight * report.snr_mean_db
+            window.snr_weight += weight
+        if end - window.begin_s >= WINDOW_S:
+            self._window, self._judged_s = None, end
+            self._judge(now_s, window)
+
+    def _judge(self, now_s: float, window: _Window) -> None:
+        if window.preambles == 0:
             self._unheard_reports += 1
-            self._unheard_sent += sum(begin <= sent < end for sent in self._sent)
+            self._unheard_sent += window.unheard_sent
             if self._unheard():
                 self._restart_hold()
         else:
             self._unheard_reports = self._unheard_sent = 0
-        snr_db = self._peer_snr_db = report.snr_mean_db
-        if snr_db is None:
+        if window.snr_weight == 0:
+            self._peer_snr_db = None
             return
+        snr_db = self._peer_snr_db = window.snr_db_sum / window.snr_weight
         self._weak_reports = (
             self._weak_reports + 1 if snr_db < self._settings.enter_snr_db else 0
         )

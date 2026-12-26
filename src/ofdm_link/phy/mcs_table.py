@@ -449,8 +449,7 @@ def describe_mcs_entry(entry: McsTableEntry) -> str:
     modulation = {MCS.QPSK: "QPSK", MCS.QAM16: "16QAM", MCS.QAM64: "64QAM"}[
         entry.modulation
     ]
-    # The operator should see at once why 20-23 cannot be selected.
-    note = " [long-range opening, not supported yet]" if entry.opening == "long" else ""
+    note = " [long-range opening]" if entry.opening == "long" else ""
     return (
         f"MCS {entry.index} — {modulation}, {scheme} r{entry.code_rate} "
         f"({entry.spectral_efficiency:.2f} b/sym){note}"

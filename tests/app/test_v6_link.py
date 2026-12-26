@@ -208,19 +208,90 @@ def test_a_burst_that_comes_late_is_not_counted_as_lost(v6, monkeypatch) -> None
     receiver.enable_burst_events(recorder)
     first = receiver.feed(stream)
     assert [m.mcs_index for m in first] == [12, 33, 12]
-    assert receiver.stats.missing_bursts == 3
+    # What follows a gap waits: the skipped ones may still come.
+    assert receiver.stats.missing_bursts == 0
+    assert [report.mcs_index for report in receiver.drain_burst_reports()] == [12]
     before, _ = recorder.drain()
+    assert [event.mcs for event in before] == [12]
     release.set()
     late = receiver.flush(60.0)
     receiver.close()
     assert [m.message.payload for m in late] == [sent[1], sent[2], sent[4]]
     stats = receiver.stats
-    assert (stats.missing_bursts, stats.sequence_resyncs) == (0, 0)
-    assert min(report.subframes_lost for report in receiver.drain_burst_reports()) == 0
-    # The last header of the peer stays the newest one, and the clocks are the feed's.
+    assert (stats.missing_bursts, stats.sequence_gaps, stats.sequence_resyncs) == (0, 0, 0)
+    reports = receiver.drain_burst_reports()
+    assert sorted(report.mcs_index for report in reports) == [12, 20, 20, 20, 33]
+    assert sum(report.subframes_lost for report in reports) == 0
+    # The last header of the peer is the newest one, and the clocks are the feed's.
     after, locks = recorder.drain()
-    assert recorder._last_peer_off == before[-1].off > after[-1].off and locks == []
+    assert [event.mcs for event in after] == [20, 20, 33, 20, 12]
+    assert sum(event.lost for event in after) == 0
+    assert recorder._last_peer_off == after[-1].off and locks == []
     assert {event.mono for event in after} == {before[0].mono}
+
+
+def test_a_flush_completes_the_reports_even_if_the_detector_is_stuck(v6, monkeypatch) -> None:
+    from ofdm_link.phy import sync_long
+
+    release = threading.Event()
+    monkeypatch.setattr(sync_long, "scan", lambda *_: release.wait(60.0) and [])
+    sender = MessageTransmitter(v6, mcs_entry=mcs_entry(24))
+    bursts = [sender.encode_message(bytes([n]) * 60)[0].samples for n in range(3)]
+    receiver = MessageReceiver(v6, max_sequence_gap=1024)
+    receiver.feed(_with_tail(0.1 * np.concatenate((bursts[0], np.zeros(300), bursts[2]))))
+    assert [report.subframes_lost for report in receiver.drain_burst_reports()] == [0]
+    receiver.flush(0.05)
+    assert [report.subframes_lost for report in receiver.drain_burst_reports()] == [1]
+    assert receiver.stats.missing_bursts == 1
+    release.set()
+    receiver.close()
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+@pytest.mark.parametrize("chunk", [1024, 8192, 20_000])
+def test_loss_is_the_same_in_the_stats_the_reports_and_the_events(v6, workers, chunk) -> None:
+    """Long bursts right before short ones, three of them (two long, one short) not sent."""
+
+    rates = (20, 20, 24, 24, 23, 23, 33, 33) * 4
+    unsent = (9, 20, 26)
+    sender = MessageTransmitter(v6)
+    parts = [np.zeros(500)]
+    for number, mcs in enumerate(rates):
+        sender.select_mcs_entry(mcs_entry(mcs))
+        samples = sender.encode_message(bytes([number]) * 100)[0].samples
+        parts += [np.zeros(20 + samples.size) if number in unsent else samples, np.zeros(20)]
+    stream = _with_tail(0.1 * np.concatenate(parts))
+    receiver = MessageReceiver(v6, max_sequence_gap=1024, decode_workers=workers)
+    recorder = BurstEventRecorder(v6.sample_rate)
+    receiver.enable_burst_events(recorder)
+    received, reports, events = 0, [], []
+    for start in range(0, stream.size, chunk):
+        received += len(receiver.feed(stream[start : start + chunk]))
+        reports += receiver.drain_burst_reports()
+        events += recorder.drain()[0]
+        assert sum(r.subframes_lost for r in reports) == receiver.stats.missing_bursts
+    received += len(receiver.flush(60.0))
+    receiver.close()
+    reports += receiver.drain_burst_reports()
+    events += recorder.drain()[0]
+    assert received == len(reports) == len(events) == len(rates) - len(unsent)
+    assert receiver.stats.missing_bursts == receiver.stats.sequence_gaps == len(unsent)
+    assert sum(report.subframes_lost for report in reports) == len(unsent)
+    assert sum(event.lost for event in events) == len(unsent)
+    # Counted at the burst that opened the gap: for 20 that may be 22, which overtakes 21.
+    after_gap = {event.seq for event in events if event.lost}
+    assert after_gap in ({10, 21, 27}, {10, 22, 27})
+
+
+def test_reports_do_not_wait_for_long_range_bursts_of_a_peer_without_the_new_format(v6) -> None:
+    sender = MessageTransmitter(v6, mcs_entry=mcs_entry(12))
+    bursts = [sender.encode_message(bytes([n]) * 60)[0].samples for n in range(3)]
+    receiver = MessageReceiver(v6, max_sequence_gap=1024)
+    gap = np.zeros(300)
+    receiver.feed((0.1 * np.concatenate((gap, bursts[0], gap, bursts[2], gap))).astype(
+        np.complex64))
+    assert [report.subframes_lost for report in receiver.drain_burst_reports()] == [0, 1]
+    receiver.close()
 
 
 def test_a_long_header_that_fails_is_an_event_of_its_own(v6) -> None:

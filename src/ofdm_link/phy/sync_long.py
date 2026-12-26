@@ -346,10 +346,13 @@ class LongSyncWorker:
             self._changed.notify_all()
 
     def take(self) -> tuple[list[LongCandidate], int]:
-        """The candidates decided since the last call, by start, and :attr:`LongSync.settled`."""
+        """The candidates decided since the last call, by start, and :attr:`LongSync.settled`.
+
+        Once the scan failed, and what it had found is taken, this raises its error.
+        """
 
         with self._changed:
-            if self._error is not None:
+            if self._error is not None and not self._found:
                 raise self._error
             found, self._found = self._found, []
             return sorted(found, key=lambda item: item.start), self._settled
