@@ -74,6 +74,16 @@ phy:
     # Samples every v5 FFT window (LTF, SIG, payload) starts inside its
     # cyclic prefix: tolerance for late timing and clock drift (0-8).
     fft_backoff_samples: 3
+  # The new air format (MCS 24-46: LDPC in independent blocks, 128-point OFDM).
+  # It is always received; the MCS of a burst says which format it is in.
+  v6:
+    # Allow sending it.  Both ends must run a version that knows it first.
+    # While false every index above 17 is refused and nothing else changes.
+    enabled_tx: false
+    # Data symbols between two midambles (0: none, 32, 64 or 128).
+    midamble_symbols: 64
+    fec:
+      max_iterations: 20
 
 mac:
   duplex: tdd

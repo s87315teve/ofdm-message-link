@@ -6,8 +6,8 @@ not need a matching startup MCS.  Keeping resolution in one place still makes
 the two commands in the README a matched pair for the parameters that really
 are shared.
 
-The transmitter sends only wire v5, so its ``--mcs-index`` takes the v5
-indices 8-17; the receiver's is a display hint and accepts the whole table.
+The transmitter's ``--mcs-index`` takes the v5 indices 8-17 and, with
+``phy.v6.enabled_tx``, the v6 ones from 24; the receiver's is a display hint and accepts the whole table.
 """
 
 from __future__ import annotations
@@ -24,6 +24,8 @@ from ofdm_link.phy.mcs_table import (
     McsTableEntry,
     mcs_entry,
     v5_entries,
+    v6_entries,
+    why_not_sendable,
 )
 from ofdm_link.radio.uhd import RF_ENABLE_ACKNOWLEDGEMENT, B210Settings
 
@@ -133,7 +135,12 @@ def add_common_arguments(
             )
         ),
     )
-    entries = ALL_MCS_ENTRIES if receiver_display_only else v5_entries(include_hidden=True)
+    entries = (
+        ALL_MCS_ENTRIES
+        if receiver_display_only
+        else (*v5_entries(include_hidden=True), *v6_entries(include_hidden=True))
+    )
+    parser.set_defaults(mcs_index_is_hint=receiver_display_only)
     link.add_argument(
         "--mcs-index",
         type=int,
@@ -614,6 +621,10 @@ def resolve(args: argparse.Namespace) -> ResolvedOptions:
     mcs = selected_entry.modulation if selected_entry is not None else (
         MCS[args.mcs.upper()] if args.mcs else None
     )
+    if selected_entry is not None and not getattr(args, "mcs_index_is_hint", False):
+        reason = why_not_sendable(selected_entry, v6_tx=config.phy.v6.enabled_tx)
+        if reason is not None:
+            raise SystemExit(f"--mcs-index: {reason}")
     try:
         profile = build_phy_profile(
             config,

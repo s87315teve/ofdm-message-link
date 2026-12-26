@@ -38,7 +38,8 @@ from ofdm_link.phy.mcs_table import (
     McsTableEntry,
     describe_mcs_entry,
     mcs_entry,
-    v5_entries,
+    tx_entries,
+    why_not_sendable,
 )
 from ofdm_link.runtime.airtime import v5_burst_samples_with_guards
 
@@ -94,25 +95,27 @@ _MODULATION_LABEL = {"QPSK": "QPSK", "QAM16": "16QAM", "QAM64": "64QAM"}
 def mcs_menu_label(entry: McsTableEntry, sample_rate: float) -> str:
     """Menu text naming the format the way an operator compares them.
 
-    "QPSK 2/3" plus the PHY rate (48 data carriers x bits per symbol x code
-    rate per 80-sample OFDM symbol) says more at a glance than the scheme
-    name, which is the same LTE Turbo code for every v5 entry.
+    "QPSK 2/3" plus the PHY rate (data carriers x bits per symbol x code rate
+    per OFDM symbol) says more at a glance than the scheme name, which is the
+    same for every entry of one family.
     """
 
-    rate_mbps = 48 * entry.bits_per_symbol * float(entry.rate) * sample_rate / 80 / 1e6
+    rate_mbps = entry.spectral_efficiency * entry.data_symbols_per_sample * sample_rate / 1e6
     modulation = _MODULATION_LABEL[entry.modulation.name]
     hidden = "" if entry.tx_visible else "  [experiment]"
     return f"MCS {entry.index} — {modulation} {entry.code_rate}, {rate_mbps:.1f} Mbit/s PHY{hidden}"
 
 
-def tx_menu_entries(current: McsTableEntry) -> tuple[McsTableEntry, ...]:
-    """Transmit-visible v5 entries, plus ``current`` if it is a hidden one.
+def tx_menu_entries(
+    current: McsTableEntry, *, v6_tx: bool = False
+) -> tuple[McsTableEntry, ...]:
+    """The entries the configuration may send, plus ``current`` if it is a hidden one.
 
     A hidden entry chosen on the command line for an experiment must still
     show as selected rather than silently snapping to another format.
     """
 
-    entries = v5_entries()
+    entries = tx_entries(v6_tx=v6_tx)
     if current not in entries:
         entries = tuple(sorted((*entries, current), key=lambda entry: entry.index))
     return entries
@@ -837,9 +840,9 @@ class TransmitWorker:
         if peek is None:
             return None
         entry = self._policy_call("peek_next_entry", None, peek)
-        # Only a v5 entry: anything else would make plan_burst raise in _fill
-        # on every pass instead of waiting at the active entry as before.
-        if isinstance(entry, McsTableEntry) and entry.family == "v5":
+        # Only an entry that can be planned: anything else would make plan_burst
+        # raise in _fill on every pass instead of waiting at the active entry.
+        if isinstance(entry, McsTableEntry) and why_not_sendable(entry, v6_tx=True) is None:
             return entry
         return None
 
@@ -1274,7 +1277,9 @@ class TransmitWindow(QtWidgets.QWidget):
             cards.addWidget(card)
         mcs_card = widgets.Card("MCS for next message")
         self._mcs_combo = QtWidgets.QComboBox()
-        for entry in tx_menu_entries(self._resolved.mcs_entry):
+        for entry in tx_menu_entries(
+            self._resolved.mcs_entry, v6_tx=self._resolved.profile.v6_tx
+        ):
             self._mcs_combo.addItem(mcs_menu_label(entry, self._sample_rate), entry.index)
         selected = self._mcs_combo.findData(self._resolved.mcs_entry.index)
         self._mcs_combo.setCurrentIndex(selected)

@@ -119,7 +119,7 @@ class NodeWindow(QtWidgets.QWidget):
                 self._control = ControlServer(
                     control_port,
                     control_handler(self._worker, self._monitor, log_mark=self._log_mark,
-                                    request_stop=self.close),
+                                    request_stop=self.close, v6_tx=spec.v6_tx),
                 )
             except OSError as error:
                 raise SystemExit(f"cannot open control port {control_port}: {error}") from error
@@ -241,7 +241,7 @@ class NodeWindow(QtWidgets.QWidget):
         self._fixed_button.toggled.connect(self._on_la_mode)
         self._mcs_combo = QtWidgets.QComboBox()
         initial = mcs_entry(self._spec.mcs_index)
-        for item in tx_menu_entries(initial):
+        for item in tx_menu_entries(initial, v6_tx=self._spec.v6_tx):
             self._mcs_combo.addItem(mcs_menu_label(item, self._sample_rate), item.index)
         self._mcs_combo.setCurrentIndex(self._mcs_combo.findData(initial.index))
         self._mcs_combo.setEnabled(False)

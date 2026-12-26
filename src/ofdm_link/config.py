@@ -114,6 +114,20 @@ class RxConfigSection:
 
 
 @dataclass(frozen=True)
+class V6ConfigSection:
+    """The new air format, MCS 20-46 (``phy.v6``).
+
+    It is always received.  ``enabled_tx`` allows sending it; both ends must run a
+    version that knows it first.  ``midamble_symbols`` is the data symbols between
+    two midambles (0, 32, 64 or 128).
+    """
+
+    enabled_tx: bool = False
+    midamble_symbols: int = 64
+    fec_max_iterations: int = 20
+
+
+@dataclass(frozen=True)
 class PhyConfig:
     sample_rate: int
     fft_len: int
@@ -124,6 +138,7 @@ class PhyConfig:
     sync: SyncConfigSection
     v5: V5TxConfigSection = V5TxConfigSection()
     rx: RxConfigSection = RxConfigSection()
+    v6: V6ConfigSection = V6ConfigSection()
 
     @property
     def subcarrier_spacing(self) -> float:
@@ -289,6 +304,17 @@ class DuplexConfig:
 
 
 @dataclass(frozen=True)
+class LaConfig:
+    """The optional ``la`` section, read by node_app.
+
+    ``robust_mcs`` is the rate that is expected to get through: a feedback report
+    goes in a burst of its own when the data bursts are much faster than it.
+    """
+
+    robust_mcs: int = 8
+
+
+@dataclass(frozen=True)
 class LinkConfig:
     schema_version: int
     node: NodeConfig
@@ -300,6 +326,7 @@ class LinkConfig:
     gui: GuiConfig
     acceleration: AccelerationConfig
     duplex: DuplexConfig | None = None
+    la: LaConfig = LaConfig()
 
     def to_dict(self) -> dict[str, Any]:
         """Return a serializable copy suitable for logs and diagnostics."""
@@ -340,7 +367,7 @@ def validate_config(raw: Mapping[str, Any]) -> LinkConfig:
             "acceleration",
         },
         "configuration",
-        optional={"duplex"},
+        optional={"duplex", "la"},
     )
 
     schema_version = _integer(root, "schema_version", "configuration")
@@ -372,7 +399,7 @@ def validate_config(raw: Mapping[str, Any]) -> LinkConfig:
         root,
         "phy",
         {"sample_rate", "fft_len", "cyclic_prefix_len", "mcs", "center_frequency", "fec"},
-        optional={"sync", "v5", "rx"},
+        optional={"sync", "v5", "rx", "v6"},
     )
     sync = _sync_section(phy_raw)
     v5_tx = _v5_tx_section(phy_raw)
@@ -452,6 +479,7 @@ def validate_config(raw: Mapping[str, Any]) -> LinkConfig:
         sync=sync,
         v5=v5_tx,
         rx=rx,
+        v6=_v6_section(phy_raw),
     )
     if phy.mcs == "qam64" and fec.scheme != "turbo_rm":
         raise ConfigError("phy.mcs qam64 is carried only by the turbo_rm scheme (wire v5)")
@@ -656,6 +684,7 @@ def validate_config(raw: Mapping[str, Any]) -> LinkConfig:
         gui=gui,
         acceleration=acceleration,
         duplex=duplex,
+        la=_la_section(root, phy),
     )
 
 
@@ -676,8 +705,9 @@ def _duplex_section(root: Mapping[str, Any], phy: PhyConfig) -> DuplexConfig:
     mode = _choice(raw, "mode", "duplex", {"fdd", "lbt"})
     control = (
         8 if "control_mcs_index" not in raw
-        else _bounded_int(raw, "control_mcs_index", "duplex", 8, 17)
+        else _integer(raw, "control_mcs_index", "duplex")
     )
+    _check_mcs(control, phy, "duplex.control_mcs_index")
     nodes_raw = raw.get("nodes")
     if not isinstance(nodes_raw, list) or len(nodes_raw) != 2:
         raise ConfigError("duplex.nodes must list exactly two nodes")
@@ -933,6 +963,61 @@ def _v5_tx_section(phy_raw: Mapping[str, Any]) -> V5TxConfigSection:
             _boolean(raw, "scrambler", "phy.v5") if "scrambler" in raw else defaults.scrambler
         ),
     )
+
+
+def _v6_section(phy_raw: Mapping[str, Any]) -> V6ConfigSection:
+    """Validate the optional ``phy.v6`` block; absent keys take the defaults."""
+
+    defaults = V6ConfigSection()
+    if "v6" not in phy_raw:
+        return defaults
+    raw = _mapping(phy_raw.get("v6"), "phy.v6")
+    _only_keys(raw, set(), "phy.v6", optional={"enabled_tx", "midamble_symbols", "fec"})
+    fec = _mapping(raw.get("fec", {}), "phy.v6.fec")
+    _only_keys(fec, set(), "phy.v6.fec", optional={"max_iterations"})
+    interval = defaults.midamble_symbols
+    if "midamble_symbols" in raw:
+        interval = _integer(raw, "midamble_symbols", "phy.v6")
+        if interval not in {0, 32, 64, 128}:
+            raise ConfigError("phy.v6.midamble_symbols must be one of: 0, 32, 64, 128")
+    return V6ConfigSection(
+        enabled_tx=(
+            _boolean(raw, "enabled_tx", "phy.v6") if "enabled_tx" in raw else defaults.enabled_tx
+        ),
+        midamble_symbols=interval,
+        fec_max_iterations=(
+            _bounded_int(fec, "max_iterations", "phy.v6.fec", 1, 100)
+            if "max_iterations" in fec
+            else defaults.fec_max_iterations
+        ),
+    )
+
+
+def _la_section(root: Mapping[str, Any], phy: PhyConfig) -> LaConfig:
+    """Validate the optional ``la`` block; absent keys take the defaults."""
+
+    if "la" not in root:
+        return LaConfig()
+    raw = _mapping(root.get("la"), "la")
+    _only_keys(raw, set(), "la", optional={"robust_mcs"})
+    if "robust_mcs" not in raw:
+        return LaConfig()
+    robust = _integer(raw, "robust_mcs", "la")
+    _check_mcs(robust, phy, "la.robust_mcs")
+    return LaConfig(robust_mcs=robust)
+
+
+def _check_mcs(index: int, phy: PhyConfig, location: str) -> None:
+    """An MCS this configuration can send, or ConfigError."""
+
+    from ofdm_link.phy.mcs_table import McsTableError, mcs_entry, why_not_sendable
+
+    try:
+        reason = why_not_sendable(mcs_entry(index), v6_tx=phy.v6.enabled_tx)
+    except McsTableError as error:
+        reason = str(error)
+    if reason is not None:
+        raise ConfigError(f"{location}: {reason}")
 
 
 def _rx_section(phy_raw: Mapping[str, Any]) -> RxConfigSection:

@@ -13,6 +13,7 @@ from ofdm_link.phy import (
     Frame,
 )
 from ofdm_link.phy.burst_header import SUPPORTED_WIRE_VERSIONS
+from ofdm_link.phy.burst_plan import burst_plan
 from ofdm_link.phy.burst_v5 import v5_burst_sample_count
 from ofdm_link.phy.codec import coded_frame_bit_count_by_wire_version
 from ofdm_link.phy.mcs_table import McsTableEntry
@@ -95,6 +96,20 @@ def v5_burst_samples_with_guards(
     if type(guard_post) is not int or guard_post < 0:
         raise AirtimeError("guard_post must be a non-negative integer")
     return guard_pre + v5_burst_sample_count(entry, body_bytes) + guard_post
+
+
+def v6_burst_samples_with_guards(
+    entry: McsTableEntry,
+    block_bytes: int,
+    block_count: int,
+    midamble_interval: int,
+    guard_pre: int,
+    guard_post: int,
+) -> int:
+    """Samples one v6 burst occupies on the air, guards included."""
+
+    plan = burst_plan(entry.index, block_bytes, block_count, midamble_interval)
+    return guard_pre + plan.sample_count + guard_post
 
 
 class AirtimeDecisionReason(Enum):

@@ -1,4 +1,7 @@
-"""Pure planning of how many queued datagrams share one v5 burst.
+"""Pure planning of how many queued datagrams share one burst.
+
+:func:`plan_aggregate` plans a v5 burst (one PSDU), :func:`plan_blocks` a v6 one
+(equal blocks, each holding whole MPDUs).
 
 The planner lives apart from ``link.py`` and from the PHY so it can be tested
 with plain numbers: the burst length in samples is supplied as a callable
@@ -17,9 +20,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 
-from ofdm_link.phy.ampdu import ampdu_body_length
+from ofdm_link.phy.ampdu import ampdu_body_length, split_into_blocks, subframe_length
+from ofdm_link.phy.burst_plan import MAX_BURST_SAMPLES
 from ofdm_link.phy.burst_v5 import V5_MAX_TRACKED_BURST_SAMPLES
+from ofdm_link.phy.header_v6 import MAX_BLOCK_BYTES, MAX_BLOCK_COUNT
 
 PSDU_FCS_BYTES = 4
 
@@ -94,3 +100,97 @@ def plan_aggregate(
             break
         take = count
     return take
+
+
+@dataclass(frozen=True, slots=True)
+class BlockLayout:
+    """How the MPDUs of one v6 burst are divided: ``counts[i]`` of them, in order, in block i."""
+
+    block_bytes: int
+    counts: tuple[int, ...]
+
+    @property
+    def mpdu_count(self) -> int:
+        return sum(self.counts)
+
+
+@lru_cache(maxsize=4096)
+def block_layouts(lengths: tuple[int, ...]) -> tuple[BlockLayout, ...]:
+    """The ways worth considering to put exactly these MPDUs in equal blocks.
+
+    A block is at least the longest subframe.  Longer blocks that hold the first
+    2, 3, ... subframes are considered too: with only the longest one, the short
+    CONTROL frame in front of every burst would take a whole block of its own.
+    """
+
+    longest = max(subframe_length(length) for length in lengths)
+    if longest > MAX_BLOCK_BYTES:
+        raise ValueError(
+            f"a packet of {longest} bytes with its delimiter does not fit one block "
+            f"({MAX_BLOCK_BYTES} bytes at most)"
+        )
+    sizes = {longest}
+    for count in range(2, len(lengths) + 1):
+        size = ampdu_body_length(lengths[:count])
+        if size > MAX_BLOCK_BYTES:
+            break
+        sizes.add(max(size, longest))
+    layouts = []
+    for size in sorted(sizes):
+        counts = split_into_blocks(lengths, size)
+        if len(counts) <= MAX_BLOCK_COUNT:
+            layouts.append(BlockLayout(size, counts))
+    return tuple(layouts)
+
+
+def plan_blocks(
+    lengths: Sequence[int],
+    burst_samples: Callable[[int, int], int],
+    sample_rate: float,
+    limits: AggregationLimits,
+    *,
+    minimum: int = 1,
+) -> BlockLayout:
+    """The next v6 burst: how many leading MPDUs, in which blocks.
+
+    ``burst_samples(block_bytes, block_count)`` is the burst's length in samples.
+    The caps are those of :func:`plan_aggregate`, ``max_psdu_bytes`` counting all
+    blocks; of the layouts of the same MPDUs the shortest burst wins.  At least
+    ``minimum`` MPDUs (the CONTROL frames and one datagram) go whatever the caps
+    say.  The number is found by bisection: more MPDUs mean a longer burst.
+    """
+
+    def best(count: int) -> tuple[int, BlockLayout] | None:
+        options = [
+            (burst_samples(layout.block_bytes, len(layout.counts)), layout)
+            for layout in block_layouts(tuple(lengths[:count]))
+        ]
+        return min(options, key=lambda option: option[0], default=None)
+
+    def fits(option: tuple[int, BlockLayout] | None) -> bool:
+        if option is None:
+            return False
+        samples, layout = option
+        return (
+            layout.block_bytes * len(layout.counts) <= limits.max_psdu_bytes
+            and samples / sample_rate <= limits.max_burst_airtime_s
+            and samples <= MAX_BURST_SAMPLES
+        )
+
+    minimum = min(minimum, len(lengths))
+    chosen = best(minimum)
+    if chosen is None:
+        raise ValueError(f"{minimum} MPDUs do not fit {MAX_BLOCK_COUNT} blocks")
+    if not limits.enabled:
+        return chosen[1]
+    # Everything queued usually fits, or a little less than all of it.
+    low, high = minimum, max(minimum, min(len(lengths), limits.max_subframes))
+    middle = high
+    while low < high:
+        option = best(middle)
+        if fits(option):
+            low, chosen = middle, option
+        else:
+            high = middle - 1
+        middle = (low + high + 1) // 2
+    return chosen[1]
