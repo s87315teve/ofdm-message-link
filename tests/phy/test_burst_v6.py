@@ -127,6 +127,25 @@ def test_a_phase_jump_in_the_long_training_symbols_costs_nothing(count: int, mon
     assert received.diagnostics.acquisition.normalized_cfo > 0.09
 
 
+@pytest.mark.parametrize(("mcs", "count"), [(42, 2), (44, 1), (46, 1), (46, 8)])
+def test_a_transmitter_that_is_still_reaching_its_level_costs_nothing(mcs, count, monkeypatch) -> None:
+    """A B210 that starts to transmit: 40 % too low at first, settling with 110 us (2026-12-27)."""
+
+    blocks, burst = _burst(mcs, count=count, block_bytes=900)
+    stream = _padded(burst)
+    stream[400 : 400 + burst.sample_count] *= 1 - 0.4 * np.exp(-np.arange(burst.sample_count) / 1100)
+    stream = _channel(stream, 24.0)
+    (received,) = StreamingBurstDecoder().feed(stream)
+    assert received.blocks == blocks
+    assert received.diagnostics.sinr_data_db > 18.0
+    # Without the common gain the first block is lost: the rise is as strong as it has to be.
+    monkeypatch.setattr(
+        "ofdm_link.phy.payload_channel._common_gain", lambda energy, *_: (np.ones(energy.size), 0.0)
+    )
+    (received,) = StreamingBurstDecoder().feed(stream)
+    assert None in received.blocks
+
+
 def test_the_better_of_the_two_receptions_is_kept(monkeypatch) -> None:
     """The first one is right, but its pilots are made to report an offset that is not there."""
 

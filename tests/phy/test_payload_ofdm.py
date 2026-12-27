@@ -8,7 +8,7 @@ import pytest
 from ofdm_link.phy import native_backend
 from ofdm_link.phy.codec import MCS, map_symbols
 from ofdm_link.phy.ofdm import modulate_ofdm
-from ofdm_link.phy.payload_channel import OPENING_CARRIERS
+from ofdm_link.phy.payload_channel import OPENING_CARRIERS, _common_gain
 from ofdm_link.phy.payload_layout import (
     ACTIVE_CARRIERS,
     DATA_COLUMNS,
@@ -233,6 +233,69 @@ def test_a_symbol_whose_phase_jumps_gets_its_own_phase_and_noise():
     llrs = (hit.llrs * (1.0 - 2.0 * bits)).reshape(200, -1)
     assert np.min(llrs[row]) > -12.0
     assert np.min(np.delete(llrs, row, axis=0)) > -12.0
+
+
+def rising(size, share, samples, opening=560):
+    """Amplitude of a transmitter that starts ``share`` too low, from the burst's first payload sample on."""
+
+    return 1.0 - share * np.exp(-(opening + np.arange(size)) / samples)
+
+
+@pytest.mark.parametrize("data_symbols", [1, 6, 16, 40, 200])
+@pytest.mark.parametrize(("share", "samples"), [(0.4, 1100), (0.52, 400), (0.52, 2500)])
+def test_an_amplitude_that_settles_during_the_burst_is_followed(data_symbols, share, samples):
+    """A B210 takes about 100 us to its level (2026-12-27): the opening sees less than the payload gets."""
+
+    layout = PayloadLayout(data_symbols, 64, 3, 6)
+    bits = random_bits(layout)
+    sent = modulate(bits, layout)
+    amplitude = rising(sent.size, share, samples)
+    # The opening's estimate is what it was around its middle, 192 samples before the payload.
+    seen = 1.0 - share * np.exp(-(560 - 192) / samples)
+    received = through(sent * amplitude, TAPS, 10**-2.4)
+    channel = initial_channel(TAPS, 10**-2.4)
+    channel = InitialChannel(channel.coefficients * seen, 10**-2.4, 5, -192.0)
+    result = demodulate(received, channel, layout)
+    # Someone who knows the amplitude exactly divides it out.
+    known = demodulate(received / amplitude, initial_channel(TAPS, 10**-2.4), layout)
+    assert result.sinr_data_db > known.sinr_data_db - 1.0
+    assert errors(result.llrs, bits) <= 1.2 * errors(known.llrs, bits) + 5
+    # The soft bits are on the right scale: a wrong one is not sure of itself.
+    assert np.min(result.llrs * (1.0 - 2.0 * bits)) > -12.0
+
+
+def common_gain(pilots):
+    """The gain found for pilots (modulation and phase removed) that should all be 1."""
+
+    return _common_gain(np.full(len(pilots), 8.0), np.sum(pilots, axis=1).real,
+                        np.sum(np.abs(pilots) ** 2, axis=1))
+
+
+@pytest.mark.parametrize("snr_db", [-5.0, 5.0, 20.0])
+@pytest.mark.parametrize("symbols", [2, 16, 200])
+def test_a_steady_amplitude_is_left_alone(snr_db, symbols):
+    """What the noise makes the gain do stays far under the noise itself: 0.05 dB, at any SNR."""
+
+    rng = np.random.default_rng(symbols)
+    noise = 10 ** (-snr_db / 10)
+    extra = []
+    for _ in range(400):
+        pilots = 1.0 + np.sqrt(noise / 2) * (rng.standard_normal((symbols, 8, 2)) @ (1, 1j))
+        gain, absorbed = common_gain(pilots)
+        assert 0.0 <= absorbed <= 0.5
+        extra.append(np.mean((gain - 1.0) ** 2))
+    assert np.mean(extra) / noise < (0.04 if symbols == 2 else 0.012)
+
+
+def test_a_hit_symbol_does_not_pull_the_amplitude_of_its_neighbours():
+    rng = np.random.default_rng(3)
+    amplitude = rising(60 * SYMBOL_SAMPLES, 0.4, 1100)[::SYMBOL_SAMPLES]
+    pilots = amplitude[:, None] + 0.045 * (rng.standard_normal((60, 8, 2)) @ (1, 1j))
+    calm, _ = common_gain(pilots)
+    pilots[30] *= np.exp(0.6j)
+    hit, _ = common_gain(pilots)
+    np.testing.assert_allclose(calm, amplitude, atol=0.03)
+    np.testing.assert_allclose(hit, calm, atol=0.006)
 
 
 def test_the_noise_window_is_cut_at_the_ends_and_filled_up_in_short_payloads():

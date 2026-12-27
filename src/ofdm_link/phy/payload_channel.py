@@ -1,7 +1,7 @@
 """Channel tracking through a payload of the new air format.
 
 From the received carriers of a payload and the channel its opening measured to
-one channel response per OFDM symbol, in four steps:
+one channel response per OFDM symbol, in five steps:
 
 1. **Ramp.**  The residual frequency offset turns every carrier alike and the
    sample clocks' drift tilts the phase across carriers, both linearly in time.
@@ -15,6 +15,9 @@ one channel response per OFDM symbol, in four steps:
    differ from one another (:func:`_time_weights`).
 4. **Common phase.**  Phase noise is left; each symbol's pilots give it, averaged
    over as many symbols as the noise asks for (:func:`_common_phase`).
+5. **Common gain.**  A B210 that starts to transmit takes some 100 us to reach its
+   level: the opening is received up to 3 dB weaker than what follows.  Each
+   symbol's pilots, smoothed over time, give the amplitude (:func:`_common_gain`).
 
 The speeds assume a 5.8 GHz carrier and 10 MS/s.  At another carrier or rate
 they are other speeds, and the choice between them still follows the channel.
@@ -63,6 +66,13 @@ _DRIFT_SPREAD = 5e-5
 # Common phase: at most 16 symbols averaged, on a kernel cut at +-16 symbols.
 _MAX_DECAY = 15.0 / 17.0
 _KERNEL_HALF = 16
+# Common gain: a line is fitted over this many symbols on either side, at the payload's first
+# symbol and at most; the reach grows by one every two symbols.
+_GAIN_REACH = (2, 8)
+# Slope of the gain expected before looking, per symbol.  Where the pilots are too noisy to
+# show a slope this small the line lies flat, which averages better.
+_GAIN_SLOPE = 0.05
+_MIN_GAIN = 0.1
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,10 +100,10 @@ class InitialChannel:
 
 @dataclass(frozen=True, slots=True)
 class TrackedChannel:
-    """One response per symbol and active carrier, phase included, and the noise found on the way.
+    """One response per symbol and active carrier, phase and gain included, and the noise found.
 
     ``pilot_freedom`` is how many of a symbol's 8 pilots are left to measure
-    noise with once its common phase is fitted.  ``frequency`` is the residual
+    noise with once its common phase and gain are fitted.  ``frequency`` is the residual
     frequency offset, in radians per symbol.
     """
 
@@ -149,14 +159,21 @@ def track_channel(
     weights, speed = _time_weights(received.shape[0], at, first_lag, estimates, error)
     response = weights @ estimates
 
-    phase, pilot_freedom = _common_phase(seen, response[:, PILOT_COLUMNS])
+    # Every symbol's pilots against the response: its energy, their match with it, their own energy.
+    expected = response[:, PILOT_COLUMNS]
+    energy = np.sum(np.abs(expected) ** 2, axis=1)
+    match = np.sum(seen * np.conj(expected), axis=1)
+    total = np.sum(np.abs(seen) ** 2, axis=1)
+    phase, pilot_freedom = _common_phase(energy, match, total)
+    gain, absorbed = _common_gain(energy, (match * np.exp(-1j * phase)).real, total)
+    response *= gain[:, None]
     phase = np.remainder(phase + turn, 2.0 * np.pi)
     rotation = conjugate_rotation(-(phase[:, None] + tilt[:, None] * ACTIVE_CARRIERS))
     return TrackedChannel(
         response=response.astype(np.complex64) * rotation,
         midamble_noise=midamble_noise,
         midamble_freedom=freedom,
-        pilot_freedom=pilot_freedom,
+        pilot_freedom=pilot_freedom - absorbed,
         assumed_speed_kmh=speed,
         frequency=frequency,
     )
@@ -315,9 +332,9 @@ def _time_weights(
 
 
 def _common_phase(
-    pilots: NDArray[np.complex128], response: NDArray[np.complex128]
+    energy: NDArray[np.float64], match: NDArray[np.complex128], total: NDArray[np.float64]
 ) -> tuple[NDArray[np.float64], float]:
-    """Each symbol's phase against ``response``, and the pilots per symbol left over.
+    """Each symbol's phase against the response, and the pilots per symbol left over.
 
     The phase is taken as a random walk.  How fast it walks follows from the
     correlation of neighbouring symbols, and with the pilots' noise that sets the
@@ -325,10 +342,8 @@ def _common_phase(
     phase noise is stronger, up to 16 when the thermal noise is.
     """
 
-    symbols, carriers = pilots.shape
-    energy = np.sum(np.abs(response) ** 2, axis=1)
-    match = np.sum(pilots * np.conj(response), axis=1)
-    noise = np.sum(np.abs(pilots) ** 2, axis=1) - np.abs(match) ** 2 / np.maximum(energy, 1e-30)
+    symbols, carriers = energy.size, PILOT_CARRIERS.size
+    noise = total - np.abs(match) ** 2 / np.maximum(energy, 1e-30)
     noise = np.maximum(noise, 0.0) / (carriers - 1)
     decay = _MAX_DECAY
     if symbols > 1:
@@ -348,3 +363,57 @@ def _common_phase(
     kernel /= np.sum(kernel)
     absorbed = 2.0 * kernel[_KERNEL_HALF] - np.sum(kernel**2)
     return np.angle(averaged), float(carriers - absorbed / 2.0)
+
+
+@lru_cache(maxsize=64)
+def _gain_windows(symbols: int) -> tuple[NDArray[np.float64], NDArray[np.intp], NDArray[np.intp]]:
+    """The symbols' numbers, and the first and one past the last symbol of each one's fit."""
+
+    at = np.arange(symbols)
+    reach = np.minimum(_GAIN_REACH[0] + at // 2, _GAIN_REACH[1])
+    windows = at.astype(float), np.maximum(at - reach, 0), np.minimum(at + reach + 1, symbols)
+    for values in windows:
+        values.setflags(write=False)
+    return windows
+
+
+def _common_gain(
+    energy: NDArray[np.float64], match: NDArray[np.float64], total: NDArray[np.float64]
+) -> tuple[NDArray[np.float64], float]:
+    """Each symbol's amplitude against the response, and how many pilots per symbol that used up.
+
+    ``match`` is the part of the match in the direction of the common phase.  A
+    straight line is fitted around every symbol.  Whatever settles after the burst's
+    start bends less the later it is: at time t no exponential, fast or slow, bends more
+    than 0.54 / t**2 of its size.  So the reach of the fit grows with time, and no time
+    constant is assumed.  What the fits find is then reduced by the share that noise alone
+    would make them find, down to nothing: a steady amplitude is left as it is.
+    """
+
+    symbols, carriers = energy.size, PILOT_CARRIERS.size
+    energy = np.maximum(energy, 1e-30)
+    noise = np.maximum(total - match**2 / energy, 0.0) / (carriers - 0.5)
+    ordered = np.sort(noise)
+    usual = 0.5 * (ordered[(symbols - 1) // 2] + ordered[symbols // 2])
+    # One over the variance of a symbol's gain.  Symbols hit by interference or by a phase
+    # jump count less.
+    trust = 2.0 * energy / np.maximum(0.5 * (noise + usual), _MIN_NOISE * energy / carriers)
+
+    at, first, last = _gain_windows(symbols)
+    terms = np.zeros((5, symbols + 1))
+    departure = trust * (match / energy - 1.0)
+    terms[:, 1:] = trust, trust * at, trust * at**2, departure, departure * at
+    np.cumsum(terms, axis=1, out=terms)
+    weight, lever, inertia, level, moment = terms[:, last] - terms[:, first]
+    # Moments about the symbol itself, so the line's value there is the answer.
+    inertia += at * (at * weight - 2.0 * lever) + 1.0 / _GAIN_SLOPE**2
+    lever -= at * weight
+    moment -= at * level
+    determinant = weight * inertia - lever**2
+    found = (inertia * level - lever * moment) / determinant
+    variance = inertia / determinant
+
+    chance, spread = float(np.mean(variance)), float(np.mean(found**2))
+    kept = 1.0 - chance / spread if spread > chance else 0.0
+    absorbed = kept * (2.0 - kept) * float(np.mean(trust * variance))
+    return np.maximum(1.0 + kept * found, _MIN_GAIN), absorbed / 2.0
