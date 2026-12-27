@@ -5,9 +5,12 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from ofdm_link.phy.fec import _convolutional_encode
 from ofdm_link.phy.header_v5 import (
+    V5_HEADER_INTERLEAVER,
     V5HeaderDecodeError,
     V5HeaderError,
+    V5HeaderIntegrityError,
     decode_sig_body,
     encode_sig_body,
     sig_format_version,
@@ -33,7 +36,7 @@ def test_the_body_bits_are_where_the_format_says() -> None:
     sig = "0001" "100001" "00011" "01110101111" "0000101" "00" "10" "0" "0000000111"
     sig2 = "1111101000" "1001" + "0" * 27 + "1" + "10" "01" "1" "0"
     assert HEADER.to_body() == int(sig, 2)
-    assert SIG2.to_body() == int(sig2, 2)
+    assert SIG2.to_body() == int(sig2, 2) ^ 0x5F8F1CB8ABD1  # what spreads the zeros of a SIG2
     assert len(sig) == len(sig2) == 48
 
 
@@ -74,7 +77,22 @@ def test_a_flipped_body_bit_or_a_bad_field_is_refused() -> None:
     with pytest.raises(V5HeaderDecodeError):
         V6Sig2.from_body(SIG2.to_body(), block_count=4)
     with pytest.raises(V5HeaderDecodeError):
-        V6Sig2.from_body(SIG2.to_body() | 1, block_count=3)
+        V6Sig2.from_body(SIG2.to_body() ^ 1, block_count=3)  # the reserved bit
+
+
+def test_a_wrong_bit_of_a_sig2_is_corrected_or_noticed() -> None:
+    coded = encode_sig_body(SIG2.to_body())
+    for position in range(coded.size):  # on the air: the convolutional code corrects it
+        wrong = coded.copy()
+        wrong[position] ^= 1
+        assert V6Sig2.from_body(decode_sig_body(_llrs(wrong)), block_count=3) == SIG2
+    for position in range(48 + 16):  # left after decoding, in the fields or the CRC-16
+        change = np.zeros(66, dtype=np.uint8)
+        change[position] = 1
+        wrong = coded.copy()
+        wrong[V5_HEADER_INTERLEAVER] ^= _convolutional_encode(change)  # the code is linear
+        with pytest.raises(V5HeaderIntegrityError, match="CRC-16"):
+            decode_sig_body(_llrs(wrong))
 
 
 @pytest.mark.parametrize(

@@ -11,6 +11,7 @@ from ofdm_link.phy.header_v6 import V6Sig2
 from ofdm_link.phy.mcs_table import mcs_entry
 from ofdm_link.phy.streaming import StreamingBurstDecoder, decode_burst_segment
 from ofdm_link.phy.sync_long import LongCandidate
+from ofdm_message_link.transport import scale_to_peak
 
 CONFIG = BurstConfig()
 
@@ -76,6 +77,28 @@ def test_a_retransmission_whose_preamble_got_the_offset_wrong_is_received_again(
     (received,), _ = _receive(stream, 100_000, segments=False)
     assert (received.blocks, received.sig2) == (blocks, sig2)
     assert received.diagnostics.acquisition.normalized_cfo == pytest.approx(0.05, abs=0.002)
+
+
+@pytest.mark.parametrize("mcs", [20, 24, 33, 44])
+def test_a_retransmission_goes_out_as_strong_as_the_first_transmission(mcs: int) -> None:
+    """The transports scale a burst by its peak: a high one in the SIG2 weakens all of it."""
+
+    entry, stronger = mcs_entry(mcs), []
+    for burst_id in range(0, 1024, 7):
+        blocks = _blocks(1, 500, seed=burst_id)
+        first = encode_burst_v6(
+            blocks, entry, CONFIG, scrambler_seed=1 + burst_id % 63, burst_id=burst_id
+        )
+        sig2 = V6Sig2(burst_id, (0,), rv=0, retransmission=1 + burst_id // 7 % 2,
+                      base_graph=first.plan.codes.base_graph)
+        again = encode_burst_v6(
+            blocks, entry, CONFIG, scrambler_seed=1 + (burst_id + 9) % 63,
+            burst_id=(burst_id + 9) % 1024, sig2=sig2,
+        )
+        powers = [np.mean(np.abs(scale_to_peak(b.samples, 0.7)) ** 2) for b in (first, again)]
+        stronger.append(10 * np.log10(powers[1] / powers[0]))
+    # With the fields sent as they are the mean is -0.8 dB (MCS 20) to -1.6 dB (MCS 44).
+    assert abs(np.mean(stronger)) < 0.35
 
 
 def test_a_second_header_that_fails_is_a_failed_header() -> None:

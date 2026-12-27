@@ -1120,6 +1120,9 @@ datagram 會重送，其他的和以前一樣：不重送，也不等。
 - **送的順序**：到期的 STATUS、重送、新的 data。STATUS 等 2 ms 看有沒有 burst 可以搭，沒有就自己送一個 control burst；兩份之間至少
   10 ms（遠距 30 ms），不管掉了多少。
 - **重送的 burst** 有自己的 `burst_id`，SIG 後面多一個 SIG2（短開頭 240 samples、遠距 1440），寫明是哪個 burst 的哪幾塊、第幾次。
+  SIG2 的 48 bit 送出前和固定常數 `0x5F8F1CB8ABD1` 做 XOR，CRC-16 算的是 XOR 之後的 bit（`phy/header_v6.py`）。欄位幾乎全是 0，直接送會有
+  很高的 peak；發射前整個 burst 照 peak 縮放，所以會比第一次弱 0.7–1.5 dB，在訊號邊緣約六成又掉。
+  在 MCS 24 的邊緣（SNR 約 −0.7 dB），重送的 burst 仍比第一次多掉約 6–9 個百分點，因為多一個標頭要解。
   塊的內容一個 byte 都不變，MCS 不高於第一次，也不高於當時的 data。
 - **統計只看第一次傳送**：`sequence_gaps`、`missing_bursts`、`bursts_decoded`、給 link adaptation 的 `BurstReport` 都不含重送。
 - **對方沒開**（或一直聽不到這端）時，等逾時的重送會自己停：上次收到 STATUS 之後，有 8 個 burst 等不到消息，再收到對方 3 份 link

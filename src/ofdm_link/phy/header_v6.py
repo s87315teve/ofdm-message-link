@@ -31,6 +31,8 @@ Bits  Field                    Width Values
 1     ``base_graph`` - 1       1     as in the first transmission
 0     reserved                 1     0
 ===== ======================== ===== ======================================
+
+These bits are sent XORed with ``SIG2_SPREAD``.
 """
 
 from __future__ import annotations
@@ -45,6 +47,13 @@ MAX_BLOCK_COUNT = 32
 MIN_BLOCK_BYTES = 15  # a delimiter and the shortest frame
 MAX_BLOCK_BYTES = 1053
 BURST_ID_MODULUS = 1 << 10
+# The fields of a SIG2 are nearly all zeros, and coded zeros are zeros: equal BPSK symbols on
+# most carriers, whose peak is above the payload's.  Every burst is scaled by its peak, so all of
+# a retransmission went out 0.7 to 1.5 dB weaker than the first one, and most were lost where one
+# in five of the first ones was.  The CRC-16 is computed after the XOR, over the bits sent, and
+# checked before it is undone.  This constant had about the lowest worst peak of 100 000 random
+# ones, over every original burst id, either attempt and base graph, with either opening.
+SIG2_SPREAD = 0x5F8F1CB8ABD1
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,12 +153,13 @@ class V6Sig2:
             | self.rv << 4
             | self.retransmission << 2
             | (self.base_graph - 1) << 1
-        )
+        ) ^ SIG2_SPREAD
 
     @classmethod
     def from_body(cls, body: int, *, block_count: int) -> V6Sig2:
         """The SIG2 of a burst whose SIG says ``block_count`` blocks."""
 
+        body ^= SIG2_SPREAD
         blocks = tuple(block for block in range(MAX_BLOCK_COUNT) if body >> (37 - block) & 1)
         if len(blocks) != block_count:
             raise V5HeaderDecodeError(f"SIG2 names {len(blocks)} blocks, the SIG {block_count}")
