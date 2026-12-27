@@ -8,7 +8,7 @@ import pytest
 from ofdm_link.phy import native_backend
 from ofdm_link.phy.codec import MCS, map_symbols
 from ofdm_link.phy.ofdm import modulate_ofdm
-from ofdm_link.phy.payload_channel import OPENING_CARRIERS, _common_gain
+from ofdm_link.phy.payload_channel import OPENING_CARRIERS, _common_gain, track_channel
 from ofdm_link.phy.payload_layout import (
     ACTIVE_CARRIERS,
     DATA_COLUMNS,
@@ -285,6 +285,39 @@ def test_a_steady_amplitude_is_left_alone(snr_db, symbols):
         assert 0.0 <= absorbed <= 0.5
         extra.append(np.mean((gain - 1.0) ** 2))
     assert np.mean(extra) / noise < (0.04 if symbols == 2 else 0.012)
+
+
+def test_a_steep_start_is_followed_from_the_first_symbol_on():
+    """52 % too low, settling with 40 us: every symbol's gain is right to 34 dB, noise at 24 dB."""
+
+    rng = np.random.default_rng(4)
+    amplitude = rising(40 * SYMBOL_SAMPLES, 0.52, 400)[::SYMBOL_SAMPLES] / (1 - 0.52 * np.exp(-0.92))
+    off = []
+    for _ in range(300):
+        noise = np.sqrt(10**-2.4 / 2) * (rng.standard_normal((40, 8, 2)) @ (1, 1j))
+        gain, _ = common_gain(amplitude[:, None] + noise)
+        off.append((gain / amplitude - 1.0) ** 2)
+    assert np.max(np.mean(off, axis=0)) < 10**-3.4
+
+
+@pytest.mark.parametrize("turn", [0.0, 0.9])
+def test_the_gain_is_taken_along_the_common_phase(turn):
+    """A payload turned against its opening is not a weaker one; and what the gain used up is told."""
+
+    layout = PayloadLayout(16, 0, 3, 6)
+    samples = through(modulate(random_bits(layout), layout), [1.0], 10**-2.4)
+    pilots = pilot_values(layout).astype(np.complex64)
+    none = np.empty(0, int)
+    amplitude = rising(samples.size, 0.4, 1100)
+    risen, steady = (
+        track_channel(spectra(values * np.exp(1j * turn), layout), pilots, none, midamble(),
+                      initial_channel([1.0], 10**-2.4))
+        for values in (samples * amplitude, samples)
+    )
+    size = np.mean(np.abs(risen.response), axis=1)
+    np.testing.assert_allclose(size, amplitude.reshape(16, -1).mean(axis=1), rtol=0.05)
+    np.testing.assert_allclose(np.abs(steady.response), 1.0, atol=0.03)
+    assert steady.pilot_freedom - 0.3 < risen.pilot_freedom < steady.pilot_freedom - 0.03
 
 
 def test_a_hit_symbol_does_not_pull_the_amplitude_of_its_neighbours():
