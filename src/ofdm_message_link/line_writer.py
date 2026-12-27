@@ -21,9 +21,13 @@ process usually exits next and they are lost.  The thread keeps writing
 meanwhile, and each line it really writes comes off the count.
 
 It stands in for a text file that only gets ``write``/``flush``/``close``:
-``write`` queues and ``flush`` returns at once (the thread flushes).  Under
-``--realtime`` the writer thread stays ``SCHED_OTHER``
-(:func:`ofdm_link.runtime.realtime.keep_normal`): it only waits for the disk.
+``write`` queues and ``flush`` returns at once (the thread flushes).
+
+In the engine under ``--realtime`` the writer thread is real-time like every
+other (:mod:`ofdm_link.runtime.realtime`): it needs the GIL for each line, and
+the radio threads wait whenever it loses the CPU there.  It does not spin: it
+sleeps in ``SimpleQueue.get`` while there is nothing to write and in
+``write(2)`` while the disk is slow, without the GIL in both.
 """
 
 from __future__ import annotations
@@ -33,8 +37,6 @@ import sys
 import threading
 import time
 from typing import Any, TextIO
-
-from ofdm_link.runtime import realtime
 
 FLUSH_EVERY_S = 0.1
 """Longest time written lines wait for a flush while the queue never runs empty."""
@@ -215,13 +217,6 @@ class BackgroundLineWriter:
     # ------------------------------------------------------------ the thread
 
     def _run(self) -> None:
-        realtime.keep_normal()
-        try:
-            self._loop()
-        finally:
-            realtime.release_normal()
-
-    def _loop(self) -> None:
         get = self._queue.get
         empty = self._queue.empty
         clock = time.monotonic

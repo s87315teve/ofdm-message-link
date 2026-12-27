@@ -21,6 +21,8 @@
 - `ampdu.unpack_blocks` 改成一次拆一塊的 `unpack_block`。
 - 拿掉 `link.require_v5_entry`（改成 `require_tx_entry`）與 `la.controller.ROBUST_MAX_MCS`。
 - `_ldpc_native` 沒編好時，`phy.v6.enabled_tx` 開著的 app 啟動就停，並印出重編指令；沒開的只警告，舊格式照收。載入的路徑寫在 stderr 與 `--events` 的 `start` 行（`ldpc_module`）（[7.10 節](docs/07-reference.md#710-效能開關與-native-模組)）。
+- `--realtime`：engine 裡不再有 thread 留在一般排程。以前漏掉第一次送事件、回覆時才出現的佇列 thread，`--la-log` 的寫檔 thread 則是刻意留著；CPU 忙時它們被擠掉，收送的 thread 跟著等 GIL。沒開 `--realtime` 時不變。拿掉 `realtime.keep_normal`、`release_normal`。
+- `node_app` engine 的 garbage collector 門檻由 `(50000, 20, 100)` 改成 `(2000, 20, 2500)`：每次回收停住所有 thread 的時間由 9–17 ms 降到約 1 ms（[7.10 節](docs/07-reference.md#710-效能開關與-native-模組)）。
 - `experiments/v6_link/`（新）：新舊格式的封包遺失、雜訊誤判、兩個 node 經 UDP 對接。
 - `UdpDuplexFactory`、`UdpSampleSource` 多 `receive_buffer_bytes`（模擬傳輸的接收緩衝，預設同以前的 2 MB）。
 - `node_app`：`--events` 的 `gain` 行多 `old_db`、`source`、`off_before`、`off_after`（[7.11 節](docs/07-reference.md#711-逐-burst-的接收事件--events)）；control socket 的 `set_gain` 多收選填的 `source`。改 gain 的行為與回覆不變。

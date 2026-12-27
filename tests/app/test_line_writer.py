@@ -8,6 +8,8 @@ import os
 import threading
 import time
 
+import pytest
+
 from ofdm_link.runtime import realtime
 from ofdm_message_link.line_writer import BackgroundLineWriter
 
@@ -172,13 +174,12 @@ def test_close_waits_for_a_stuck_write_and_closes_an_owned_file_only_after_it():
     assert file.text[-1] == "late\n"
 
 
-def test_the_writer_thread_stays_out_of_realtime_scheduling(monkeypatch):
+def test_the_writer_thread_is_real_time_with_the_rest_of_the_engine(monkeypatch):
     file = _File()
     writer = BackgroundLineWriter(file, name="rt-probe")
     writer.write("x\n")
     assert writer.drain()
     tid = writer._thread.native_id
-    assert tid in realtime._normal_threads
     applied = []
     monkeypatch.setattr(os, "sched_setscheduler", lambda t, *_: applied.append(t),
                         raising=False)
@@ -187,10 +188,47 @@ def test_the_writer_thread_stays_out_of_realtime_scheduling(monkeypatch):
     monkeypatch.setattr(os, "sched_param", lambda priority: priority, raising=False)
     if realtime._TASKS.is_dir():
         realtime._apply_to_threads(1)
-        assert applied and tid not in applied
-        assert threading.get_native_id() in applied
+        assert tid in applied and threading.get_native_id() in applied
     assert writer.close()
-    assert tid not in realtime._normal_threads
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/task"), reason="reads /proc")
+def test_the_writer_thread_sleeps_while_the_disk_does_not_answer():
+    """Real-time and blocked must not mean busy: a full pipe blocks write(2) as a stuck disk does."""
+
+    read_end, write_end = os.pipe()
+    os.set_blocking(write_end, False)
+    try:
+        while True:
+            os.write(write_end, b"x" * 65536)
+    except BlockingIOError:
+        pass
+    os.set_blocking(write_end, True)
+    writer = BackgroundLineWriter(os.fdopen(write_end, "w"), name="stuck", close_file=True)
+    task = f"/proc/self/task/{writer._thread.native_id}"
+
+    def cpu_and_state():
+        with open(f"{task}/schedstat") as run, open(f"{task}/stat") as stat:
+            return int(run.read().split()[0]) / 1e9, stat.read().rpartition(")")[2].split()[0]
+
+    try:
+        writer.write("x\n")
+        time.sleep(0.2)  # it is inside write(2) by now
+        for _ in range(100):
+            writer.write("more\n")  # callers go on; the lines wait
+        before, _ = cpu_and_state()
+        time.sleep(0.5)
+        after, state = cpu_and_state()
+        assert writer._finished == 0 or not writer.drain(0.0)  # still stuck
+        assert state in "SD" and after - before < 0.01
+    finally:
+        os.set_blocking(read_end, False)
+        while not writer.close(0.05):
+            try:
+                os.read(read_end, 1 << 20)
+            except BlockingIOError:
+                pass
+        os.close(read_end)
 
 
 def test_node_app_stats_log_is_written_by_a_thread(tmp_path):

@@ -607,6 +607,10 @@ def _serve(
     # Opt-in --realtime: every engine thread that exists now (the receive
     # owner, the transmit worker, ingress); radio threads after each attach.
     realtime.apply_requested()
+    # The feeder threads of ``events`` and ``replies`` start with the first
+    # put on each: raised at the end of the first pass (its tick has sent
+    # events by then) and of every pass that attached.
+    raise_new_threads = True
     # Diagnostic only: a thread waking every 2 ms preempts the CPU-bound
     # receive owner often enough to cost it throughput.
     lag = _LagMonitor() if os.environ.get(LAG_MONITOR_ENV) == "1" else _NoLag()
@@ -628,6 +632,7 @@ def _serve(
             if kind == "stop":
                 break
             if kind == "attach":
+                raise_new_threads = True
                 try:
                     endpoint = command[1]()
                     worker.attach(endpoint)
@@ -649,6 +654,9 @@ def _serve(
             next_tick = now + _STATS_INTERVAL_S
             tick()
         flush()
+        if raise_new_threads:
+            raise_new_threads = False
+            realtime.refresh()
     flush()
     lag.stop()
 

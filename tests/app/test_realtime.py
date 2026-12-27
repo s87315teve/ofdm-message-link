@@ -113,3 +113,61 @@ def test_engine_threads_go_rr_and_children_stay_other():
     assert fields["REFRESHED"] == "1" and fields["LATE_AFTER"] == "True"
     child, other = fields["CHILD"].split()
     assert child == other  # decode workers and other children stay SCHED_OTHER
+
+
+_ENGINE = r"""
+import io, os, queue, threading
+from ofdm_link.runtime import realtime
+from ofdm_link.runtime.segment_decode_pool import _safe_context
+from ofdm_message_link import engine
+from ofdm_message_link.line_writer import BackgroundLineWriter
+
+if __name__ == "__main__":
+    context = _safe_context()
+    events, replies, control = engine._EventQueue(context), context.Queue(), queue.Queue()
+    sink = engine._EventSink(events, samples_per_second=10.0)
+    log = BackgroundLineWriter(io.StringIO(), name="la-log-writer")
+    stop = threading.Event()
+
+    class Worker:
+        def attach(self, endpoint):  # as a radio does: threads of its own
+            threading.Thread(target=stop.wait, name="radio").start()
+
+    def handle(command):
+        reset = getattr(os, "SCHED_RESET_ON_FORK", 0)
+        for thread in threading.enumerate():
+            policy = os.sched_getscheduler(thread.native_id) & ~reset
+            print("THREAD", thread.name, policy == os.SCHED_RR)
+        print("STATE", realtime._state["priority"])
+
+    control.put(("attach", object))
+    control.put(("census",))
+    control.put(("stop",))
+    engine._serve(Worker(), control, replies, lambda: sink.put("stats", {}), handle,
+                  switch_interval_s=0.005, flush=sink.flush_events)
+    stop.set()
+    log.close()
+    print("REPLY", replies.get(timeout=10)[0])
+    print("EVENT", events.get(timeout=10)[0][0], flush=True)
+    os._exit(0)
+"""
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux scheduling only")
+@pytest.mark.parametrize("on", [True, False])
+def test_no_engine_thread_stays_ordinary_once_it_serves(tmp_path, on):
+    """The queues' feeder threads start with the first event and reply, after the attach's refresh."""
+
+    script = tmp_path / "serve.py"
+    script.write_text(_ENGINE)
+    env = {**os.environ, **({realtime.ENVIRONMENT: "1"} if on else {})}
+    out = subprocess.run([sys.executable, str(script)], capture_output=True, text=True,
+                         env=env, check=True, timeout=60).stdout.splitlines()
+    assert "REPLY ok" in out and "EVENT stats" in out
+    threads = [line.split()[1:] for line in out if line.startswith("THREAD")]
+    names = [name for name, _ in threads]
+    assert names.count("QueueFeederThread") == 2
+    assert {"MainThread", "la-log-writer", "radio"} <= set(names)
+    if on and "STATE None" in out:
+        return  # this account may not raise priorities
+    assert {real_time for _, real_time in threads} == {str(on)}

@@ -21,6 +21,33 @@ def test_settle_freezes_what_exists_and_sets_the_threshold():
         gc.set_threshold(*before)
 
 
+def test_cyclic_garbage_is_collected_in_small_pieces():
+    """What GNU Radio's blocks leave behind: each pass stops every thread, so it must stay short."""
+
+    before = gc.get_threshold()
+    passes = []
+
+    def watch(phase, info):
+        if phase == "stop":
+            passes.append((info["generation"], info["collected"]))
+
+    try:
+        settle_after_startup()
+        gc.callbacks.append(watch)
+        for _ in range(100_000):
+            cycle = []
+            cycle.append(cycle)
+        gc.callbacks.remove(watch)
+        assert sum(collected for _, collected in passes) > 90_000
+        assert max(collected for _, collected in passes) < 5_000
+        assert all(generation < 2 for generation, _ in passes)  # full passes stay rare
+    finally:
+        if watch in gc.callbacks:
+            gc.callbacks.remove(watch)
+        gc.unfreeze()
+        gc.set_threshold(*before)
+
+
 def test_the_node_engine_settles_after_start_up_and_before_serving(monkeypatch):
     """node_engine._node_main calls settle_after_startup once, after building
     everything long-lived and before it serves."""

@@ -5,10 +5,14 @@ ever need, hundreds of thousands of objects that live until it exits.  The
 collector's full pass walks all of them while every thread of the process
 waits for the GIL; :func:`settle_after_startup` collects once, then moves
 them to the permanent generation (:func:`gc.freeze`), where no later pass
-looks.  The raised thresholds make the passes over the objects made later
-rarer: those die by reference count in this code, so a pass finds almost
-nothing to free (W2, 2026-12-18: 300 s at 1,500 datagrams/s, see
-``ENGINE_GC_THRESHOLD``).
+looks.
+
+The objects made later are collected in small pieces.  Most die by reference
+count, but GNU Radio's Python blocks leave 11 objects in a cycle at every
+``work()`` call (``pointer_to_ndarray`` makes a class each time), about 50,000
+a second on the B210 link.  A pass every 50,000 objects (until 2026-12-27)
+stopped every thread for 9-17 ms about once a second, longer than a 5 ms TX
+lead; every 2,000 the same work comes in pieces of about 1 ms.
 """
 
 from __future__ import annotations
@@ -16,8 +20,9 @@ from __future__ import annotations
 import gc
 
 # (gen0 allocations, gen0 passes per gen1 pass, gen1 passes per gen2 pass);
-# Python's default is (2000, 10, 10).
-ENGINE_GC_THRESHOLD = (50_000, 20, 100)
+# Python's default is (2000, 10, 10).  The last number keeps the full passes
+# as far apart as with (50_000, 20, 100): one per 100 million allocations.
+ENGINE_GC_THRESHOLD = (2_000, 20, 2_500)
 
 
 def settle_after_startup(threshold: tuple[int, int, int] = ENGINE_GC_THRESHOLD) -> int:
