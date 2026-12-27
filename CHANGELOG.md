@@ -12,7 +12,7 @@
 - 收到過新格式之後，sequence 缺號要等遠距偵測看過那段才算遺失，缺號之後那個 burst 的回報與 `--events` 行跟著等（通常約 1 ms）。
 - 收新格式時，pilot 誤差超過前後 8 個 symbol 中位數 4 倍的 symbol 用自己的 pilot 重算相位與雜訊，不再讓一兩個 symbol 帶著飽和的錯誤 LLR 弄壞一塊（`payload_ofdm.py`）。空中格式不變。
 - 收新格式（短開頭）時，若 payload 的 pilot 說前導量錯了頻偏（占誤差超過 5 %），就校正後整個再收一次，留 `sinr_db` 較好的那次（`burst_v6.py`）。跳動落在長訓練符號時，MCS 42–46 的 burst 本來會整個壞掉。那個 burst 的解碼時間約多 74–94 %，其他的不變。**只有模擬過，還沒上空中。**
-- 收新格式時，payload 每個 symbol 的振幅也用 pilot 追（`payload_channel.py`，`_common_gain`），原本只追相位。B210 每次重新開始發射，振幅要約 100 µs 才穩；短 burst 的 MCS 39–46 因此解不開（桌上 MCS 44、46 幾乎全掉）。不假設爬升的形狀或時間常數；振幅平穩時，找到的值不超過雜訊會造成的，就不修。空中格式不變，只要換收端。`--events` 的 `sinr_db` 在這種 burst 會變高（以前把沒修的振幅也算成雜訊）。每個 burst 多約 50 µs。**只有模擬過，還沒上空中。**
+- 收新格式時，payload 每個 symbol 的振幅也用 pilot 追（`payload_channel.py`，`_common_gain`），原本只追相位。B210 每次重新開始發射，振幅要約 100 µs 才穩；短 burst 的 MCS 39–46 因此解不開（桌上 MCS 44、46 幾乎全掉）。不假設爬升的形狀或時間常數；振幅平穩時，找到的值不超過雜訊會造成的，就不修。空中格式不變，只要換收端。`--events` 的 `sinr_db` 在這種 burst 會變高（以前把沒修的振幅也算成雜訊）。每個 burst 多約 50 µs。桌上靜止量過（B210、前導 SNR 約 19–24 dB，每組約 400 個 burst）：MCS 39–46 的封包遺失由 1–99 % 降到 0–0.2 %；移動中只有模擬。
 - 晚到的同一個 sequence 來兩次時，遺失只扣一次（接重送之前要有的）。
 - `UdpSampleSource` 沒收到東西時一次給 12 288 個 sample（原本 4 096），最後一個遠距 burst 才判得出來。
 - `--events`：新格式的 `burst` 行多 `fmt`、`pre`、`bid`、`try`、`orig_bid`、`blk_n`、`blk_ok`、`blk_comb`、`mid`、`sinr_db`；`start` 行多 `v6_fields`、`v6_tx`。舊格式的 `burst` 行不變。stats 的 `rx.decoder` 多 `bursts_v6`、`v6_blocks_ok`、`v6_blocks_failed`。
