@@ -5,14 +5,15 @@ owner, the transmit worker, UDP ingress, GNU Radio and UHD threads) in
 ``SCHED_RR`` at ``PRIO`` (default 15), with ``SCHED_RESET_ON_FORK``: any
 process or thread started afterwards begins in ``SCHED_OTHER``, so the
 decode workers and the forkserver never run real-time.  Threads the engine
-starts later (GNU Radio's, when a radio attaches; the queues' feeders, with
-the first event and the first reply) are brought up by :func:`refresh`, which
-the engine calls after every attach and again once those have been sent.
+starts later are brought up by :func:`refresh`, which the engine calls after
+every attach (GNU Radio's) and at every stats tick, 0.25 s apart (a queue's
+feeder, which starts with the first put; a ``long-sync`` restarted after an
+error).  A refresh that finds nothing new takes about 0.1 ms.
 
-No thread of the engine is left out, not even one that only writes a log:
-they all share the GIL, so a ``SCHED_OTHER`` thread that a busy CPU preempts
-while it holds the GIL, or while it is next to get it, stops every real-time
-thread of the engine for as long (measured 2026-12-27).
+No thread of the engine is left out for longer than a tick, not even one that
+only writes a log: they all share the GIL, so a ``SCHED_OTHER`` thread that a
+busy CPU preempts while it holds the GIL, or while it is next to get it, stops
+every real-time thread of the engine for as long (measured 2026-12-27).
 
 Why only this far, from the offline phase-2 tests on two E-cores (n=2):
 the whole process tree under ``chrt -f 50`` lost more bursts (0.52-0.69% at

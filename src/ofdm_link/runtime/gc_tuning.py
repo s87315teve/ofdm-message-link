@@ -20,8 +20,9 @@ from __future__ import annotations
 import gc
 
 # (gen0 allocations, gen0 passes per gen1 pass, gen1 passes per gen2 pass);
-# Python's default is (2000, 10, 10).  The last number keeps the full passes
-# as far apart as with (50_000, 20, 100): one per 100 million allocations.
+# Python's default is (2000, 10, 10).  The last number grew as the first shrank
+# from (50_000, 20, 100), so that full passes stay rare: very roughly one an
+# hour before and after (estimated from 180 s of gen1 passes, without a radio).
 ENGINE_GC_THRESHOLD = (2_000, 20, 2_500)
 
 

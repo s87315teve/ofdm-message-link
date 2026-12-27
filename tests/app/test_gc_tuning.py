@@ -13,7 +13,7 @@ def test_settle_freezes_what_exists_and_sets_the_threshold():
     try:
         frozen = settle_after_startup()
         assert frozen == gc.get_freeze_count() >= len(keep)
-        assert gc.get_threshold() == ENGINE_GC_THRESHOLD
+        assert gc.get_threshold() == ENGINE_GC_THRESHOLD == (2_000, 20, 2_500)
         # A full pass no longer visits them: what is left to collect is what came after.
         assert gc.collect() == 0
     finally:

@@ -687,7 +687,7 @@ UHD 與 udp transport 的 samples 一定是有限值（`finite_samples`），連
 （`ofdm_link.runtime.gc_tuning.settle_after_startup`）。完整回收只看啟動之後產生的物件，所以每次停住所有 thread 的時間
 短很多。第一個數字是每多少個新物件回收一次，2026-12-27 由 50000 改成 2000：GNU Radio 的 Python block 每次 `work()` 都留下
 互相指著的物件，50000 時約每秒一次、每次停住所有 thread 9–17 ms；切短後同樣的工作分成每次約 1 ms。第三個數字跟著變大，
-完整回收的間隔不變。`rx_app`、`tx_app` 不做。
+完整回收仍然很少：由 180 秒的量測換算，改前約 40 分鐘、改後約 55 分鐘一次。`rx_app`、`tx_app` 不做。
 
 **接收端 feed 的大小（`--rx-min-feed-samples`、`--rx-max-merge-wait-ms`，預設不變）。** `ReceiveWorker` 會把 queue 裡已經
 在等的短 chunk 併成至少 `rx_min_feed_samples` 個 samples 再 feed，最多為此等 `rx_max_merge_wait_ms`：
@@ -859,9 +859,9 @@ pump 跟不上，3 次裡有 2 次 queue 滿而丟掉 397 與 1742／8004 個事
 
 - `--cpu-affinity CPUS` 在 `main` 一開始就套用，engine、forkserver、decode workers 都繼承。不寫死任何核心編號。
 - `--realtime[=PRIO]`（`ofdm_link/runtime/realtime.py`）：engine process 的每個 thread 改成 SCHED_RR，加上
-  SCHED_RESET_ON_FORK，所以 decode workers 與之後產生的 process 都是一般排程；radio attach 之後新開的 thread，與第一次送
-  事件、回覆時才出現的佇列 thread，都會補上。寫 `--la-log` 的 thread 也在內：它和收送的 thread 共用 GIL，留在一般排程時
-  被別的程式擠下 CPU，整個 engine 就一起停。磁碟慢的時候它在 `write` 裡睡著，不佔 CPU。
+  SCHED_RESET_ON_FORK，所以 decode workers 與之後產生的 process 都是一般排程；radio attach 之後新開的 thread 當場補上，
+  其他後來才出現的（佇列的 thread、出錯後重開的 `long-sync`）在下一次統計時補上，最多晚約 0.3 秒。
+  寫 `--la-log` 的 thread 也在內：它和收送的 thread 共用 GIL，留在一般排程時被別的程式擠下 CPU，整個 engine 就一起停。磁碟慢的時候它在 `write` 裡睡著，不佔 CPU。
   優先權限 1–49，低於 kernel 的 IRQ thread（50）。不會關閉 RT throttling（`sched_rt_runtime_us`）。可用 CPU（套用
   `--cpu-affinity` 之後）少於 4 個時拒絕，除非 `--force`；非 Linux 或沒有權限（`ulimit -r`）時不做事，只記一行 log。
   離線測試（2 個 E-core）中整棵 process tree 用 `chrt -f 50` 反而遺失變多，其他程式最多卡 0.95 s，所以只開到這裡。

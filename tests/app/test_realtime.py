@@ -123,32 +123,49 @@ from ofdm_message_link import engine
 from ofdm_message_link.line_writer import BackgroundLineWriter
 
 if __name__ == "__main__":
+    engine._STATS_INTERVAL_S = 0.0  # a tick every pass, about 50 ms apart
     context = _safe_context()
-    events, replies, control = engine._EventQueue(context), context.Queue(), queue.Queue()
+    events, sent, control = engine._EventQueue(context), context.Queue(), queue.Queue()
     sink = engine._EventSink(events, samples_per_second=10.0)
     log = BackgroundLineWriter(io.StringIO(), name="la-log-writer")
     stop = threading.Event()
+
+    def census(when):
+        reset = getattr(os, "SCHED_RESET_ON_FORK", 0)
+        for thread in threading.enumerate():
+            policy = os.sched_getscheduler(thread.native_id) & ~reset
+            print(when, thread.name, policy == os.SCHED_RR)
 
     class Worker:
         def attach(self, endpoint):  # as a radio does: threads of its own
             threading.Thread(target=stop.wait, name="radio").start()
 
-    def handle(command):
-        reset = getattr(os, "SCHED_RESET_ON_FORK", 0)
-        for thread in threading.enumerate():
-            policy = os.sched_getscheduler(thread.native_id) & ~reset
-            print("THREAD", thread.name, policy == os.SCHED_RR)
-        print("STATE", realtime._state["priority"])
+    class Replies:
+        def put(self, reply):
+            census("REPLY")
+            sent.put(reply)
 
-    control.put(("attach", object))
-    control.put(("census",))
-    control.put(("stop",))
-    engine._serve(Worker(), control, replies, lambda: sink.put("stats", {}), handle,
+    def handle(command):
+        if command[0] == "restart":  # as the long-range detector does after an error
+            threading.Thread(target=stop.wait, name="long-sync").start()
+        else:
+            census("END")
+            print("PRIORITY", realtime._state["priority"])
+
+    ticks = 0
+    def tick():  # each step comes to a loop that has been running for a while
+        global ticks
+        ticks += 1
+        sink.put("stats", {})
+        for at, command in ((3, ("attach", object)), (6, ("restart",)), (9, ("census",)), (10, ("stop",))):
+            if ticks == at:
+                control.put(command)
+
+    engine._serve(Worker(), control, Replies(), tick, handle,
                   switch_interval_s=0.005, flush=sink.flush_events)
     stop.set()
     log.close()
-    print("REPLY", replies.get(timeout=10)[0])
-    print("EVENT", events.get(timeout=10)[0][0], flush=True)
+    print("SENT", sent.get(timeout=10)[0], events.get(timeout=10)[0][0], flush=True)
     os._exit(0)
 """
 
@@ -156,18 +173,19 @@ if __name__ == "__main__":
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux scheduling only")
 @pytest.mark.parametrize("on", [True, False])
 def test_no_engine_thread_stays_ordinary_once_it_serves(tmp_path, on):
-    """The queues' feeder threads start with the first event and reply, after the attach's refresh."""
+    """The radio's threads are raised before the attach is answered, any later one by the next tick."""
 
     script = tmp_path / "serve.py"
     script.write_text(_ENGINE)
     env = {**os.environ, **({realtime.ENVIRONMENT: "1"} if on else {})}
     out = subprocess.run([sys.executable, str(script)], capture_output=True, text=True,
                          env=env, check=True, timeout=60).stdout.splitlines()
-    assert "REPLY ok" in out and "EVENT stats" in out
-    threads = [line.split()[1:] for line in out if line.startswith("THREAD")]
+    assert "SENT ok stats" in out
+    if on and "PRIORITY None" in out:
+        pytest.skip("this account may not raise priorities")
+    assert f"REPLY radio {on}" in out
+    threads = [line.split()[1:] for line in out if line.startswith("END")]
     names = [name for name, _ in threads]
-    assert names.count("QueueFeederThread") == 2
-    assert {"MainThread", "la-log-writer", "radio"} <= set(names)
-    if on and "STATE None" in out:
-        return  # this account may not raise priorities
+    assert names.count("QueueFeederThread") == 2  # of the events and of the replies
+    assert {"MainThread", "la-log-writer", "radio", "long-sync"} <= set(names)
     assert {real_time for _, real_time in threads} == {str(on)}
